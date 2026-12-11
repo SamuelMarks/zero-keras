@@ -19,11 +19,15 @@ from ml_switcheroo_ir.typeclasses import Err, Ok
 from ml_switcheroo_ir.types import JsonValue
 
 
-def resolve_snapshot_path(explicit_path: str | Path | None = None) -> Path:
+def resolve_snapshot_path(
+    explicit_path: str | Path | None = None,
+    cache_path: str | Path | None = None,
+) -> Path:
     """Locate the ``keras_v3.15.1.json`` snapshot file from ``ml-ecosystem-snapshots`` (`v0.0.9`) or cache.
 
     Args:
         explicit_path: Optional explicit path to the snapshot JSON file.
+        cache_path: Optional override path for the fallback cached snapshot JSON file.
 
     Returns:
         Path: Resolved path to ``keras_v3.15.1.json``.
@@ -38,12 +42,16 @@ def resolve_snapshot_path(explicit_path: str | Path | None = None) -> Path:
     pkg_res = _resolve_pkg_snapshot_path("keras_v3.15.1.json")
     if isinstance(pkg_res, Ok):
         return Path(pkg_res.value)
-    cache_path = (
-        Path.home() / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.15.1.json"
+    fallback_cache = (
+        Path(cache_path)
+        if cache_path is not None
+        else (
+            Path.home() / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.15.1.json"
+        )
     )
-    if cache_path.exists():
-        return cache_path
-    raise FileNotFoundError(f"Keras snapshot not found at {cache_path}")
+    if fallback_cache.exists():
+        return fallback_cache
+    raise FileNotFoundError(f"Keras snapshot not found at {fallback_cache}")
 
 
 def generate_plan(

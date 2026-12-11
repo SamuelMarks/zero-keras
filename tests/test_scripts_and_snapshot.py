@@ -114,9 +114,14 @@ def test_generate_semantic_plan_script(tmp_path: Path) -> None:
     Args:
         tmp_path: Temporary directory fixture.
     """
+    from ml_ecosystem_snapshots.errors import SnapshotNotFoundFault
+    from ml_switcheroo_ir.typeclasses import Err
+    import pytest
+
     snap_path = generate_semantic_plan.resolve_snapshot_path(None)
     assert snap_path.exists()
     assert generate_semantic_plan.resolve_snapshot_path(snap_path) == snap_path
+    assert generate_semantic_plan.resolve_snapshot_path(tmp_path / "missing.json") == snap_path
 
     out_md = tmp_path / "SEMANTIC_PLAN.md"
     total = generate_semantic_plan.generate_plan(snap_path, out_md)
@@ -126,23 +131,38 @@ def test_generate_semantic_plan_script(tmp_path: Path) -> None:
     with mock.patch("scripts.generate_semantic_plan.generate_plan", return_value=676):
         assert generate_semantic_plan.main() == 0
 
+    not_found_err = Err(SnapshotNotFoundFault(target="keras_v3.15.1.json"))
+
+    seeded_home = tmp_path / "seeded_home"
+    seeded_cache = (
+        seeded_home / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.15.1.json"
+    )
+    seeded_cache.parent.mkdir(parents=True, exist_ok=True)
+    seeded_cache.write_text("{}", encoding="utf-8")
+
+    explicit_cache = tmp_path / "explicit_cached_keras.json"
+    explicit_cache.write_text("{}", encoding="utf-8")
+
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir(parents=True, exist_ok=True)
+
     with mock.patch(
         "scripts.generate_semantic_plan._resolve_pkg_snapshot_path",
-        return_value=str(tmp_path / "missing_pkg.json"),
+        return_value=not_found_err,
     ):
-        resolved_cache = generate_semantic_plan.resolve_snapshot_path(None)
-        assert resolved_cache.exists()
-
-    try:
-        generate_semantic_plan.resolve_snapshot_path(tmp_path / "missing.json")
-    except FileNotFoundError:
-        pass
-
-    with mock.patch.object(Path, "exists", return_value=False):
-        try:
-            generate_semantic_plan.resolve_snapshot_path(None)
-        except FileNotFoundError:
-            pass
+        assert (
+            generate_semantic_plan.resolve_snapshot_path(None, cache_path=explicit_cache)
+            == explicit_cache
+        )
+        with mock.patch.object(Path, "home", return_value=seeded_home):
+            resolved_cache = generate_semantic_plan.resolve_snapshot_path(None)
+            assert resolved_cache == seeded_cache
+            assert resolved_cache.exists()
+        with (
+            mock.patch.object(Path, "home", return_value=empty_home),
+            pytest.raises(FileNotFoundError, match="Keras snapshot not found"),
+        ):
+            generate_semantic_plan.resolve_snapshot_path(tmp_path / "missing.json")
 
 
 def test_check_compliance_script(tmp_path: Path) -> None:
