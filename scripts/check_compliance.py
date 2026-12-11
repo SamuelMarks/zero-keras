@@ -1,55 +1,73 @@
-"""Verify 100% API and behavioral compliance with ``ml-ecosystem-snapshots`` (`v0.0.5`).
+"""Verify 100% API and behavioral compliance with ``ml-ecosystem-snapshots`` (`v0.0.9`).
 
 Validates that:
-1. Every ``GhostRef`` (and alias) in ``keras_v3.15.1.json`` resolves in ``zero_keras``
-   across the official module hierarchy.
+1. Every ``GhostRef`` (and alias) in ``keras_v3.15.1.json`` (`v0.0.9`, ``SnapshotEnvelope`` v2.0.0)
+   resolves in ``zero_keras`` across the official module hierarchy.
 2. Every symbol matches its official ``kind`` (``class`` vs ``function``), implements
-   required class fields/methods (``__init__``, ``get_config``, ``from_config``, ``__call__``),
+   required class fields/methods (``__init__``, ``get_config``, ``from_config``),
    carries a non-empty docstring, and has explicit type annotations on all parameters.
-3. Every symbol not marked as pending ``- [ ]`` in ``TODO_PLAN.md`` implements all
-   minimum official parameters, parameter kinds, and defaults from ``keras_v3.15.1.json``.
+3. Every symbol implements all minimum official parameters, parameter kinds, and
+   default values from ``keras_v3.15.1.json``.
 4. Zero ``NotImplementedError`` raises exist anywhere in ``src/zero_keras/``.
 """
 
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 import importlib
 import inspect
 import json
 from pathlib import Path
 import re
 import sys
-from types import ModuleType
+from types import BuiltinFunctionType, FunctionType, MethodType, ModuleType
+from typing import Union
 
 from ml_ecosystem_snapshots.cli.resolver import (
     resolve_snapshot_path as _resolve_pkg_snapshot_path,
 )
+from ml_ecosystem_snapshots.typeclasses import SNAPSHOT_ENVELOPE_JSON_CODEC
 from ml_switcheroo_ir.schema.ghost import GhostParam, GhostRef, SnapshotEnvelope
-from zero_keras.types import ConfigValue, TensorLike
+from ml_switcheroo_ir.typeclasses import Ok
+from ml_switcheroo_ir.types import JsonValue
+from zero_keras.types import ConfigValue, ScalarValue, SupportsGetConfig, TensorLike
+
+ResolvedSymbol = Union[
+    type,
+    FunctionType,
+    BuiltinFunctionType,
+    MethodType,
+    Callable[..., Union[TensorLike, ConfigValue, SupportsGetConfig, None]],
+    ModuleType,
+    ScalarValue,
+    None,
+]
 
 
 def _resolve_default_snapshot_path(
     cache_path: Path | None = None,
 ) -> Path:
-    """Resolve the default ``keras_v3.15.1.json`` path from ``ml-ecosystem-snapshots`` (`v0.0.5`) or cache.
+    """Resolve ``keras_v3.15.1.json`` prioritizing the installed ``ml-ecosystem-snapshots`` (`v0.0.9`) wheel.
 
     Args:
-        cache_path: Optional override path for the cached snapshot file.
+        cache_path: Optional explicit override path for a cached snapshot file.
 
     Returns:
         Path: Resolved ``Path`` to ``keras_v3.15.1.json``.
     """
-    cache_snap = (
+    if cache_path is not None and cache_path.exists():
+        return cache_path
+    pkg_res = _resolve_pkg_snapshot_path("keras_v3.15.1.json")
+    if isinstance(pkg_res, Ok):
+        return Path(pkg_res.value)
+    return (
         cache_path
         if cache_path is not None
         else (
             Path.home() / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.15.1.json"
         )
     )
-    if cache_snap.exists():
-        return cache_snap
-    return Path(_resolve_pkg_snapshot_path("keras_v3.15.1.json", must_exist=False))
 
 
 def parse_todo_plan_unchecked(todo_plan_path: Path) -> set[str]:
@@ -106,14 +124,14 @@ def find_not_implemented_errors(src_root: str | Path = "src/zero_keras") -> list
 
 def _resolve_zero_keras_symbol(
     api_path: str,
-) -> tuple[bool, ModuleType | TensorLike | ConfigValue]:
+) -> tuple[bool, ResolvedSymbol]:
     """Resolve a canonical ``keras.*`` API path inside ``zero_keras``.
 
     Args:
         api_path: Canonical ``keras.*`` API path string.
 
     Returns:
-        tuple[bool, ModuleType | TensorLike | ConfigValue]: ``(resolved, target_obj)``.
+        tuple[bool, ResolvedSymbol]: ``(resolved, target_obj)``.
     """
     zk_path = api_path.replace("keras.", "zero_keras.", 1)
     parts = zk_path.split(".")
@@ -121,12 +139,12 @@ def _resolve_zero_keras_symbol(
         mod_name = ".".join(parts[:split_idx])
         attr_chain = parts[split_idx:]
         try:
-            cur: ModuleType | TensorLike | ConfigValue = importlib.import_module(mod_name)
+            cur: ResolvedSymbol = importlib.import_module(mod_name)
             ok = True
             for attr in attr_chain:
-                if hasattr(cur, attr):
+                try:
                     cur = inspect.getattr_static(cur, attr)
-                else:
+                except AttributeError:
                     ok = False
                     break
             if ok:
@@ -138,7 +156,7 @@ def _resolve_zero_keras_symbol(
 
 def verify_endpoint_contract(
     ref: GhostRef,
-    target: ModuleType | TensorLike | ConfigValue,
+    target: ResolvedSymbol,
     check_signature: bool = True,
 ) -> list[str]:
     """Verify a resolved ``zero_keras`` object against its ``GhostRef`` contract.
@@ -162,7 +180,8 @@ def verify_endpoint_contract(
     is_cls = inspect.isclass(target)
 
     if ref.kind == "class" and not is_cls:
-        violations.append(f"{ref.api_path}: expected class, got {type(target).__name__}")
+        target_type_name = str(type(target)).rsplit("'", 2)[-2].rsplit(".", 1)[-1]
+        violations.append(f"{ref.api_path}: expected class, got {target_type_name}")
         return violations
     if ref.kind == "function" and is_cls:
         violations.append(f"{ref.api_path}: expected function, got class")
@@ -172,13 +191,18 @@ def verify_endpoint_contract(
     if not doc:
         violations.append(f"{ref.api_path}: missing docstring")
 
-    if is_cls:
+    if isinstance(target, type):
         for req_attr in ("__init__", "get_config", "from_config"):
-            if not hasattr(target, req_attr):
+            try:
+                inspect.getattr_static(target, req_attr)
+            except AttributeError:
                 violations.append(f"{ref.api_path}: missing class attribute/method '{req_attr}'")
-
-    callable_obj = inspect.getattr_static(target, "__init__") if is_cls else target
-    sig = inspect.signature(callable_obj)
+        sig = inspect.signature(target)
+    else:
+        if not callable(target):
+            violations.append(f"{ref.api_path}: resolved symbol is not callable")
+            return violations
+        sig = inspect.signature(target)
     actual_params = [p for name, p in sig.parameters.items() if name not in ("self", "cls")]
 
     for act_p in actual_params:
@@ -213,16 +237,30 @@ def verify_endpoint_contract(
     return violations
 
 
+def _decode_snapshot_envelope(raw_data: JsonValue) -> SnapshotEnvelope:
+    """Decode ``raw_data`` into a ``SnapshotEnvelope`` via ``SNAPSHOT_ENVELOPE_JSON_CODEC``.
+
+    Args:
+        raw_data: Parsed JSON payload from ``keras_v3.15.1.json``.
+
+    Returns:
+        SnapshotEnvelope: Validated snapshot envelope.
+    """
+    decoded = SNAPSHOT_ENVELOPE_JSON_CODEC.decode(raw_data)
+    if isinstance(decoded, Ok) and isinstance(decoded.value, SnapshotEnvelope):
+        return decoded.value
+    return SnapshotEnvelope.model_validate(raw_data)
+
+
 def check_snapshot_compliance(
     snapshot_path: str | Path | None = None,
     todo_plan_path: str | Path | None = None,
 ) -> tuple[int, int, list[str]]:
-    """Verify every GhostRef in ``keras_v3.15.1.json`` (`v0.0.5`) against ``zero_keras``.
+    """Verify every GhostRef in ``keras_v3.15.1.json`` (`v0.0.9`) against ``zero_keras``.
 
     Args:
         snapshot_path: Optional explicit path to ``keras_v3.15.1.json``.
-        todo_plan_path: Optional path to ``TODO_PLAN.md`` for tracking unchecked ``- [ ]``
-            signature migration items.
+        todo_plan_path: Optional explicit path to a ``TODO_PLAN.md`` file for signature tracking.
 
     Returns:
         tuple[int, int, list[str]]: ``(implemented_count, total_count, violations)``.
@@ -236,17 +274,12 @@ def check_snapshot_compliance(
     if not snap_file.exists():
         return 0, 0, []
 
-    resolved_todo = (
-        Path(todo_plan_path)
-        if todo_plan_path is not None
-        else (Path("TODO_PLAN.md") if snapshot_path is None else None)
-    )
     unchecked_planned: set[str] = (
-        parse_todo_plan_unchecked(resolved_todo) if resolved_todo is not None else set()
+        parse_todo_plan_unchecked(Path(todo_plan_path)) if todo_plan_path is not None else set()
     )
 
-    raw_data = json.loads(snap_file.read_text(encoding="utf-8"))
-    envelope = SnapshotEnvelope.model_validate(raw_data)
+    raw_data: JsonValue = json.loads(snap_file.read_text(encoding="utf-8"))
+    envelope = _decode_snapshot_envelope(raw_data)
 
     implemented = 0
     total = 0
@@ -261,7 +294,7 @@ def check_snapshot_compliance(
                 violations.append(ref.api_path)
                 continue
 
-            for alias in ref.aliases:
+            for alias in ref.aliases or []:
                 alias_ok, _ = _resolve_zero_keras_symbol(alias)
                 if not alias_ok:
                     violations.append(f"{ref.api_path} (missing alias {alias})")
@@ -285,12 +318,12 @@ def main(
     src_root: str | Path = "src/zero_keras",
     todo_plan_path: str | Path | None = None,
 ) -> int:
-    """Run snapshot (`v0.0.5`) and ``NotImplementedError`` compliance checks.
+    """Run snapshot (`v0.0.9`) and ``NotImplementedError`` compliance checks.
 
     Args:
         snapshot_path: Optional explicit path to ``keras_v3.15.1.json``.
         src_root: Root directory of ``zero_keras`` source files.
-        todo_plan_path: Optional path to ``TODO_PLAN.md``.
+        todo_plan_path: Optional explicit path to ``TODO_PLAN.md``.
 
     Returns:
         int: Exit code (0 when 100% compliant, 1 otherwise).

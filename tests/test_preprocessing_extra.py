@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest import mock
 
-from zero_keras import layers, random
+from zero_keras import layers, ops, random
 
 
 def test_discretization() -> None:
@@ -12,7 +12,7 @@ def test_discretization() -> None:
     layer = layers.Discretization(bin_boundaries=[0.0, 0.5, 1.0])
     x = random.uniform((2, 5), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 5)
+    assert ops.shape(out) == (2, 5)
 
 
 def test_discretization_none() -> None:
@@ -20,7 +20,7 @@ def test_discretization_none() -> None:
     layer = layers.Discretization()
     x = random.uniform((2, 5), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 5)
+    assert ops.shape(out) == (2, 5)
 
 
 def test_max_num_bounding_boxes() -> None:
@@ -28,15 +28,15 @@ def test_max_num_bounding_boxes() -> None:
     layer = layers.MaxNumBoundingBoxes(max_number=10, padding_value=-1.0)
     x = random.uniform((2, 5, 4), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 10, 4)
+    assert ops.shape(out) == (2, 10, 4)
 
     layer_trunc = layers.MaxNumBoundingBoxes(max_number=3)
     out_trunc = layer_trunc(x)
-    assert out_trunc.shape == (2, 3, 4)
+    assert ops.shape(out_trunc) == (2, 3, 4)
 
     layer_exact = layers.MaxNumBoundingBoxes(max_number=5)
     out_exact = layer_exact(x)
-    assert out_exact.shape == (2, 5, 4)
+    assert ops.shape(out_exact) == (2, 5, 4)
 
 
 def test_string_lookup_memoryview() -> None:

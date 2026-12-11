@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zero_keras import layers, random
+from zero_keras import layers, ops, random
 
 
 def test_simplernn_stateful() -> None:
@@ -16,5 +16,5 @@ def test_simplernn_stateful() -> None:
 
     out1 = zero_layer(x)
     out2 = zero_layer(x)
-    assert out1.shape == (3, 10)
-    assert out2.shape == (3, 10)
+    assert ops.shape(out1) == (3, 10)
+    assert ops.shape(out2) == (3, 10)

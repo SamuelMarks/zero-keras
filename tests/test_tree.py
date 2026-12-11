@@ -59,7 +59,7 @@ def test_tree() -> None:
         tree.map_structure(lambda x: x)
 
     # map_shape_structure
-    shapes: NestedTensor = {"img": (None, 32, 32, 3), "seq": [(10, 4), ((5, 2),)]}
+    shapes: tree.TreeValue = {"img": (None, 32, 32, 3), "seq": [(10, 4), ((5, 2),)]}
     batch_sizes = tree.map_shape_structure(lambda s: len(s), shapes)
     assert batch_sizes == {"img": 4, "seq": [2, (2,)]}
     assert tree.map_shape_structure(lambda x: x, 1) == 1
@@ -87,16 +87,16 @@ def test_tree() -> None:
         tree.pack_sequence_as([1], [10, 20, 30])
 
     # traverse top_down and bottom_up
-    visited_td: list[NestedTensor] = []
+    visited_td: list[tree.TreeValue] = list()
 
-    def visitor_td(x: NestedTensor) -> NestedTensor | tree._MapToNoneSentinel | None:
+    def visitor_td(x: tree.TreeValue) -> tree.TreeValue | tree._MapToNoneSentinel:
         """Record node in top-down traversal.
 
         Args:
             x: Current node.
 
         Returns:
-            NestedTensor | tree._MapToNoneSentinel | None: Transformation result.
+            tree.TreeValue | tree._MapToNoneSentinel: Transformation result.
         """
         visited_td.append(x)
         if x == 99:
@@ -108,16 +108,16 @@ def test_tree() -> None:
     t_out = tree.traverse(visitor_td, {"k": [99, (42, 1)]}, top_down=True)
     assert t_out == {"k": [None, (100, 1)]}
 
-    visited_bu: list[NestedTensor] = []
+    visited_bu: list[tree.TreeValue] = list()
 
-    def visitor_bu(x: NestedTensor) -> NestedTensor | tree._MapToNoneSentinel | None:
+    def visitor_bu(x: tree.TreeValue) -> tree.TreeValue | tree._MapToNoneSentinel:
         """Record node in bottom-up traversal.
 
         Args:
             x: Current node.
 
         Returns:
-            NestedTensor | tree._MapToNoneSentinel | None: Transformation result.
+            tree.TreeValue | tree._MapToNoneSentinel: Transformation result.
         """
         visited_bu.append(x)
         if x == 99:

@@ -2,21 +2,128 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+
+import ml_switcheroo_compiler.ops.linalg.conv as _msc_linalg_conv
+from ml_switcheroo_compiler.ops.configs import ConvConfig
 
 from zero_keras import ops
-from zero_keras.activations import _to_tensor, _wrap
+from zero_keras.activations import ActivationCallable, _to_tensor, _wrap, linear
 from zero_keras.activations import get as get_activation
-from zero_keras.core_layers import Layer, Variable
+from zero_keras.core_layers import (
+    DTypePolicy,
+    KerasTensor,
+    Layer,
+    NestedShapeLike,
+    NestedTensorLike,
+    Variable,
+)
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     ActivationSpec,
+    ConfigValue,
     ConstraintSpec,
     DataFormatSpec,
+    EvaluatedTensor,
     InitializerSpec,
     RegularizerSpec,
     ShapeTuple,
     TensorLike,
+    parse_shape,
 )
+
+
+def _as_eval_tensor(inputs: NestedTensorLike) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor passed to a convolutional layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return _to_tensor(None if isinstance(inputs, Mapping) else inputs)
+
+
+def _parse_nested_shape(input_shape: NestedShapeLike) -> ShapeTuple:
+    """Normalize ``NestedShapeLike`` into a flat ``ShapeTuple``.
+
+    Args:
+        input_shape: Input shape specification passed to ``build``.
+
+    Returns:
+        ShapeTuple: Normalized tuple of ``int | None`` dimensions.
+    """
+    return (
+        (input_shape,)
+        if isinstance(input_shape, int) and not isinstance(input_shape, bool)
+        else (
+            tuple(
+                d if isinstance(d, int) and not isinstance(d, bool) else None for d in input_shape
+            )
+            if isinstance(input_shape, Sequence) and not isinstance(input_shape, (str, bytes))
+            else ()
+        )
+    )
+
+
+def _resolve_activation(spec: ActivationSpec) -> ActivationCallable | None:
+    """Resolve an ``ActivationSpec`` into a callable activation function.
+
+    Args:
+        spec: Activation identifier string, callable, or ``None``.
+
+    Returns:
+        ActivationCallable | None: Resolved callable activation.
+    """
+    resolved = get_activation(spec)
+    return resolved if callable(resolved) else linear
+
+
+def _run_fixed_conv(
+    zk_op: Callable[..., TensorLike],
+    lhs: EvaluatedTensor,
+    rhs: EvaluatedTensor,
+    config: ConvConfig,
+) -> EvaluatedTensor:
+    """Execute 1D/2D/3D convolution with ``ConvConfig`` via ``zk_op``.
+
+    Args:
+        zk_op: ``zero_keras.ops`` convolution function (``conv1d``, ``conv2d``, or ``conv3d``).
+        lhs: Input activation tensor.
+        rhs: Filter kernel tensor.
+        config: Convolution stride, padding, dilation, and layout configuration.
+
+    Returns:
+        EvaluatedTensor: Convolved eager ``Tensor`` or symbolic ``KerasTensor``.
+    """
+    return _to_tensor(zk_op(lhs, rhs, config))
+
+
+def _run_conv_general_dilated(
+    lhs: EvaluatedTensor,
+    rhs: EvaluatedTensor,
+    config: ConvConfig,
+) -> EvaluatedTensor:
+    """Execute general dilated convolution eagerly with ``ConvConfig`` or symbolically.
+
+    Args:
+        lhs: Input activation tensor.
+        rhs: Filter kernel tensor.
+        config: Convolution dimension numbers, group count, and padding configuration.
+
+    Returns:
+        EvaluatedTensor: Convolved eager ``Tensor`` or symbolic ``KerasTensor``.
+    """
+    return (
+        ops.conv_general_dilated(lhs, rhs)
+        if isinstance(lhs, KerasTensor) or isinstance(rhs, KerasTensor)
+        else as_eager_tensor(
+            _msc_linalg_conv.conv_general_dilated(
+                as_eager_tensor(lhs), as_eager_tensor(rhs), config
+            )
+        )
+    )
 
 
 def _normalize_spatial_tuple(value: int | Sequence[int], rank: int) -> tuple[int, ...]:
@@ -72,7 +179,7 @@ class _BaseConv(Layer):
 
     convolution_op: TensorLike | None = None
     enable_lora: TensorLike | None = None
-    kernel: TensorLike | None = None
+    kernel: EvaluatedTensor | Variable | None = None
 
     def __init__(
         self,
@@ -93,7 +200,7 @@ class _BaseConv(Layer):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base N-D convolutional layer.
 
@@ -126,7 +233,7 @@ class _BaseConv(Layer):
         self.padding = padding
         self.data_format = data_format or "channels_last"
         self.groups = groups
-        self.activation = get_activation(activation)
+        self.activation: ActivationCallable | None = _resolve_activation(activation)
         self.use_bias = use_bias
         self.kernel_initializer = kernel_initializer
         self.bias_initializer = bias_initializer
@@ -135,10 +242,10 @@ class _BaseConv(Layer):
         self.activity_regularizer = activity_regularizer
         self.kernel_constraint = kernel_constraint
         self.bias_constraint = bias_constraint
-        self.kernel: Variable | None = None
-        self.bias: Variable | None = None
+        self.kernel: EvaluatedTensor | Variable | None = None
+        self.bias: EvaluatedTensor | Variable | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel`` and optional ``bias`` weight variables.
 
         Args:
@@ -146,8 +253,9 @@ class _BaseConv(Layer):
         """
         if self.built:
             return
+        parsed_shape = _parse_nested_shape(input_shape)
         channel_axis = -1 if self.data_format == "channels_last" else 1
-        input_channel = input_shape[channel_axis] or 1
+        input_channel = (parsed_shape[channel_axis] if parsed_shape else None) or 1
         kernel_shape = self.kernel_size + (input_channel // self.groups, self.filters)
 
         if self.kernel is None:
@@ -168,7 +276,12 @@ class _BaseConv(Layer):
             )
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply N-D convolution, optional bias addition, and activation to ``inputs``.
 
         Args:
@@ -180,17 +293,16 @@ class _BaseConv(Layer):
             TensorLike: Convolved output tensor.
         """
         _ = args, kwargs
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
         if not self.built:
-            self.build(inputs.shape)
+            self.build(parse_shape(inputs_t.shape))
 
-        x = inputs
+        x = inputs_t
         if self.data_format == "channels_first":
             perm = (0,) + tuple(range(2, self.rank + 2)) + (1,)
             x = ops.permute(x, perm)
 
-        from ml_switcheroo_compiler.ops.configs import ConvConfig
-
+        dim_nums: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
         if self.rank == 1:
             dim_nums = ((0, 2, 1), (2, 1, 0), (0, 2, 1))
             conv_fn = ops.conv1d
@@ -208,7 +320,7 @@ class _BaseConv(Layer):
             rhs_dilation=self.dilation_rate,
             dimension_numbers=dim_nums,
         )
-        out = conv_fn(x, self.kernel, config_obj)
+        out = _run_fixed_conv(conv_fn, x, _to_tensor(self.kernel), config_obj)
 
         if self.use_bias and self.bias is not None:
             out = ops.add(out, self.bias)
@@ -218,7 +330,7 @@ class _BaseConv(Layer):
             out = ops.permute(out, perm)
 
         if self.activation is not None:
-            out = self.activation(out)
+            out = _to_tensor(self.activation(out))
         return _wrap(out)
 
 
@@ -244,7 +356,7 @@ class _BaseConvTranspose(Layer):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base N-D transposed convolutional layer.
 
@@ -277,7 +389,7 @@ class _BaseConvTranspose(Layer):
         self.padding = padding
         self.output_padding = output_padding
         self.data_format = data_format or "channels_last"
-        self.activation = get_activation(activation)
+        self.activation: ActivationCallable | None = _resolve_activation(activation)
         self.use_bias = use_bias
         self.kernel_initializer = kernel_initializer
         self.bias_initializer = bias_initializer
@@ -286,10 +398,10 @@ class _BaseConvTranspose(Layer):
         self.activity_regularizer = activity_regularizer
         self.kernel_constraint = kernel_constraint
         self.bias_constraint = bias_constraint
-        self.kernel: Variable | None = None
-        self.bias: Variable | None = None
+        self.kernel: EvaluatedTensor | Variable | None = None
+        self.bias: EvaluatedTensor | Variable | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel`` and optional ``bias`` weight variables.
 
         Args:
@@ -297,8 +409,9 @@ class _BaseConvTranspose(Layer):
         """
         if self.built:
             return
+        parsed_shape = _parse_nested_shape(input_shape)
         channel_axis = -1 if self.data_format == "channels_last" else 1
-        input_channel = input_shape[channel_axis] or 1
+        input_channel = (parsed_shape[channel_axis] if parsed_shape else None) or 1
         kernel_shape = self.kernel_size + (self.filters, input_channel)
 
         if self.kernel is None:
@@ -319,7 +432,12 @@ class _BaseConvTranspose(Layer):
             )
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply N-D transposed convolution, optional bias addition, and activation.
 
         Args:
@@ -331,17 +449,17 @@ class _BaseConvTranspose(Layer):
             TensorLike: Transposed-convolved output tensor.
         """
         _ = args, kwargs
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
         if not self.built:
-            self.build(inputs.shape)
+            self.build(parse_shape(inputs_t.shape))
 
-        x = inputs
+        x = inputs_t
         if self.data_format == "channels_last":
             perm = (0, self.rank + 1) + tuple(range(1, self.rank + 1))
             x = ops.permute(x, perm)
 
         k_perm = (self.rank, self.rank + 1) + tuple(range(self.rank))
-        k = ops.permute(self.kernel, k_perm)
+        k = ops.permute(_to_tensor(self.kernel), k_perm)
 
         if self.rank == 1:
             conv_t_fn = ops.conv1d_transpose
@@ -366,7 +484,7 @@ class _BaseConvTranspose(Layer):
                 out = ops.add(out, self.bias)
 
         if self.activation is not None:
-            out = self.activation(out)
+            out = _to_tensor(self.activation(out))
         return _wrap(out)
 
 
@@ -386,7 +504,7 @@ class _BaseDepthwiseConv(Layer):
         use_bias: bool = True,
         depthwise_initializer: InitializerSpec = "glorot_uniform",
         bias_initializer: InitializerSpec = "zeros",
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base depthwise convolutional layer.
 
@@ -412,14 +530,14 @@ class _BaseDepthwiseConv(Layer):
         self.padding = padding
         self.depth_multiplier = depth_multiplier
         self.data_format = data_format or "channels_last"
-        self.activation = get_activation(activation)
+        self.activation: ActivationCallable | None = _resolve_activation(activation)
         self.use_bias = use_bias
         self.depthwise_initializer = depthwise_initializer
         self.bias_initializer = bias_initializer
-        self.depthwise_kernel: Variable | None = None
-        self.bias: Variable | None = None
+        self.depthwise_kernel: EvaluatedTensor | Variable | None = None
+        self.bias: EvaluatedTensor | Variable | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``depthwise_kernel`` and optional ``bias`` weight variables.
 
         Args:
@@ -427,8 +545,9 @@ class _BaseDepthwiseConv(Layer):
         """
         if self.built:
             return
+        parsed_shape = _parse_nested_shape(input_shape)
         channel_axis = -1 if self.data_format == "channels_last" else 1
-        input_channel = input_shape[channel_axis] or 1
+        input_channel = (parsed_shape[channel_axis] if parsed_shape else None) or 1
 
         kernel_shape = self.kernel_size + (input_channel, self.depth_multiplier)
         self.depthwise_kernel = self.add_weight(
@@ -444,7 +563,12 @@ class _BaseDepthwiseConv(Layer):
             )
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply depthwise convolution, optional bias addition, and activation.
 
         Args:
@@ -456,9 +580,9 @@ class _BaseDepthwiseConv(Layer):
             TensorLike: Depthwise-convolved output tensor.
         """
         _ = args, kwargs
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
         if not self.built:
-            self.build(inputs.shape)
+            self.build(parse_shape(inputs_t.shape))
 
         spatial = {1: "W", 2: "HW"}.get(int(self.rank), "DHW")
 
@@ -476,9 +600,8 @@ class _BaseDepthwiseConv(Layer):
             )
 
         channel_axis = -1 if self.data_format == "channels_last" else 1
-        input_channel = inputs.shape[channel_axis]
-
-        from ml_switcheroo_compiler.ops.configs import ConvConfig
+        in_shape = parse_shape(inputs_t.shape)
+        input_channel = (in_shape[channel_axis] if in_shape else None) or 1
 
         config_obj = ConvConfig(
             window_strides=self.strides,
@@ -488,19 +611,19 @@ class _BaseDepthwiseConv(Layer):
             dimension_numbers=dimension_numbers,
             feature_group_count=input_channel,
         )
-        out = ops.conv_general_dilated(inputs, self.depthwise_kernel, config_obj)
+        out = _run_conv_general_dilated(inputs_t, _to_tensor(self.depthwise_kernel), config_obj)
 
         if self.use_bias and self.bias is not None:
             out_channels = input_channel * self.depth_multiplier
-            bias_shape = (
-                [1] * (self.rank + 1) + [out_channels]
+            bias_shape: tuple[int, ...] = (
+                (1,) * (self.rank + 1) + (out_channels,)
                 if self.data_format == "channels_last"
-                else [1, out_channels] + [1] * self.rank
+                else (1, out_channels) + (1,) * self.rank
             )
             out = ops.add(out, ops.reshape(self.bias, bias_shape))
 
         if self.activation is not None:
-            out = self.activation(out)
+            out = _to_tensor(self.activation(out))
         return _wrap(out)
 
 
@@ -522,7 +645,7 @@ class _BaseSeparableConv(Layer):
         depthwise_initializer: InitializerSpec = "glorot_uniform",
         pointwise_initializer: InitializerSpec = "glorot_uniform",
         bias_initializer: InitializerSpec = "zeros",
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base separable convolutional layer.
 
@@ -551,16 +674,16 @@ class _BaseSeparableConv(Layer):
         self.padding = padding
         self.depth_multiplier = depth_multiplier
         self.data_format = data_format or "channels_last"
-        self.activation = get_activation(activation)
+        self.activation: ActivationCallable | None = _resolve_activation(activation)
         self.use_bias = use_bias
         self.depthwise_initializer = depthwise_initializer
         self.pointwise_initializer = pointwise_initializer
         self.bias_initializer = bias_initializer
-        self.depthwise_kernel: Variable | None = None
-        self.pointwise_kernel: Variable | None = None
-        self.bias: Variable | None = None
+        self.depthwise_kernel: EvaluatedTensor | Variable | None = None
+        self.pointwise_kernel: EvaluatedTensor | Variable | None = None
+        self.bias: EvaluatedTensor | Variable | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``depthwise_kernel``, ``pointwise_kernel``, and optional ``bias`` variables.
 
         Args:
@@ -568,8 +691,9 @@ class _BaseSeparableConv(Layer):
         """
         if self.built:
             return
+        parsed_shape = _parse_nested_shape(input_shape)
         channel_axis = -1 if self.data_format == "channels_last" else 1
-        input_channel = input_shape[channel_axis] or 1
+        input_channel = (parsed_shape[channel_axis] if parsed_shape else None) or 1
 
         depthwise_shape = self.kernel_size + (input_channel, self.depth_multiplier)
         pointwise_shape = (1,) * self.rank + (
@@ -596,7 +720,12 @@ class _BaseSeparableConv(Layer):
             )
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply depthwise and pointwise convolutions, optional bias, and activation.
 
         Args:
@@ -608,9 +737,9 @@ class _BaseSeparableConv(Layer):
             TensorLike: Separable-convolved output tensor.
         """
         _ = args, kwargs
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
         if not self.built:
-            self.build(inputs.shape)
+            self.build(parse_shape(inputs_t.shape))
 
         spatial = {1: "W", 2: "HW"}.get(int(self.rank), "DHW")
 
@@ -628,9 +757,8 @@ class _BaseSeparableConv(Layer):
             )
 
         channel_axis = -1 if self.data_format == "channels_last" else 1
-        input_channel = inputs.shape[channel_axis]
-
-        from ml_switcheroo_compiler.ops.configs import ConvConfig
+        in_shape = parse_shape(inputs_t.shape)
+        input_channel = (in_shape[channel_axis] if in_shape else None) or 1
 
         config_obj = ConvConfig(
             window_strides=self.strides,
@@ -640,7 +768,7 @@ class _BaseSeparableConv(Layer):
             dimension_numbers=dimension_numbers,
             feature_group_count=input_channel,
         )
-        out = ops.conv_general_dilated(inputs, self.depthwise_kernel, config_obj)
+        out = _run_conv_general_dilated(inputs_t, _to_tensor(self.depthwise_kernel), config_obj)
         config_obj2 = ConvConfig(
             window_strides=(1,) * self.rank,
             padding="VALID",
@@ -648,18 +776,18 @@ class _BaseSeparableConv(Layer):
             rhs_dilation=(1,) * self.rank,
             dimension_numbers=dimension_numbers,
         )
-        out = ops.conv_general_dilated(out, self.pointwise_kernel, config_obj2)
+        out = _run_conv_general_dilated(out, _to_tensor(self.pointwise_kernel), config_obj2)
 
         if self.use_bias and self.bias is not None:
-            bias_shape = (
-                [1] * (self.rank + 1) + [self.filters]
+            bias_shape: tuple[int, ...] = (
+                (1,) * (self.rank + 1) + (self.filters,)
                 if self.data_format == "channels_last"
-                else [1, self.filters] + [1] * self.rank
+                else (1, self.filters) + (1,) * self.rank
             )
             out = ops.add(out, ops.reshape(self.bias, bias_shape))
 
         if self.activation is not None:
-            out = self.activation(out)
+            out = _to_tensor(self.activation(out))
         return _wrap(out)
 
 
@@ -671,7 +799,7 @@ class _BaseUpSampling(Layer):
         rank: int,
         size: int | Sequence[int] = 2,
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base N-D upsampling layer.
 
@@ -686,7 +814,12 @@ class _BaseUpSampling(Layer):
         self.data_format = data_format or "channels_last"
         self.size = _normalize_spatial_tuple(size, rank)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Repeat spatial dimensions of ``inputs`` by ``self.size``.
 
         Args:
@@ -698,8 +831,7 @@ class _BaseUpSampling(Layer):
             TensorLike: Upsampled tensor.
         """
         _ = args, kwargs
-        inputs = _to_tensor(inputs)
-        out = inputs
+        out = _as_eval_tensor(inputs)
         spatial_start = 2 if self.data_format == "channels_first" else 1
 
         for i in range(self.rank):
@@ -717,7 +849,7 @@ class _BaseZeroPadding(Layer):
         rank: int,
         padding: int | Sequence[int | Sequence[int]] = 1,
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base N-D zero-padding layer.
 
@@ -732,7 +864,12 @@ class _BaseZeroPadding(Layer):
         self.data_format = data_format or "channels_last"
         self.padding = _normalize_pair_tuple(padding, rank)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Pad spatial dimensions of ``inputs`` with zeros according to ``self.padding``.
 
         Args:
@@ -744,14 +881,14 @@ class _BaseZeroPadding(Layer):
             TensorLike: Zero-padded tensor.
         """
         _ = args, kwargs
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             pad_width = ((0, 0), (0, 0)) + self.padding
         else:
             pad_width = ((0, 0),) + self.padding + ((0, 0),)
 
-        out = ops.pad(inputs, pad_width=pad_width, mode="constant", constant_values=0.0)
+        out = ops.pad(inputs_t, pad_width=pad_width, mode="constant", constant_values=0.0)
         return _wrap(out)
 
 
@@ -763,7 +900,7 @@ class _BaseCropping(Layer):
         rank: int,
         cropping: int | Sequence[int | Sequence[int]] = 1,
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base N-D cropping layer.
 
@@ -778,7 +915,12 @@ class _BaseCropping(Layer):
         self.data_format = data_format or "channels_last"
         self.cropping = _normalize_pair_tuple(cropping, rank)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Crop spatial dimensions of ``inputs`` according to ``self.cropping``.
 
         Args:
@@ -790,9 +932,9 @@ class _BaseCropping(Layer):
             TensorLike: Cropped tensor.
         """
         _ = args, kwargs
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
-        slices = [slice(None)] * len(inputs.shape)
+        slices = [slice(None)] * len(parse_shape(inputs_t.shape))
         spatial_start = 2 if self.data_format == "channels_first" else 1
 
         for i in range(self.rank):
@@ -801,7 +943,7 @@ class _BaseCropping(Layer):
             crop_end = -self.cropping[i][1] if self.cropping[i][1] > 0 else None
             slices[dim_idx] = slice(crop_start, crop_end)
 
-        out = inputs[tuple(slices)]
+        out = inputs_t[tuple(slices)]
         return _wrap(out)
 
 
@@ -826,7 +968,7 @@ class Conv1D(_BaseConv):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Conv1D layer.
 
@@ -892,7 +1034,7 @@ class Conv1DTranspose(_BaseConvTranspose):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Conv1DTranspose layer.
 
@@ -958,7 +1100,7 @@ class Conv2D(_BaseConv):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Conv2D layer.
 
@@ -1024,7 +1166,7 @@ class Conv2DTranspose(_BaseConvTranspose):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Conv2DTranspose layer.
 
@@ -1090,7 +1232,7 @@ class Conv3D(_BaseConv):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Conv3D layer.
 
@@ -1156,7 +1298,7 @@ class Conv3DTranspose(_BaseConvTranspose):
         activity_regularizer: RegularizerSpec = None,
         kernel_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Conv3DTranspose layer.
 
@@ -1221,7 +1363,7 @@ class DepthwiseConv1D(_BaseDepthwiseConv):
         activity_regularizer: RegularizerSpec = None,
         depthwise_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the DepthwiseConv1D layer.
 
@@ -1286,7 +1428,7 @@ class DepthwiseConv2D(_BaseDepthwiseConv):
         activity_regularizer: RegularizerSpec = None,
         depthwise_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the DepthwiseConv2D layer.
 
@@ -1355,7 +1497,7 @@ class SeparableConv1D(_BaseSeparableConv):
         depthwise_constraint: ConstraintSpec = None,
         pointwise_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the SeparableConv1D layer.
 
@@ -1432,7 +1574,7 @@ class SeparableConv2D(_BaseSeparableConv):
         depthwise_constraint: ConstraintSpec = None,
         pointwise_constraint: ConstraintSpec = None,
         bias_constraint: ConstraintSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the SeparableConv2D layer.
 
@@ -1492,7 +1634,7 @@ class UpSampling1D(_BaseUpSampling):
         self,
         size: int | Sequence[int] = 2,
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the UpSampling1D layer.
 
@@ -1512,7 +1654,7 @@ class UpSampling2D(_BaseUpSampling):
         size: int | Sequence[int] = (2, 2),
         data_format: DataFormatSpec = None,
         interpolation: str = "nearest",
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the UpSampling2D layer.
 
@@ -1533,7 +1675,7 @@ class UpSampling3D(_BaseUpSampling):
         self,
         size: int | Sequence[int] = (2, 2, 2),
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the UpSampling3D layer.
 
@@ -1552,7 +1694,7 @@ class ZeroPadding1D(_BaseZeroPadding):
         self,
         padding: int | Sequence[int | Sequence[int]] = 1,
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ZeroPadding1D layer.
 
@@ -1571,7 +1713,7 @@ class ZeroPadding2D(_BaseZeroPadding):
         self,
         padding: int | Sequence[int | Sequence[int]] = (1, 1),
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ZeroPadding2D layer.
 
@@ -1590,7 +1732,7 @@ class ZeroPadding3D(_BaseZeroPadding):
         self,
         padding: int | Sequence[int | Sequence[int]] = ((1, 1), (1, 1), (1, 1)),
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ZeroPadding3D layer.
 
@@ -1609,7 +1751,7 @@ class Cropping1D(_BaseCropping):
         self,
         cropping: int | Sequence[int | Sequence[int]] = (1, 1),
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Cropping1D layer.
 
@@ -1628,7 +1770,7 @@ class Cropping2D(_BaseCropping):
         self,
         cropping: int | Sequence[int | Sequence[int]] = ((0, 0), (0, 0)),
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Cropping2D layer.
 
@@ -1647,7 +1789,7 @@ class Cropping3D(_BaseCropping):
         self,
         cropping: int | Sequence[int | Sequence[int]] = ((1, 1), (1, 1), (1, 1)),
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Cropping3D layer.
 

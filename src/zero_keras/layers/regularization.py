@@ -2,10 +2,30 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer
-from zero_keras.types import DataFormatSpec, ShapeTuple, TensorLike
+from zero_keras.core_layers import DTypePolicy, Layer, NestedTensorLike
+from zero_keras.types import (
+    ConfigValue,
+    DataFormatSpec,
+    EvaluatedTensor,
+    ShapeTuple,
+    TensorLike,
+    parse_shape,
+)
+
+
+def _as_eval_tensor(inputs: NestedTensorLike) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor passed to a regularization layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return _to_tensor(None if isinstance(inputs, Mapping) else inputs)
 
 
 class ActivityRegularization(Layer):
@@ -25,7 +45,12 @@ class ActivityRegularization(Layer):
 
     """
 
-    def __init__(self, l1: float = 0.0, l2: float = 0.0, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        l1: float = 0.0,
+        l2: float = 0.0,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the ActivityRegularization layer.
 
         Args:
@@ -38,30 +63,36 @@ class ActivityRegularization(Layer):
         self.l2 = float(l2)
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Register L1/L2 activity regularization loss and return ``inputs`` unchanged.
 
         Args:
             inputs: Input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Input tensor unchanged.
         """
-        inputs = _to_tensor(inputs)
+        _ = training, args, kwargs
+        t = _as_eval_tensor(inputs)
 
-        loss = 0.0
+        loss: float | EvaluatedTensor = 0.0
         if self.l1 != 0.0:
-            loss = loss + self.l1 * ops.sum(ops.abs(inputs))
+            loss = ops.add(loss, ops.multiply(self.l1, ops.sum(ops.abs(t))))
         if self.l2 != 0.0:
-            loss = loss + self.l2 * ops.sum(ops.square(inputs))
+            loss = ops.add(loss, ops.multiply(self.l2, ops.sum(ops.square(t))))
 
         if self.l1 != 0.0 or self.l2 != 0.0:
             self.add_loss(loss)
 
-        return _wrap(inputs)
+        return _wrap(t)
 
 
 class AlphaDropout(Layer):
@@ -97,7 +128,7 @@ class AlphaDropout(Layer):
         rate: float,
         noise_shape: ShapeTuple | None = None,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the AlphaDropout layer.
 
@@ -113,24 +144,30 @@ class AlphaDropout(Layer):
         self.seed = seed
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply AlphaDropout to ``inputs`` when ``training=True``.
 
         Args:
             inputs: Input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Dropped-out tensor in training mode, or unchanged input in inference.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
         if training:
             return _wrap(
-                ops.dropout(inputs, rate=self.rate, noise_shape=self.noise_shape, seed=self.seed)
+                ops.dropout(t, rate=self.rate, noise_shape=self.noise_shape, seed=self.seed)
             )
-        return _wrap(inputs)
+        return _wrap(t)
 
 
 class GaussianDropout(Layer):
@@ -155,7 +192,7 @@ class GaussianDropout(Layer):
         self,
         rate: float,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GaussianDropout layer.
 
@@ -169,20 +206,26 @@ class GaussianDropout(Layer):
         self.seed = seed
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply multiplicative Gaussian noise to ``inputs``.
 
         Args:
             inputs: Input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Regularized output tensor.
         """
-        inputs = _to_tensor(inputs)
-        return _wrap(inputs)
+        _ = training, args, kwargs
+        t = _as_eval_tensor(inputs)
+        return _wrap(t)
 
 
 class GaussianNoise(Layer):
@@ -210,7 +253,7 @@ class GaussianNoise(Layer):
         self,
         stddev: float,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GaussianNoise layer.
 
@@ -224,20 +267,26 @@ class GaussianNoise(Layer):
         self.seed = seed
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply additive zero-centered Gaussian noise to ``inputs``.
 
         Args:
             inputs: Input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Regularized output tensor.
         """
-        inputs = _to_tensor(inputs)
-        return _wrap(inputs)
+        _ = training, args, kwargs
+        t = _as_eval_tensor(inputs)
+        return _wrap(t)
 
 
 class SpatialDropout1D(Layer):
@@ -278,7 +327,7 @@ class SpatialDropout1D(Layer):
         name: str | None = None,
         dtype: str | None = None,
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the SpatialDropout1D layer.
 
@@ -297,28 +346,35 @@ class SpatialDropout1D(Layer):
         self.rank = 1
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply 1D spatial dropout across whole feature maps during training.
 
         Args:
             inputs: 3D input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Spatially dropped-out tensor in training mode, or unchanged input in inference.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
         if not training:
-            return _wrap(inputs)
-        input_shape = inputs.shape
+            return _wrap(t)
+        input_shape = parse_shape(t.shape)
+        noise_shape: ShapeTuple
         if self.data_format == "channels_last":
             noise_shape = (input_shape[0], 1, input_shape[-1])
         else:
             noise_shape = (input_shape[0], input_shape[1], 1)
 
-        return _wrap(ops.dropout(inputs, rate=self.rate, noise_shape=noise_shape))
+        return _wrap(ops.dropout(t, rate=self.rate, noise_shape=noise_shape))
 
 
 class SpatialDropout2D(Layer):
@@ -368,7 +424,7 @@ class SpatialDropout2D(Layer):
         seed: int | None = None,
         name: str | None = None,
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the SpatialDropout2D layer.
 
@@ -387,28 +443,35 @@ class SpatialDropout2D(Layer):
         self.rank = 2
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply 2D spatial dropout across whole feature maps during training.
 
         Args:
             inputs: 4D input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Spatially dropped-out tensor in training mode, or unchanged input in inference.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
         if not training:
-            return _wrap(inputs)
-        input_shape = inputs.shape
+            return _wrap(t)
+        input_shape = parse_shape(t.shape)
+        noise_shape: ShapeTuple
         if self.data_format == "channels_last":
             noise_shape = (input_shape[0], 1, 1, input_shape[-1])
         else:
             noise_shape = (input_shape[0], input_shape[1], 1, 1)
 
-        return _wrap(ops.dropout(inputs, rate=self.rate, noise_shape=noise_shape))
+        return _wrap(ops.dropout(t, rate=self.rate, noise_shape=noise_shape))
 
 
 class SpatialDropout3D(Layer):
@@ -458,7 +521,7 @@ class SpatialDropout3D(Layer):
         seed: int | None = None,
         name: str | None = None,
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the SpatialDropout3D layer.
 
@@ -477,25 +540,32 @@ class SpatialDropout3D(Layer):
         self.rank = 3
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply 3D spatial dropout across whole feature maps during training.
 
         Args:
             inputs: 5D input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Spatially dropped-out tensor in training mode, or unchanged input in inference.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
         if not training:
-            return _wrap(inputs)
-        input_shape = inputs.shape
+            return _wrap(t)
+        input_shape = parse_shape(t.shape)
+        noise_shape: ShapeTuple
         if self.data_format == "channels_last":
             noise_shape = (input_shape[0], 1, 1, 1, input_shape[-1])
         else:
             noise_shape = (input_shape[0], input_shape[1], 1, 1, 1)
 
-        return _wrap(ops.dropout(inputs, rate=self.rate, noise_shape=noise_shape))
+        return _wrap(ops.dropout(t, rate=self.rate, noise_shape=noise_shape))

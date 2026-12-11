@@ -2,18 +2,40 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from ml_switcheroo_compiler.core.tensor import Tensor
 from zero_keras import ops
-from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer
+from zero_keras.activations import ActivationCallable, _to_tensor, _wrap, linear
+from zero_keras.core_layers import (
+    DTypePolicy,
+    Layer,
+    NestedShapeLike,
+    NestedTensorLike,
+)
 from zero_keras.types import (
     ActivationSpec,
+    ConfigValue,
     ConstraintSpec,
+    DTypeLike,
+    InitializerProtocol,
     InitializerSpec,
     RegularizerSpec,
+    ShapeLike,
     ShapeTuple,
     TensorLike,
 )
+
+
+def _narrow_tensor_input(inputs: NestedTensorLike) -> TensorLike:
+    """Narrow ``NestedTensorLike`` input to a ``TensorLike`` value.
+
+    Args:
+        inputs: Layer input tensor or nested structure.
+
+    Returns:
+        TensorLike: Narrowed tensor input.
+    """
+    return 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
 
 
 class Activation(Layer):
@@ -34,7 +56,11 @@ class Activation(Layer):
 
     """
 
-    def __init__(self, activation: ActivationSpec, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        activation: ActivationSpec,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Activation layer.
 
         Args:
@@ -44,19 +70,27 @@ class Activation(Layer):
         super().__init__(**kwargs)
         from zero_keras.activations import get
 
-        self.activation = get(activation)
+        resolved = get(activation)
+        self.activation: ActivationCallable = resolved if callable(resolved) else linear
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply ``self.activation`` to ``inputs``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Activated output tensor.
         """
-        return self.activation(inputs)
+        _ = args, kwargs
+        return self.activation(_narrow_tensor_input(inputs))
 
 
 class ELU(Layer):
@@ -75,7 +109,11 @@ class ELU(Layer):
 
     """
 
-    def __init__(self, alpha: float = 1.0, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        alpha: float = 1.0,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the ELU activation layer.
 
         Args:
@@ -85,19 +123,26 @@ class ELU(Layer):
         super().__init__(**kwargs)
         self.alpha = float(alpha)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply the Exponential Linear Unit activation to ``inputs``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: ELU-activated tensor.
         """
+        _ = args, kwargs
         from zero_keras import activations
 
-        return activations.elu(inputs, alpha=self.alpha)
+        return activations.elu(_narrow_tensor_input(inputs), alpha=self.alpha)
 
 
 class PReLU(Layer):
@@ -130,7 +175,7 @@ class PReLU(Layer):
         alpha_regularizer: RegularizerSpec = None,
         alpha_constraint: ConstraintSpec = None,
         shared_axes: int | Sequence[int] | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the PReLU activation layer.
 
@@ -147,42 +192,79 @@ class PReLU(Layer):
         self.alpha_regularizer = alpha_regularizer
         self.alpha_constraint = alpha_constraint
         self.alpha: TensorLike | None = None
-        from zero_keras.initializers import get
+        from zero_keras.initializers import Initializer, Zeros, get
 
-        self._alpha_init_fn = get(alpha_initializer)
+        got_init = (
+            get(alpha_initializer)
+            if isinstance(alpha_initializer, str) or alpha_initializer is None
+            else None
+        )
+        self._alpha_init_fn: (
+            Initializer | InitializerProtocol | Callable[[ShapeLike, DTypeLike], Tensor]
+        ) = (
+            got_init
+            if isinstance(got_init, Initializer)
+            else (
+                alpha_initializer
+                if not isinstance(alpha_initializer, str) and alpha_initializer is not None
+                else Zeros()
+            )
+        )
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Allocate the learnable ``alpha`` slope weight tensor.
 
         Args:
             input_shape: Shape tuple of the input tensor.
         """
         if input_shape is not None:
-            shape = input_shape[1:]
+            parsed: ShapeTuple = (
+                (input_shape,)
+                if isinstance(input_shape, int) and not isinstance(input_shape, bool)
+                else (
+                    tuple(
+                        d if isinstance(d, int) and not isinstance(d, bool) else None
+                        for d in input_shape
+                    )
+                    if isinstance(input_shape, Sequence)
+                    and not isinstance(input_shape, (str, bytes))
+                    else ()
+                )
+            )
+            shape: ShapeTuple = parsed[1:]
         else:
             shape = ()
-        self.alpha = self._alpha_init_fn(shape=shape)
+        self.alpha = self._alpha_init_fn(shape, None)
         super().build(input_shape)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply Parametric ReLU with slope ``self.alpha`` to ``inputs``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: PReLU-activated tensor.
         """
+        _ = args, kwargs
         from zero_keras import ops as backend_ops
         from zero_keras.activations import _to_tensor, _wrap
         from zero_keras.types import DataCarrierProtocol, DTypeCarrierProtocol
 
-        inputs_t = _to_tensor(inputs)
-        alpha_t = self.alpha.data if isinstance(self.alpha, DataCarrierProtocol) else None
-        if alpha_t is None:
-            alpha_t = 0.0
-        alpha_t = _to_tensor(alpha_t)
+        inputs_t = _to_tensor(None if isinstance(inputs, Mapping) else inputs)
+        raw_alpha: TensorLike | None = (
+            self.alpha.data if isinstance(self.alpha, DataCarrierProtocol) else self.alpha
+        )
+        if raw_alpha is None:
+            raw_alpha = 0.0
+        alpha_t = _to_tensor(raw_alpha)
         zero_t = backend_ops.asarray(
             0.0,
             dtype=(inputs_t.dtype if isinstance(inputs_t, DTypeCarrierProtocol) else "float32"),
@@ -232,7 +314,7 @@ class ReLU(Layer):
         max_value: float | None = None,
         negative_slope: float = 0.0,
         threshold: float = 0.0,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ReLU activation layer.
 
@@ -247,7 +329,12 @@ class ReLU(Layer):
         self.negative_slope = float(negative_slope)
         self.threshold = float(threshold)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply Rectified Linear Unit activation to ``inputs``.
 
         Args:
@@ -258,10 +345,11 @@ class ReLU(Layer):
         Returns:
             TensorLike: ReLU-activated tensor.
         """
+        _ = args, kwargs
         from zero_keras import activations
 
         return activations.relu(
-            inputs,
+            _narrow_tensor_input(inputs),
             negative_slope=self.negative_slope,
             max_value=self.max_value,
             threshold=self.threshold,
@@ -300,7 +388,11 @@ class Softmax(Layer):
 
     """
 
-    def __init__(self, axis: int | Sequence[int] = -1, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        axis: int | Sequence[int] = -1,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Softmax activation layer.
 
         Args:
@@ -310,7 +402,12 @@ class Softmax(Layer):
         super().__init__(**kwargs)
         self.axis = axis
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply softmax normalization to ``inputs`` along ``self.axis``.
 
         Args:
@@ -321,9 +418,13 @@ class Softmax(Layer):
         Returns:
             TensorLike: Probability distribution tensor summing to 1 along ``self.axis``.
         """
+        _ = args, kwargs
         from zero_keras import activations
 
-        return activations.softmax(inputs, axis=self.axis)
+        axis_int = (
+            self.axis if isinstance(self.axis, int) else (int(self.axis[0]) if self.axis else -1)
+        )
+        return activations.softmax(_narrow_tensor_input(inputs), axis=axis_int)
 
 
 class LeakyReLU(Layer):
@@ -354,7 +455,11 @@ class LeakyReLU(Layer):
 
     """
 
-    def __init__(self, negative_slope: float = 0.3, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        negative_slope: float = 0.3,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the LeakyReLU activation layer.
 
         Args:
@@ -364,24 +469,35 @@ class LeakyReLU(Layer):
         super().__init__(**kwargs)
         self.negative_slope = float(negative_slope)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply LeakyReLU activation to ``inputs``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: LeakyReLU-activated tensor.
         """
-        inputs = _to_tensor(inputs)
-        return _wrap(ops.maximum(inputs, ops.multiply(_to_tensor(self.negative_slope), inputs)))
+        _ = args, kwargs
+        inputs_t = _to_tensor(None if isinstance(inputs, Mapping) else inputs)
+        return _wrap(ops.maximum(inputs_t, ops.multiply(_to_tensor(self.negative_slope), inputs_t)))
 
 
 class ThresholdedReLU(Layer):
     """Thresholded Rectified Linear Unit activation layer."""
 
-    def __init__(self, theta: float = 1.0, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        theta: float = 1.0,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the ThresholdedReLU activation layer.
 
         Args:
@@ -391,17 +507,25 @@ class ThresholdedReLU(Layer):
         super().__init__(**kwargs)
         self.theta = float(theta)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply ThresholdedReLU activation to ``inputs``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Thresholded tensor.
         """
-        _ = kwargs
+        _ = args, kwargs
         from zero_keras import activations
 
-        return activations.threshold(inputs, threshold=self.theta, default_value=0.0)
+        return activations.threshold(
+            _narrow_tensor_input(inputs), threshold=self.theta, default_value=0.0
+        )

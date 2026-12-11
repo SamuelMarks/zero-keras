@@ -149,11 +149,11 @@ def check_file_docstrings(py_file: Path, require_args: bool = True) -> list[str]
                 param_names: list[str] = [
                     a.arg
                     for a in (node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
-                    if a.arg not in ("self", "cls") and not a.arg.startswith("_")
+                    if a.arg not in ("self", "cls")
                 ]
-                if node.args.vararg and not node.args.vararg.arg.startswith("_"):
+                if node.args.vararg:
                     param_names.append(node.args.vararg.arg)
-                if node.args.kwarg and not node.args.kwarg.arg.startswith("_"):
+                if node.args.kwarg:
                     param_names.append(node.args.kwarg.arg)
                 if param_names:
                     missing_params = [p for p in param_names if p not in doc_args]
@@ -184,8 +184,7 @@ def main(paths: Sequence[str] | None = None) -> int:
         p = Path(p_str)
         files = [p] if p.is_file() else sorted(p.rglob("*.py"))
         for py_file in files:
-            req_args = not str(py_file).startswith("tests")
-            all_violations.extend(check_file_docstrings(py_file, require_args=req_args))
+            all_violations.extend(check_file_docstrings(py_file, require_args=True))
 
     if all_violations:
         print(f"Docstring check failed with {len(all_violations)} violations:")

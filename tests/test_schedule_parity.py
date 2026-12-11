@@ -1,17 +1,36 @@
 """Tests for zero_keras learning rate schedules parity with Keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+
+from collections.abc import Callable
+from typing import Protocol, SupportsFloat
 
 import keras
 
 from zero_keras.optimizers import schedules
+from zero_keras.types import ConfigValue
 
 from .utils import assert_allclose_keras_zero
 
 
+class _KerasScheduleProtocol(Protocol):
+    """Protocol for reference Keras learning rate schedule callables."""
+
+    def __call__(self, step: int) -> SupportsFloat:
+        """Evaluate learning rate at step index.
+
+        Args:
+            step: Integer training step.
+
+        Returns:
+            SupportsFloat: Scheduled learning rate scalar.
+        """
+
+
 def check_schedule_parity(
-    schedule_cls: TensorLike, keras_cls: TensorLike, **kwargs: TensorLike
+    schedule_cls: Callable[..., schedules.LearningRateSchedule],
+    keras_cls: Callable[..., _KerasScheduleProtocol],
+    **kwargs: ConfigValue,
 ) -> None:
     """Assert numerical and structural parity in ``check_schedule_parity``.
 

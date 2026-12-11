@@ -18,12 +18,17 @@ import sysconfig
 
 ALLOWED_3RD_PARTY: frozenset[str] = frozenset(
     {
-        "cdd",
-        "ml_ecosystem_snapshots",
         "ml_switcheroo_compiler",
         "ml_switcheroo_ir",
         "pydantic",
         "zero_keras",
+    }
+)
+
+ALLOWED_SCRIPT_OR_TEST_ONLY: frozenset[str] = frozenset(
+    {
+        "cdd",
+        "ml_ecosystem_snapshots",
     }
 )
 
@@ -32,6 +37,7 @@ ALLOWED_TEST_ONLY: frozenset[str] = frozenset(
         "_pytest",
         "pytest",
         "scripts",
+        "tests",
     }
 )
 
@@ -100,7 +106,10 @@ def is_allowed_package(base_name: str, py_file: Path) -> bool:
         return True
 
     parts = py_file.parts
+    in_scripts = "scripts" in parts
     in_tests = "tests" in parts or py_file.name.startswith("test_")
+    if (in_scripts or in_tests) and base_name in ALLOWED_SCRIPT_OR_TEST_ONLY:
+        return True
     if in_tests:
         if base_name in ALLOWED_TEST_ONLY:
             return True

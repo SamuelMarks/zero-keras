@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+
 from zero_keras import ops, random
-from zero_keras.types import TensorLike
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import TensorLike, parse_int_shape
 from zero_keras.utils.generic_utils import get_file
 
 
@@ -29,19 +32,21 @@ def load_data(
         origin=origin_folder + "boston_housing.npz",
         file_hash="f553887a1f8d56fa1e12b623d081491e",
     )
-    with ops.load(resolved_path, allow_pickle=True) as f:
-        x = ops.convert_to_tensor(f["x"])
-        y = ops.convert_to_tensor(f["y"])
+    archive = ops.load(resolved_path, allow_pickle=True)
+    assert isinstance(archive, AbstractContextManager)
+    with archive as f:
+        x = as_eager_tensor(f["x"])
+        y = as_eager_tensor(f["y"])
 
     rng = random.RandomState(seed)
 
-    x_len = int(x.shape[0] or 0)
+    x_len = parse_int_shape(x.shape, dynamic_fallback=0)[0]
     indices: list[int] = list(range(x_len))
     rng.shuffle(indices)
 
     indices_tensor = ops.convert_to_tensor(indices)
-    x = ops.convert_to_tensor(ops.take(x, indices_tensor, axis=0))
-    y = ops.convert_to_tensor(ops.take(y, indices_tensor, axis=0))
+    x = as_eager_tensor(ops.take(x, indices_tensor, axis=0))
+    y = as_eager_tensor(ops.take(y, indices_tensor, axis=0))
 
     split_idx = int(x_len * (1.0 - test_split))
 

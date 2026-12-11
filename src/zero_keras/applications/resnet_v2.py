@@ -1,7 +1,10 @@
 """ResNetV2 architectures (ResNet50V2, ResNet101V2, ResNet152V2) for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
+from collections.abc import Sequence
+
+from zero_keras.models import Functional
+from zero_keras.types import ActivationSpec, TensorLike
 
 from zero_keras.applications import imagenet_utils, resnet
 
@@ -10,12 +13,12 @@ def ResNet50V2(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "resnet50v2",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ResNet50V2 architecture.
 
     Args:
@@ -66,12 +69,12 @@ def ResNet101V2(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "resnet101v2",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ResNet101V2 architecture.
 
     Args:
@@ -122,12 +125,12 @@ def ResNet152V2(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "resnet152v2",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ResNet152V2 architecture.
 
     Args:
@@ -187,7 +190,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return imagenet_utils.preprocess_input(x, data_format=data_format, mode="tf")
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for ResNetV2.
 
     Args:

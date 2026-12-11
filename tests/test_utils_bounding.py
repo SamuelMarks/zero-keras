@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 
 from zero_keras import ops, utils
+from zero_keras.ops.core import as_eager_tensor
 
-from .conftest import assert_allclose_zero
+from .conftest import assert_allclose_zero, to_flat_floats
 
 
 def test_utils_bounding() -> None:
@@ -56,16 +57,16 @@ def test_utils_bounding() -> None:
 
     b1 = [[0.0, 0.0, 10.0, 10.0], [20.0, 20.0, 30.0, 30.0]]
     b2 = [[0.0, 0.0, 10.0, 10.0], [5.0, 0.0, 15.0, 10.0]]
-    iou = ops.convert_to_numpy(bboxes.compute_iou(b1, b2))
+    iou = as_eager_tensor(bboxes.compute_iou(b1, b2))
     assert iou.shape == (2, 2)
     assert_allclose_zero(iou[0, 0], 1.0, rtol=1e-5)
     assert_allclose_zero(iou[0, 1], 50.0 / 150.0, rtol=1e-5)
     assert_allclose_zero(iou[1, 0], 0.0, atol=1e-6)
 
-    ciou = ops.convert_to_numpy(bboxes.compute_ciou(b1, b2, image_shape=(100, 100)))
+    ciou = as_eager_tensor(bboxes.compute_ciou(b1, b2, image_shape=(100, 100)))
     assert ciou.shape == (2, 2)
     assert_allclose_zero(ciou[0, 0], 1.0, rtol=1e-5)
-    assert float(ciou[0, 1]) < float(iou[0, 1])
+    assert to_flat_floats(ciou[0, 1])[0] < to_flat_floats(iou[0, 1])[0]
 
     trans_mat = [[1.0, 0.0, 5.0], [0.0, 1.0, 10.0]]
     transformed = bboxes.affine_transform([[10.0, 20.0, 30.0, 40.0]], transform=trans_mat)
@@ -107,6 +108,24 @@ def test_utils_bounding() -> None:
 
     class Dummy:
         """Dummy class for legacy serialization testing."""
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return an empty shape tuple for ``SupportsShapeAndDType``.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return placeholder dtype string for ``SupportsShapeAndDType``.
+
+            Returns:
+                str: Placeholder ``float32`` dtype string.
+            """
+            return "float32"
 
     assert utils.legacy.serialize_keras_object(Dummy()) == {"class_name": "Dummy"}
 

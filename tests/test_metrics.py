@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 
 from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
@@ -10,6 +11,7 @@ import pytest
 
 from zero_keras import metrics, ops
 from zero_keras.activations import _to_tensor
+from zero_keras.core_layers import Variable
 from zero_keras.types import TensorLike
 
 from .conftest import assert_allclose_zero, is_close_zero, to_flat_floats
@@ -40,6 +42,15 @@ def make_dummy(*args: TensorLike, **kwargs: TensorLike) -> AssignableTensor:
     _ = args, kwargs
     cfg = TensorConfig((), "float32", "cpu")
     return AssignableTensor(ops.convert_to_numpy(ops.convert_to_tensor(0.0)), cfg)
+
+
+def make_dummy_var() -> Variable:
+    """Create a scalar zero ``Variable`` for metric assign branch testing.
+
+    Returns:
+        Variable: Zero-initialized scalar metric state variable.
+    """
+    return Variable("zeros", shape=(), dtype="float32")
 
 
 def test_metrics_edge_cases() -> None:
@@ -95,9 +106,9 @@ def test_metrics_edge_cases() -> None:
         res_thresh = m_thresh.result()
         assert len(to_flat_floats(res_thresh)) == 2
 
-    m = metrics.Accuracy()
-    m.update_state(y_true, y_pred)
-    assert_allclose_zero(m.result(), 0.5)
+    m_acc = metrics.Accuracy()
+    m_acc.update_state(y_true, y_pred)
+    assert_allclose_zero(m_acc.result(), 0.5)
 
     m2 = metrics.Accuracy()
     m2.update_state(y_true, y_pred, sample_weight=sample_weight)
@@ -286,13 +297,13 @@ def test_all_metrics_coverage() -> None:
             if (
                 "IoU" in metric_cls.__name__
                 or "Confusion" in metric_cls.__name__
-                or metric_cls
-                in [
-                    metrics.PrecisionAtRecall,
-                    metrics.RecallAtPrecision,
-                    metrics.SensitivityAtSpecificity,
-                    metrics.SpecificityAtSensitivity,
-                ]
+                or metric_cls.__name__
+                in {
+                    "PrecisionAtRecall",
+                    "RecallAtPrecision",
+                    "SensitivityAtSpecificity",
+                    "SpecificityAtSensitivity",
+                }
             ):
                 m = metric_cls(0.5, 2)
             elif metric_cls == metrics.MeanMetricWrapper:
@@ -362,10 +373,10 @@ def test_at_metrics_reset_state() -> None:
     m2.reset_state()
     m3.reset_state()
     m4.reset_state()
-    assert float(m1.result().numpy()) == 0.0
-    assert float(m2.result().numpy()) == 0.0
-    assert float(m3.result().numpy()) == 0.0
-    assert float(m4.result().numpy()) == 0.0
+    assert to_flat_floats(m1.result())[0] == 0.0
+    assert to_flat_floats(m2.result())[0] == 0.0
+    assert to_flat_floats(m3.result())[0] == 0.0
+    assert to_flat_floats(m4.result())[0] == 0.0
 
 
 def test_auc_edges() -> None:
@@ -375,10 +386,10 @@ def test_auc_edges() -> None:
         ops.convert_to_tensor([[1, 0], [0, 1]]),
         ops.convert_to_tensor([[0.9, 0.1], [0.1, 0.9]]),
     )
-    res = float(m.result().numpy())
+    res = to_flat_floats(m.result())[0]
     assert 0.0 <= res <= 1.0
     m.reset_state()
-    assert float(m.result().numpy()) == 0.0
+    assert to_flat_floats(m.result())[0] == 0.0
 
     with pytest.raises(ValueError):
         m2 = metrics.AUC(curve="invalid")
@@ -390,7 +401,7 @@ def test_iou_reset() -> None:
     """Verify ``IoU.reset_state`` resets confusion matrix accumulators."""
     m = metrics.IoU(num_classes=2, target_class_ids=[0])
     m.reset_state()
-    assert float(m.result().numpy()) == 0.0
+    assert to_flat_floats(m.result())[0] == 0.0
 
 
 def test_scc_and_bce_inner() -> None:
@@ -405,7 +416,7 @@ def test_scc_and_bce_inner() -> None:
 def test_iou_edges() -> None:
     """Test ``iou_edges`` behavior and edge cases in ``test_metrics``."""
 
-    class MockVariable:
+    class MockVariable(Variable):
         """Test helper class `MockVariable` for missing coverage 8."""
 
         def __init__(self, val: TensorLike = 0.0) -> None:
@@ -414,26 +425,30 @@ def test_iou_edges() -> None:
             Args:
                 val: Input tensor or scalar value.
             """
-            self.val = val
+            super().__init__("zeros", shape=(), dtype="float32")
+            self.val: TensorLike = val
 
-        def assign(self, new_val: TensorLike) -> None:
+        def assign(self, value: TensorLike) -> None:
             """Update the stored value on ``MockVariable`` in-place.
 
             Args:
-                new_val: New value assigned to the weight or variable.
+                value: New value assigned to the weight or variable.
             """
-            self.val = new_val
+            super().assign(value)
+            self.val = value
 
-        def __add__(self, other: TensorLike) -> TensorLike:
+        def __add__(self, other: TensorLike) -> Tensor:
             """Return the elementwise sum for ``MockVariable``.
 
             Args:
                 other: Right-hand operand for binary arithmetic.
 
             Returns:
-                TensorLike: Result from `__add__`.
+                Tensor: Eager tensor sum from ``ops.add``.
             """
-            return self.val + other
+            from zero_keras.ops.core import as_eager_tensor
+
+            return as_eager_tensor(ops.add(self.val, other))
 
     m = metrics.IoU(
         num_classes=2,
@@ -479,29 +494,31 @@ def test_assign_metrics_direct() -> None:
         mock.patch.object(cops, "argmax", make_dummy),
         mock.patch.object(cops, "round", make_dummy),
     ):
-        m = metrics.PearsonCorrelation()
-        m.sum_x = make_dummy()
-        m.sum_y = make_dummy()
-        m.sum_x2 = make_dummy()
-        m.sum_y2 = make_dummy()
-        m.sum_xy = make_dummy()
-        m.count = make_dummy()
-        m.update_state(
+        m_pcc = metrics.PearsonCorrelation()
+        m_pcc.sum_x = make_dummy_var()
+        m_pcc.sum_y = make_dummy_var()
+        m_pcc.sum_x2 = make_dummy_var()
+        m_pcc.sum_y2 = make_dummy_var()
+        m_pcc.sum_xy = make_dummy_var()
+        m_pcc.count = make_dummy_var()
+        m_pcc.update_state(
             _to_tensor(ops.convert_to_tensor([1.0, 0.0])),
             _to_tensor(ops.convert_to_tensor([0.9, 0.1])),
         )
 
-        m = metrics.R2Score()
-        m.count = make_dummy()
-        m.sum_y = make_dummy()
-        m.sum_squared_errors = make_dummy()
-        m.sum_y_squared = make_dummy()
-        m.update_state(
+        m_r2 = metrics.R2Score()
+        m_r2.count = make_dummy_var()
+        m_r2.sum = make_dummy_var()
+        m_r2.res = make_dummy_var()
+        m_r2.squared_sum = make_dummy_var()
+        m_r2.update_state(
             _to_tensor(ops.convert_to_tensor([1.0, 0.0])),
             _to_tensor(ops.convert_to_tensor([0.9, 0.1])),
         )
 
-        def test_acc(cls: TensorLike, y_t: TensorLike, y_p: TensorLike) -> None:
+        def test_acc(
+            cls: Callable[[], metrics.MeanMetricWrapper], y_t: TensorLike, y_p: TensorLike
+        ) -> None:
             """Execute update_state with dummy assign-capable state arrays.
 
             Args:
@@ -509,10 +526,10 @@ def test_assign_metrics_direct() -> None:
                 y_t: Ground-truth array.
                 y_p: Prediction array.
             """
-            m = cls()
-            m.total = make_dummy()
-            m.count = make_dummy()
-            m.update_state(_to_tensor(y_t), _to_tensor(y_p))
+            m_inst = cls()
+            m_inst.total = make_dummy_var()
+            m_inst.count = make_dummy_var()
+            m_inst.update_state(_to_tensor(y_t), _to_tensor(y_p))
 
         test_acc(metrics.Accuracy, ops.convert_to_tensor([1]), ops.convert_to_tensor([1]))
         test_acc(metrics.BinaryAccuracy, ops.convert_to_tensor([1]), ops.convert_to_tensor([0.9]))
@@ -541,12 +558,12 @@ def test_assign_metrics_direct() -> None:
 def test_pearson_correlation_assign() -> None:
     """Test ``pearson_correlation_assign`` behavior and edge cases in ``test_metrics``."""
     m = metrics.PearsonCorrelation()
-    m.sum_x = make_dummy()
-    m.sum_y = make_dummy()
-    m.sum_x2 = make_dummy()
-    m.sum_y2 = make_dummy()
-    m.sum_xy = make_dummy()
-    m.count = make_dummy()
+    m.sum_x = make_dummy_var()
+    m.sum_y = make_dummy_var()
+    m.sum_x2 = make_dummy_var()
+    m.sum_y2 = make_dummy_var()
+    m.sum_xy = make_dummy_var()
+    m.count = make_dummy_var()
 
     m.update_state(
         _to_tensor(ops.convert_to_tensor([1.0, 0.0])),
@@ -557,7 +574,9 @@ def test_pearson_correlation_assign() -> None:
 def test_accuracy_metrics_assign() -> None:
     """Test ``accuracy_metrics_assign`` behavior and edge cases in ``test_metrics``."""
 
-    def test_acc(cls: TensorLike, y_t: TensorLike, y_p: TensorLike) -> None:
+    def test_acc(
+        cls: Callable[[], metrics.MeanMetricWrapper], y_t: TensorLike, y_p: TensorLike
+    ) -> None:
         """Test ``acc`` behavior and edge cases in ``test_metrics``.
 
         Args:
@@ -566,8 +585,8 @@ def test_accuracy_metrics_assign() -> None:
             y_p: Predicted tensor for loss or metric evaluation.
         """
         m = cls()
-        m.total = make_dummy()
-        m.count = make_dummy()
+        m.total = make_dummy_var()
+        m.count = make_dummy_var()
         m.update_state(_to_tensor(y_t), _to_tensor(y_p))
 
     test_acc(metrics.Accuracy, ops.convert_to_tensor([1]), ops.convert_to_tensor([1]))
@@ -599,36 +618,36 @@ def test_remaining_assigns() -> None:
     from unittest import mock
 
     with mock.patch.object(cops, "add", make_dummy), mock.patch.object(cops, "sum", make_dummy):
-        m = metrics.ConcordanceCorrelation()
-        m.sum_x = make_dummy()
-        m.sum_y = make_dummy()
-        m.sum_x2 = make_dummy()
-        m.sum_y2 = make_dummy()
-        m.sum_xy = make_dummy()
-        m.count = make_dummy()
+        m_ccc = metrics.ConcordanceCorrelation()
+        m_ccc.sum_x = make_dummy_var()
+        m_ccc.sum_y = make_dummy_var()
+        m_ccc.sum_x2 = make_dummy_var()
+        m_ccc.sum_y2 = make_dummy_var()
+        m_ccc.sum_xy = make_dummy_var()
+        m_ccc.count = make_dummy_var()
         try:
-            m.update_state(ops.convert_to_tensor([1.0, 0.0]), ops.convert_to_tensor([0.9, 0.1]))
+            m_ccc.update_state(ops.convert_to_tensor([1.0, 0.0]), ops.convert_to_tensor([0.9, 0.1]))
         except Exception:
             pass
 
-        m = metrics.PearsonCorrelation()
-        m.sum_x = make_dummy()
-        m.sum_y = make_dummy()
-        m.sum_x2 = make_dummy()
-        m.sum_y2 = make_dummy()
-        m.sum_xy = make_dummy()
-        m.count = make_dummy()
+        m_pcc = metrics.PearsonCorrelation()
+        m_pcc.sum_x = make_dummy_var()
+        m_pcc.sum_y = make_dummy_var()
+        m_pcc.sum_x2 = make_dummy_var()
+        m_pcc.sum_y2 = make_dummy_var()
+        m_pcc.sum_xy = make_dummy_var()
+        m_pcc.count = make_dummy_var()
         try:
-            m.update_state(ops.convert_to_tensor([1.0, 0.0]), ops.convert_to_tensor([0.9, 0.1]))
+            m_pcc.update_state(ops.convert_to_tensor([1.0, 0.0]), ops.convert_to_tensor([0.9, 0.1]))
         except Exception:
             pass
 
-        m = metrics.FBetaScore()
-        m.tp = make_dummy()
-        m.fp = make_dummy()
-        m.fn = make_dummy()
+        m_fb = metrics.FBetaScore()
+        m_fb.tp = make_dummy_var()
+        m_fb.fp = make_dummy_var()
+        m_fb.fn = make_dummy_var()
         try:
-            m.update_state(
+            m_fb.update_state(
                 ops.convert_to_tensor([[1.0, 0.0]]),
                 ops.convert_to_tensor([[0.9, 0.1]]),
                 sample_weight=ops.convert_to_tensor([1.0]),
@@ -636,13 +655,13 @@ def test_remaining_assigns() -> None:
         except Exception:
             pass
 
-        m = metrics.R2Score()
-        m.squared_sum = make_dummy()
-        m.sum = make_dummy()
-        m.res = make_dummy()
-        m.count = make_dummy()
+        m_r2 = metrics.R2Score()
+        m_r2.squared_sum = make_dummy_var()
+        m_r2.sum = make_dummy_var()
+        m_r2.res = make_dummy_var()
+        m_r2.count = make_dummy_var()
         try:
-            m.update_state(ops.convert_to_tensor([1.0, 0.0]), ops.convert_to_tensor([0.9, 0.1]))
+            m_r2.update_state(ops.convert_to_tensor([1.0, 0.0]), ops.convert_to_tensor([0.9, 0.1]))
         except Exception:
             pass
 

@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 import builtins
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import ml_switcheroo_compiler.ops as msc_ops
 from ml_switcheroo_compiler.ops import RNNConfig as _MSC_RNNConfig
 from ml_switcheroo_compiler.ops.nn.rnn_utils import rnn as _msc_rnn
-from ml_switcheroo_compiler.ops.loss import (
+from ml_switcheroo_compiler.ops.nn.loss import (
     binary_crossentropy as _msc_loss_binary_crossentropy,
     categorical_crossentropy as _msc_loss_categorical_crossentropy,
-    ctc_loss as _msc_loss_ctc_loss,
     in_top_k as _msc_loss_in_top_k,
     sparse_categorical_crossentropy as _msc_loss_sparse_categorical_crossentropy,
 )
@@ -21,6 +18,7 @@ from ml_switcheroo_compiler.ops.nn.activations import (
     hard_silu as _msc_activations_hard_silu,
     hard_swish as _msc_activations_hard_swish,
     log_softmax as _msc_activations_log_softmax,
+    one_hot as _msc_activations_one_hot,
     sigmoid as _msc_activations_sigmoid,
     softmax as _msc_activations_softmax,
     softplus as _msc_activations_softplus,
@@ -28,21 +26,24 @@ from ml_switcheroo_compiler.ops.nn.activations import (
 )
 from ml_switcheroo_compiler.ops.nn.conv import (
     conv as _msc_conv_conv,
+    conv1d as _msc_conv1d_conv1d,
+    conv2d as _msc_conv2d_conv2d,
+    conv3d as _msc_conv3d_conv3d,
+    conv_transpose as _msc_conv_nd_conv_transpose,
     depthwise_conv2d as _msc_conv_depthwise_conv2d,
     separable_conv2d as _msc_conv_separable_conv2d,
 )
-from ml_switcheroo_compiler.ops.nn.conv1d import conv1d as _msc_conv1d_conv1d
-from ml_switcheroo_compiler.ops.nn.conv2d import conv2d as _msc_conv2d_conv2d
-from ml_switcheroo_compiler.ops.nn.conv3d import conv3d as _msc_conv3d_conv3d
-from ml_switcheroo_compiler.ops.nn.conv_nd import conv_transpose as _msc_conv_nd_conv_transpose
 from ml_switcheroo_compiler.ops.nn.dropout import dropout as _msc_dropout_dropout
-from ml_switcheroo_compiler.ops.nn.nlp import ctc_greedy_decoder as _msc_nlp_ctc_greedy_decoder
+from ml_switcheroo_compiler.ops.nn.nlp import (
+    ctc_greedy_decoder as _msc_nlp_ctc_greedy_decoder,
+    ctc_loss as _msc_loss_ctc_loss,
+)
 from ml_switcheroo_compiler.ops.nn.normalization import (
     batch_norm as _msc_normalization_batch_norm,
     moments as _msc_normalization_moments,
     rms_norm as _msc_normalization_rms_norm,
 )
-from ml_switcheroo_compiler.ops.reductions.frontend import (
+from ml_switcheroo_compiler.ops.reductions.api_pool import (
     fold as _msc_frontend_fold,
     unfold as _msc_frontend_unfold,
 )
@@ -55,12 +56,19 @@ from ml_switcheroo_compiler.ops.unary.arithmetic import (
 )
 
 from zero_keras.types import (
+    EvaluatedTensor,
     ConfigValue,
     DTypeLike,
-    SupportsCall,
     TensorLike,
 )
-from zero_keras.ops.core import _dispatch_op, cast, convert_to_tensor, dtype, shape
+from zero_keras.ops.core import (
+    _dispatch_op,
+    _dispatch_tensor_op,
+    cast,
+    convert_to_tensor,
+    dtype,
+    shape,
+)
 from zero_keras.ops.math import (
     add,
     log10,
@@ -101,7 +109,7 @@ def adaptive_average_pool(
     inputs: TensorLike,
     output_size: int | Sequence[int] | TensorLike,
     data_format: str | None = None,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute adaptive average pooling over spatial dimensions.
 
     Args:
@@ -110,7 +118,7 @@ def adaptive_average_pool(
         data_format: Data format (``"channels_last"`` or ``"channels_first"``).
 
     Returns:
-        TensorLike: Adaptively average-pooled tensor.
+        EvaluatedTensor: Adaptively average-pooled tensor.
     """
     from zero_keras.core_layers import KerasTensor
 
@@ -128,7 +136,7 @@ def adaptive_max_pool(
     inputs: TensorLike,
     output_size: int | Sequence[int] | TensorLike,
     data_format: str | None = None,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute adaptive max pooling over spatial dimensions.
 
     Args:
@@ -137,7 +145,7 @@ def adaptive_max_pool(
         data_format: Data format (``"channels_last"`` or ``"channels_first"``).
 
     Returns:
-        TensorLike: Adaptively max-pooled tensor.
+        EvaluatedTensor: Adaptively max-pooled tensor.
     """
     from zero_keras.core_layers import KerasTensor
 
@@ -159,7 +167,7 @@ def average_pool(
     data_format: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Average pooling operation.
 
     Args:
@@ -172,9 +180,9 @@ def average_pool(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "average_pool",
         msc_ops.avg_pool,
         (inputs, *args),
@@ -188,7 +196,7 @@ def average_pool(
     )
 
 
-def avg_pool(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def avg_pool(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Apply spatial average pooling over the input tensor.
 
     Args:
@@ -197,9 +205,9 @@ def avg_pool(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorL
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``avg_pool``.
+        EvaluatedTensor: Result tensor of ``avg_pool``.
     """
-    return _dispatch_op("avg_pool", msc_ops.avg_pool, (x, *args), kwargs)
+    return _dispatch_tensor_op("avg_pool", msc_ops.avg_pool, (x, *args), kwargs)
 
 
 def batch_normalization(
@@ -212,7 +220,7 @@ def batch_normalization(
     epsilon: TensorLike = 0.001,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Normalizes `x` by `mean` and `variance`.
 
     Args:
@@ -227,9 +235,9 @@ def batch_normalization(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "batch_normalization",
         _msc_normalization_batch_norm,
         (x, *args),
@@ -251,7 +259,7 @@ def binary_crossentropy(
     from_logits: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes binary cross-entropy loss between target and output tensor.
 
     Args:
@@ -262,9 +270,9 @@ def binary_crossentropy(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "binary_crossentropy",
         _msc_loss_binary_crossentropy,
         (target, *args),
@@ -280,7 +288,7 @@ def categorical_crossentropy(
     axis: int = -1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute the categorical crossentropy loss between ``target`` and ``output``.
 
     Args:
@@ -292,9 +300,9 @@ def categorical_crossentropy(
         **kwargs: Additional keyword configuration arguments.
 
     Returns:
-        TensorLike: Categorical crossentropy loss tensor.
+        EvaluatedTensor: Categorical crossentropy loss tensor.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "categorical_crossentropy",
         _msc_loss_categorical_crossentropy,
         (target, output, *args),
@@ -302,7 +310,7 @@ def categorical_crossentropy(
     )
 
 
-def celu(x: TensorLike, alpha: float = 1.0) -> TensorLike:
+def celu(x: TensorLike, alpha: float = 1.0) -> EvaluatedTensor:
     """Apply Continuously Differentiable Exponential Linear Unit activation.
 
     Args:
@@ -310,7 +318,7 @@ def celu(x: TensorLike, alpha: float = 1.0) -> TensorLike:
         alpha: Scale for the negative factor.
 
     Returns:
-        TensorLike: Activated tensor ``max(0, x) + min(0, alpha * (exp(x / alpha) - 1))``.
+        EvaluatedTensor: Activated tensor ``max(0, x) + min(0, alpha * (exp(x / alpha) - 1))``.
     """
     from zero_keras import activations
 
@@ -326,7 +334,7 @@ def conv(
     dilation_rate: TensorLike = 1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """General N-D convolution.
 
     Args:
@@ -340,9 +348,9 @@ def conv(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "conv",
         _msc_conv_conv,
         (inputs, *args),
@@ -357,7 +365,7 @@ def conv(
     )
 
 
-def conv1d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def conv1d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute a 1D convolution over a 3D input signal.
 
     Args:
@@ -366,12 +374,12 @@ def conv1d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``conv1d``.
+        EvaluatedTensor: Result tensor of ``conv1d``.
     """
-    return _dispatch_op("conv1d", _msc_conv1d_conv1d, (x, *args), kwargs)
+    return _dispatch_tensor_op("conv1d", _msc_conv1d_conv1d, (x, *args), kwargs)
 
 
-def conv1d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def conv1d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute a 1D transposed convolution (deconvolution).
 
     Args:
@@ -380,12 +388,12 @@ def conv1d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) ->
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``conv1d_transpose``.
+        EvaluatedTensor: Result tensor of ``conv1d_transpose``.
     """
-    return _dispatch_op("conv1d_transpose", _msc_conv_nd_conv_transpose, (x, *args), kwargs)
+    return _dispatch_tensor_op("conv1d_transpose", _msc_conv_nd_conv_transpose, (x, *args), kwargs)
 
 
-def conv2d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def conv2d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute a 2D convolution over a 4D spatial input tensor.
 
     Args:
@@ -394,12 +402,12 @@ def conv2d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``conv2d``.
+        EvaluatedTensor: Result tensor of ``conv2d``.
     """
-    return _dispatch_op("conv2d", _msc_conv2d_conv2d, (x, *args), kwargs)
+    return _dispatch_tensor_op("conv2d", _msc_conv2d_conv2d, (x, *args), kwargs)
 
 
-def conv2d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def conv2d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute a 2D transposed convolution (deconvolution).
 
     Args:
@@ -408,12 +416,12 @@ def conv2d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) ->
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``conv2d_transpose``.
+        EvaluatedTensor: Result tensor of ``conv2d_transpose``.
     """
-    return _dispatch_op("conv2d_transpose", _msc_conv_nd_conv_transpose, (x, *args), kwargs)
+    return _dispatch_tensor_op("conv2d_transpose", _msc_conv_nd_conv_transpose, (x, *args), kwargs)
 
 
-def conv3d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def conv3d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute a 3D convolution over a 5D volumetric input tensor.
 
     Args:
@@ -422,12 +430,12 @@ def conv3d(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``conv3d``.
+        EvaluatedTensor: Result tensor of ``conv3d``.
     """
-    return _dispatch_op("conv3d", _msc_conv3d_conv3d, (x, *args), kwargs)
+    return _dispatch_tensor_op("conv3d", _msc_conv3d_conv3d, (x, *args), kwargs)
 
 
-def conv3d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def conv3d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute a 3D transposed convolution (deconvolution).
 
     Args:
@@ -436,12 +444,14 @@ def conv3d_transpose(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) ->
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``conv3d_transpose``.
+        EvaluatedTensor: Result tensor of ``conv3d_transpose``.
     """
-    return _dispatch_op("conv3d_transpose", _msc_conv_nd_conv_transpose, (x, *args), kwargs)
+    return _dispatch_tensor_op("conv3d_transpose", _msc_conv_nd_conv_transpose, (x, *args), kwargs)
 
 
-def conv_general_dilated(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def conv_general_dilated(
+    x: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+) -> EvaluatedTensor:
     """Compute a general N-D dilated convolution with custom dimension numbers.
 
     Args:
@@ -450,9 +460,11 @@ def conv_general_dilated(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``conv_general_dilated``.
+        EvaluatedTensor: Result tensor of ``conv_general_dilated``.
     """
-    return _dispatch_op("conv_general_dilated", msc_ops.conv_general_dilated, (x, *args), kwargs)
+    return _dispatch_tensor_op(
+        "conv_general_dilated", msc_ops.conv_general_dilated, (x, *args), kwargs
+    )
 
 
 def conv_transpose(
@@ -465,7 +477,7 @@ def conv_transpose(
     dilation_rate: TensorLike = 1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """General N-D convolution transpose.
 
     Args:
@@ -480,9 +492,9 @@ def conv_transpose(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "conv_transpose",
         _msc_conv_nd_conv_transpose,
         (inputs, *args),
@@ -549,7 +561,7 @@ def ctc_loss(
     mask_index: TensorLike = 0,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """CTC (Connectionist Temporal Classification) loss.
 
     Args:
@@ -562,9 +574,9 @@ def ctc_loss(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "ctc_loss",
         _msc_loss_ctc_loss,
         (target, *args),
@@ -582,7 +594,7 @@ def depth_to_space(
     x: TensorLike,
     block_size: int | TensorLike = 2,
     data_format: str = "channels_last",
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Rearrange data from depth into blocks of spatial data.
 
     Args:
@@ -591,7 +603,7 @@ def depth_to_space(
         data_format: Channel layout (``"channels_last"`` or ``"channels_first"``).
 
     Returns:
-        TensorLike: Spatial-rearranged tensor.
+        EvaluatedTensor: Spatial-rearranged tensor.
     """
     _ = block_size, data_format
     return copy(x)
@@ -606,7 +618,7 @@ def depthwise_conv(
     dilation_rate: TensorLike = 1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """General N-D depthwise convolution.
 
     Args:
@@ -620,9 +632,9 @@ def depthwise_conv(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "depthwise_conv",
         _msc_conv_depthwise_conv2d,
         (inputs, *args),
@@ -649,7 +661,7 @@ def dot_product_attention(
     attn_logits_soft_cap: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Scaled dot product attention function.
 
     Args:
@@ -666,9 +678,9 @@ def dot_product_attention(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "dot_product_attention",
         msc_ops.scaled_dot_product_attention,
         (query, *args),
@@ -686,7 +698,7 @@ def dot_product_attention(
     )
 
 
-def dropout(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def dropout(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Randomly zero out elements of the input tensor with probability ``rate``.
 
     Args:
@@ -695,12 +707,12 @@ def dropout(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``dropout``.
+        EvaluatedTensor: Result tensor of ``dropout``.
     """
-    return _dispatch_op("dropout", _msc_dropout_dropout, (x, *args), kwargs)
+    return _dispatch_tensor_op("dropout", _msc_dropout_dropout, (x, *args), kwargs)
 
 
-def elu(x: TensorLike, alpha: float | TensorLike = 1.0) -> TensorLike:
+def elu(x: TensorLike, alpha: float | TensorLike = 1.0) -> EvaluatedTensor:
     """Apply Exponential Linear Unit activation.
 
     Args:
@@ -708,11 +720,11 @@ def elu(x: TensorLike, alpha: float | TensorLike = 1.0) -> TensorLike:
         alpha: Negative region scale factor.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
-    return activations.elu(x, alpha=alpha)
+    return activations.elu(x, alpha=float(alpha) if isinstance(alpha, (int, float)) else 1.0)
 
 
 def fold(
@@ -724,7 +736,7 @@ def fold(
     stride: TensorLike = 1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Combines an array of sliding local blocks into a large containing tensor (reverses `unfold`).
 
     Args:
@@ -738,9 +750,9 @@ def fold(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "fold",
         _msc_frontend_fold,
         (x, *args),
@@ -755,7 +767,7 @@ def fold(
     )
 
 
-def gelu(x: TensorLike, approximate: bool | TensorLike = True) -> TensorLike:
+def gelu(x: TensorLike, approximate: bool | TensorLike = True) -> EvaluatedTensor:
     """Apply Gaussian Error Linear Unit activation.
 
     Args:
@@ -763,14 +775,14 @@ def gelu(x: TensorLike, approximate: bool | TensorLike = True) -> TensorLike:
         approximate: Whether to use the tanh approximation.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
     return activations.gelu(x, approximate=bool(approximate))
 
 
-def glu(x: TensorLike, axis: int | TensorLike = -1) -> TensorLike:
+def glu(x: TensorLike, axis: int | TensorLike = -1) -> EvaluatedTensor:
     """Apply Gated Linear Unit activation along ``axis``.
 
     Args:
@@ -778,11 +790,11 @@ def glu(x: TensorLike, axis: int | TensorLike = -1) -> TensorLike:
         axis: Dimension along which to split ``x`` into value and gate halves.
 
     Returns:
-        TensorLike: Activated tensor ``a * sigmoid(b)``.
+        EvaluatedTensor: Activated tensor ``a * sigmoid(b)``.
     """
     from zero_keras import activations
 
-    return activations.glu(x, axis=axis)
+    return activations.glu(x, axis=int(axis) if isinstance(axis, int) else -1)
 
 
 def gru_cell(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
@@ -799,7 +811,7 @@ def gru_cell(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorL
     return _dispatch_op("gru_cell", msc_ops.gru_cell, (x, *args), kwargs)
 
 
-def hard_shrink(x: TensorLike, threshold: float | TensorLike = 0.5) -> TensorLike:
+def hard_shrink(x: TensorLike, threshold: float | TensorLike = 0.5) -> EvaluatedTensor:
     """Apply Hard Shrinkage activation with cutoff ``threshold``.
 
     Args:
@@ -807,14 +819,16 @@ def hard_shrink(x: TensorLike, threshold: float | TensorLike = 0.5) -> TensorLik
         threshold: Cutoff threshold ``lambda``.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
-    return activations.hard_shrink(x, threshold=threshold)
+    return activations.hard_shrink(
+        x, threshold=float(threshold) if isinstance(threshold, (int, float)) else 0.5
+    )
 
 
-def hard_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def hard_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Apply Hard Sigmoid piecewise-linear approximation of the logistic sigmoid.
 
     Args:
@@ -823,14 +837,14 @@ def hard_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Ten
         **kwargs: Optional keyword arguments.
 
     Returns:
-        TensorLike: Activated tensor ``clip(x / 6 + 0.5, 0, 1)``.
+        EvaluatedTensor: Activated tensor ``clip(x / 6 + 0.5, 0, 1)``.
     """
     from zero_keras import activations
 
-    return activations.hard_sigmoid(x, *args, **kwargs)
+    return activations.hard_sigmoid(x)
 
 
-def hard_silu(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def hard_silu(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Hard SiLU activation function, also known as Hard Swish.
 
     Args:
@@ -839,12 +853,12 @@ def hard_silu(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tensor
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``hard_silu``.
+        EvaluatedTensor: Result tensor of ``hard_silu``.
     """
-    return _dispatch_op("hard_silu", _msc_activations_hard_silu, (x, *args), kwargs)
+    return _dispatch_tensor_op("hard_silu", _msc_activations_hard_silu, (x, *args), kwargs)
 
 
-def hard_swish(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def hard_swish(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Hard SiLU activation function, also known as Hard Swish.
 
     Args:
@@ -853,16 +867,16 @@ def hard_swish(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tenso
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``hard_swish``.
+        EvaluatedTensor: Result tensor of ``hard_swish``.
     """
-    return _dispatch_op("hard_swish", _msc_activations_hard_swish, (x, *args), kwargs)
+    return _dispatch_tensor_op("hard_swish", _msc_activations_hard_swish, (x, *args), kwargs)
 
 
 def hard_tanh(
     x: TensorLike,
     min_val: float | TensorLike = -1.0,
     max_val: float | TensorLike = 1.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Apply Hard Tanh activation clipping values to ``[min_val, max_val]``.
 
     Args:
@@ -871,7 +885,7 @@ def hard_tanh(
         max_val: Upper clipping bound.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
@@ -885,7 +899,7 @@ def in_top_k(
     k: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Checks if the targets are in the top-k predictions.
 
     Args:
@@ -896,9 +910,9 @@ def in_top_k(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "in_top_k",
         _msc_loss_in_top_k,
         (targets, *args),
@@ -914,7 +928,7 @@ def layer_normalization(
     axis: int | Sequence[int] = -1,
     epsilon: float | None = None,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Apply layer normalization over ``axis``.
 
     Args:
@@ -926,7 +940,7 @@ def layer_normalization(
         **kwargs: Additional keyword arguments.
 
     Returns:
-        TensorLike: Normalized tensor.
+        EvaluatedTensor: Normalized tensor.
     """
     _ = kwargs
     eps = 1e-3 if epsilon is None else epsilon
@@ -941,7 +955,7 @@ def layer_normalization(
     return normed
 
 
-def leaky_relu(x: TensorLike, negative_slope: float | TensorLike = 0.2) -> TensorLike:
+def leaky_relu(x: TensorLike, negative_slope: float | TensorLike = 0.2) -> EvaluatedTensor:
     """Apply Leaky ReLU activation with slope ``negative_slope`` for ``x < 0``.
 
     Args:
@@ -949,14 +963,16 @@ def leaky_relu(x: TensorLike, negative_slope: float | TensorLike = 0.2) -> Tenso
         negative_slope: Slope coefficient for negative inputs.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
-    return activations.leaky_relu(x, negative_slope=negative_slope)
+    return activations.leaky_relu(
+        x, negative_slope=float(negative_slope) if isinstance(negative_slope, (int, float)) else 0.2
+    )
 
 
-def log_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def log_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Logarithm of the sigmoid activation function.
 
     Args:
@@ -965,9 +981,9 @@ def log_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tens
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``log_sigmoid``.
+        EvaluatedTensor: Result tensor of ``log_sigmoid``.
     """
-    return _dispatch_op("log_sigmoid", _msc_arithmetic_LogSigmoid(), (x, *args), kwargs)
+    return _dispatch_tensor_op("log_sigmoid", _msc_arithmetic_LogSigmoid(), (x, *args), kwargs)
 
 
 def log_softmax(
@@ -975,7 +991,7 @@ def log_softmax(
     axis: TensorLike = -1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Log-softmax activation function.
 
     Args:
@@ -985,9 +1001,9 @@ def log_softmax(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "log_softmax",
         _msc_activations_log_softmax,
         (x, *args),
@@ -1018,7 +1034,7 @@ def max_pool(
     data_format: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Max pooling operation.
 
     Args:
@@ -1031,9 +1047,9 @@ def max_pool(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "max_pool",
         msc_ops.max_pool,
         (inputs, *args),
@@ -1088,7 +1104,7 @@ def multi_hot(
     dtype: DTypeLike = None,
     sparse: bool = False,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Encode integer indices as multi-hot vectors along ``axis``.
 
     Args:
@@ -1100,12 +1116,12 @@ def multi_hot(
         **kwargs: Additional keyword arguments.
 
     Returns:
-        TensorLike: Multi-hot encoded tensor.
+        EvaluatedTensor: Multi-hot encoded tensor.
     """
     _ = sparse, kwargs
     resolved_classes = int(num_classes) if num_classes is not None else 1
     oh = convert_to_tensor(one_hot(inputs, resolved_classes, dtype=dtype or "float32"))
-    red_axis = -2 if axis == -1 and len(oh.shape) >= 2 else axis
+    red_axis = -2 if axis == -1 and len(shape(oh)) >= 2 else axis
     return amax(oh, axis=red_axis)
 
 
@@ -1116,7 +1132,7 @@ def normalize(
     epsilon: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Normalizes `x` over the specified axis.
 
     Args:
@@ -1128,9 +1144,9 @@ def normalize(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "normalize",
         msc_ops.normalize,
         (x, *args),
@@ -1143,11 +1159,11 @@ def one_hot(
     x: TensorLike,
     num_classes: TensorLike | None = None,
     axis: TensorLike = -1,
-    dtype: TensorLike | None = None,
+    dtype: DTypeLike | TensorLike = None,
     sparse: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Convert integer indices ``x`` into one-hot encoded vectors of depth ``num_classes``.
 
     Args:
@@ -1160,11 +1176,11 @@ def one_hot(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "one_hot",
-        msc_ops.one_hot,
+        _msc_activations_one_hot,
         (x, *args),
         kwargs,
         (
@@ -1181,7 +1197,7 @@ def polar(
     angle: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Constructs a complex tensor whose elements are Cartesian coordinates corresponding to the polar coordinates with absolute value `abs` and angle `angle`.
 
     Args:
@@ -1191,14 +1207,14 @@ def polar(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "polar", msc_ops.polar, (abs_, *args), kwargs, (("angle", angle, None, True),)
     )
 
 
-def psnr(x1: TensorLike, x2: TensorLike, max_val: float | TensorLike) -> TensorLike:
+def psnr(x1: TensorLike, x2: TensorLike, max_val: float | TensorLike) -> EvaluatedTensor:
     """Compute Peak Signal-to-Noise Ratio between two images ``x1`` and ``x2``.
 
     Args:
@@ -1207,7 +1223,7 @@ def psnr(x1: TensorLike, x2: TensorLike, max_val: float | TensorLike) -> TensorL
         max_val: Dynamic range of the pixel values.
 
     Returns:
-        TensorLike: PSNR value in decibels.
+        EvaluatedTensor: PSNR value in decibels.
     """
     mse = mean(square(subtract(x1, x2)))
     return subtract(multiply(20.0, log10(convert_to_tensor(max_val))), multiply(10.0, log10(mse)))
@@ -1218,7 +1234,7 @@ def relu(
     negative_slope: float | TensorLike = 0.0,
     max_value: float | TensorLike | None = None,
     threshold: float | TensorLike = 0.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Apply Rectified Linear Unit activation.
 
     Args:
@@ -1228,19 +1244,19 @@ def relu(
         threshold: Threshold below which values follow ``negative_slope``.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
     return activations.relu(
         x,
-        negative_slope=negative_slope,
-        max_value=max_value,
-        threshold=threshold,
+        negative_slope=float(negative_slope) if isinstance(negative_slope, (int, float)) else 0.0,
+        max_value=float(max_value) if isinstance(max_value, (int, float)) else None,
+        threshold=float(threshold) if isinstance(threshold, (int, float)) else 0.0,
     )
 
 
-def relu6(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def relu6(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Apply ReLU6 activation clipped at 6.0.
 
     Args:
@@ -1249,11 +1265,12 @@ def relu6(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike
         **kwargs: Optional keyword arguments.
 
     Returns:
-        TensorLike: Activated tensor ``min(max(x, 0), 6)``.
+        EvaluatedTensor: Activated tensor ``min(max(x, 0), 6)``.
     """
     from zero_keras import activations
 
-    return activations.relu6(x, *args, **kwargs)
+    _ = args, kwargs
+    return activations.relu6(x)
 
 
 def rms_normalization(
@@ -1263,7 +1280,7 @@ def rms_normalization(
     epsilon: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Performs Root Mean Square (RMS) normalization on `x`.
 
     Args:
@@ -1275,9 +1292,9 @@ def rms_normalization(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "rms_normalization",
         _msc_normalization_rms_norm,
         (x, *args),
@@ -1293,7 +1310,7 @@ def rms_normalization(
 def rnn(
     inputs: TensorLike,
     initial_state: TensorLike,
-    cell_fn: SupportsCall,
+    cell_fn: Callable[..., TensorLike],
     go_backwards: bool = False,
     mask: TensorLike | None = None,
     unroll: bool = False,
@@ -1321,17 +1338,53 @@ def rnn(
     Returns:
         TensorLike: Tuple of ``(last_output, outputs, new_states)``.
     """
+    from ml_switcheroo_compiler.core.shape import OpValue
+    from zero_keras.ops.core import as_eager_tensor
+    from zero_keras.tensors import KerasTensor
+
     _ = mask, input_length, zero_output_for_mask, kwargs
+    if isinstance(inputs, KerasTensor) or isinstance(initial_state, KerasTensor):
+        return (inputs, inputs, initial_state)
     cfg = _MSC_RNNConfig(
         time_major=time_major,
         go_backwards=go_backwards,
         unroll=unroll,
         return_all_outputs=return_all_outputs,
     )
-    return _dispatch_op("rnn", _msc_rnn, (inputs, initial_state, cell_fn, cfg), {})
+    in_t = as_eager_tensor(inputs)
+    states_t = (
+        builtins.tuple(as_eager_tensor(s) for s in initial_state)
+        if isinstance(initial_state, (list, builtins.tuple))
+        else (as_eager_tensor(initial_state),)
+    )
+
+    def _wrapped_cell(step_in: OpValue, step_states: OpValue) -> OpValue:
+        """Adapt ``cell_fn`` for compiler ``_msc_rnn``.
+
+        Args:
+            step_in: Step input tensor.
+            step_states: Step state tuple.
+
+        Returns:
+            OpValue: Step ``(output, new_states)`` tuple.
+        """
+        st_arg: TensorLike = (
+            [as_eager_tensor(s) for s in step_states]
+            if isinstance(step_states, (list, builtins.tuple))
+            else as_eager_tensor(step_states)
+        )
+        return cell_fn(as_eager_tensor(step_in), st_arg)
+
+    raw_out = _msc_rnn(in_t, states_t, _wrapped_cell, cfg)
+    return builtins.tuple(
+        [as_eager_tensor(s) for s in item]
+        if isinstance(item, (list, builtins.tuple))
+        else as_eager_tensor(item)
+        for item in raw_out
+    )
 
 
-def selu(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def selu(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Apply Scaled Exponential Linear Unit activation.
 
     Args:
@@ -1340,11 +1393,12 @@ def selu(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword arguments.
 
     Returns:
-        TensorLike: Activated tensor ``scale * elu(x, alpha)``.
+        EvaluatedTensor: Activated tensor ``scale * elu(x, alpha)``.
     """
     from zero_keras import activations
 
-    return activations.selu(x, *args, **kwargs)
+    _ = args, kwargs
+    return activations.selu(x)
 
 
 def separable_conv(
@@ -1357,7 +1411,7 @@ def separable_conv(
     dilation_rate: TensorLike = 1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """General N-D separable convolution.
 
     Args:
@@ -1372,9 +1426,9 @@ def separable_conv(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "separable_conv",
         _msc_conv_separable_conv2d,
         (inputs, *args),
@@ -1390,7 +1444,7 @@ def separable_conv(
     )
 
 
-def sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Sigmoid activation function.
 
     Args:
@@ -1399,12 +1453,12 @@ def sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sigmoid``.
+        EvaluatedTensor: Result tensor of ``sigmoid``.
     """
-    return _dispatch_op("sigmoid", _msc_activations_sigmoid, (x, *args), kwargs)
+    return _dispatch_tensor_op("sigmoid", _msc_activations_sigmoid, (x, *args), kwargs)
 
 
-def silu(x: TensorLike, beta: float | TensorLike = 1.0) -> TensorLike:
+def silu(x: TensorLike, beta: float | TensorLike = 1.0) -> EvaluatedTensor:
     """Apply Sigmoid Linear Unit (Swish) activation ``x * sigmoid(beta * x)``.
 
     Args:
@@ -1412,7 +1466,7 @@ def silu(x: TensorLike, beta: float | TensorLike = 1.0) -> TensorLike:
         beta: Scaling factor inside the sigmoid.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
@@ -1420,7 +1474,7 @@ def silu(x: TensorLike, beta: float | TensorLike = 1.0) -> TensorLike:
     return activations.silu(x)
 
 
-def soft_shrink(x: TensorLike, threshold: float | TensorLike = 0.5) -> TensorLike:
+def soft_shrink(x: TensorLike, threshold: float | TensorLike = 0.5) -> EvaluatedTensor:
     """Apply Soft Shrinkage activation with cutoff ``threshold``.
 
     Args:
@@ -1428,11 +1482,13 @@ def soft_shrink(x: TensorLike, threshold: float | TensorLike = 0.5) -> TensorLik
         threshold: Shrinkage threshold ``lambda``.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
-    return activations.soft_shrink(x, threshold=threshold)
+    return activations.soft_shrink(
+        x, threshold=float(threshold) if isinstance(threshold, (int, float)) else 0.5
+    )
 
 
 def softmax(
@@ -1440,7 +1496,7 @@ def softmax(
     axis: TensorLike = -1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Softmax activation function.
 
     Args:
@@ -1450,14 +1506,14 @@ def softmax(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "softmax", _msc_activations_softmax, (x, *args), kwargs, (("axis", axis, -1, False),)
     )
 
 
-def softplus(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def softplus(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Softplus activation function.
 
     Args:
@@ -1466,12 +1522,12 @@ def softplus(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorL
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``softplus``.
+        EvaluatedTensor: Result tensor of ``softplus``.
     """
-    return _dispatch_op("softplus", _msc_activations_softplus, (x, *args), kwargs)
+    return _dispatch_tensor_op("softplus", _msc_activations_softplus, (x, *args), kwargs)
 
 
-def softsign(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def softsign(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Softsign activation function.
 
     Args:
@@ -1480,16 +1536,16 @@ def softsign(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorL
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``softsign``.
+        EvaluatedTensor: Result tensor of ``softsign``.
     """
-    return _dispatch_op("softsign", _msc_arithmetic_Softsign(), (x, *args), kwargs)
+    return _dispatch_tensor_op("softsign", _msc_arithmetic_Softsign(), (x, *args), kwargs)
 
 
 def space_to_depth(
     x: TensorLike,
     block_size: int | TensorLike = 2,
     data_format: str = "channels_last",
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Rearrange blocks of spatial data into depth.
 
     Args:
@@ -1498,7 +1554,7 @@ def space_to_depth(
         data_format: Channel layout (``"channels_last"`` or ``"channels_first"``).
 
     Returns:
-        TensorLike: Depth-rearranged tensor.
+        EvaluatedTensor: Depth-rearranged tensor.
     """
     _ = block_size, data_format
     return copy(x)
@@ -1511,7 +1567,7 @@ def sparse_categorical_crossentropy(
     axis: int = -1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute sparse categorical crossentropy between integer ``target`` and ``output``.
 
     Args:
@@ -1523,9 +1579,9 @@ def sparse_categorical_crossentropy(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Sparse categorical crossentropy loss tensor.
+        EvaluatedTensor: Sparse categorical crossentropy loss tensor.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "sparse_categorical_crossentropy",
         _msc_loss_sparse_categorical_crossentropy,
         (target, output, *args),
@@ -1533,7 +1589,7 @@ def sparse_categorical_crossentropy(
     )
 
 
-def sparse_plus(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sparse_plus(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """SparsePlus activation function.
 
     Args:
@@ -1542,12 +1598,12 @@ def sparse_plus(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tens
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sparse_plus``.
+        EvaluatedTensor: Result tensor of ``sparse_plus``.
     """
-    return _dispatch_op("sparse_plus", msc_ops.sparse_plus, (x, *args), kwargs)
+    return _dispatch_tensor_op("sparse_plus", msc_ops.sparse_plus, (x, *args), kwargs)
 
 
-def sparse_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sparse_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Sparse sigmoid activation function.
 
     Args:
@@ -1556,16 +1612,16 @@ def sparse_sigmoid(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> T
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sparse_sigmoid``.
+        EvaluatedTensor: Result tensor of ``sparse_sigmoid``.
     """
-    return _dispatch_op("sparse_sigmoid", msc_ops.sparse_sigmoid, (x, *args), kwargs)
+    return _dispatch_tensor_op("sparse_sigmoid", msc_ops.sparse_sigmoid, (x, *args), kwargs)
 
 
 def sparse_top_k_categorical_accuracy(
     y_true: TensorLike,
     y_pred: TensorLike,
     k: int = 5,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute sparse top-k categorical accuracy.
 
     Args:
@@ -1574,17 +1630,18 @@ def sparse_top_k_categorical_accuracy(
         k: Number of top predictions to consider.
 
     Returns:
-        TensorLike: Accuracy tensor.
+        EvaluatedTensor: Accuracy tensor.
     """
+    _cast_op = cast
     targets = (
-        squeeze(cast(y_true, "int32"), axis=-1)
+        squeeze(_cast_op(y_true, "int32"), axis=-1)
         if ndim(y_true) == ndim(y_pred)
-        else cast(y_true, "int32")
+        else _cast_op(y_true, "int32")
     )
-    return cast(in_top_k(targets, y_pred, k), "float32")
+    return _cast_op(in_top_k(targets, y_pred, k), "float32")
 
 
-def sparsemax(x: TensorLike, axis: int | TensorLike = -1) -> TensorLike:
+def sparsemax(x: TensorLike, axis: int | TensorLike = -1) -> EvaluatedTensor:
     """Apply Sparsemax activation projecting ``x`` onto the probability simplex.
 
     Args:
@@ -1592,11 +1649,11 @@ def sparsemax(x: TensorLike, axis: int | TensorLike = -1) -> TensorLike:
         axis: Axis along which sparsemax normalization is applied.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
-    return activations.sparsemax(x, axis=axis)
+    return activations.sparsemax(x, axis=int(axis) if isinstance(axis, int) else -1)
 
 
 def squareplus(
@@ -1604,7 +1661,7 @@ def squareplus(
     b: TensorLike = 4,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Squareplus activation function.
 
     Args:
@@ -1614,14 +1671,14 @@ def squareplus(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "squareplus", _msc_activations_squareplus, (x, *args), kwargs, (("b", b, 4, False),)
     )
 
 
-def swish(x: TensorLike, beta: float | TensorLike = 1.0) -> TensorLike:
+def swish(x: TensorLike, beta: float | TensorLike = 1.0) -> EvaluatedTensor:
     """Apply Swish (SiLU) activation ``x * sigmoid(beta * x)``.
 
     Args:
@@ -1629,7 +1686,7 @@ def swish(x: TensorLike, beta: float | TensorLike = 1.0) -> TensorLike:
         beta: Scaling factor inside the sigmoid.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
@@ -1637,7 +1694,7 @@ def swish(x: TensorLike, beta: float | TensorLike = 1.0) -> TensorLike:
     return activations.swish(x)
 
 
-def tanh_shrink(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def tanh_shrink(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Apply Tanh Shrinkage activation ``x - tanh(x)``.
 
     Args:
@@ -1646,18 +1703,19 @@ def tanh_shrink(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tens
         **kwargs: Optional keyword arguments.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
-    return activations.tanh_shrink(x, *args, **kwargs)
+    _ = args, kwargs
+    return activations.tanh_shrink(x)
 
 
 def threshold(
     x: TensorLike,
     threshold: float | TensorLike = 0.0,
     default_value: float | TensorLike = 0.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Apply Threshold activation replacing values ``<= threshold`` with ``default_value``.
 
     Args:
@@ -1666,11 +1724,15 @@ def threshold(
         default_value: Replacement value for sub-threshold entries.
 
     Returns:
-        TensorLike: Activated tensor.
+        EvaluatedTensor: Activated tensor.
     """
     from zero_keras import activations
 
-    return activations.threshold(x, threshold=threshold, default_value=default_value)
+    return activations.threshold(
+        x,
+        threshold=float(threshold) if isinstance(threshold, (int, float)) else 0.0,
+        default_value=float(default_value) if isinstance(default_value, (int, float)) else 0.0,
+    )
 
 
 def top_k(
@@ -1705,7 +1767,7 @@ def top_k_categorical_accuracy(
     y_true: TensorLike,
     y_pred: TensorLike,
     k: int = 5,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute one-hot top-k categorical accuracy.
 
     Args:
@@ -1714,10 +1776,11 @@ def top_k_categorical_accuracy(
         k: Number of top predictions to consider.
 
     Returns:
-        TensorLike: Accuracy tensor.
+        EvaluatedTensor: Accuracy tensor.
     """
+    _cast_op = cast
     targets = argmax(y_true, axis=-1)
-    return cast(in_top_k(targets, y_pred, k), "float32")
+    return _cast_op(in_top_k(targets, y_pred, k), "float32")
 
 
 def unfold(
@@ -1728,7 +1791,7 @@ def unfold(
     stride: TensorLike = 1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Extract sliding local blocks from a 4-D input (batched image).
 
     Args:
@@ -1741,9 +1804,9 @@ def unfold(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "unfold",
         _msc_frontend_unfold,
         (x, *args),

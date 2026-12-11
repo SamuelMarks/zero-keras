@@ -12,7 +12,9 @@ from zero_keras.types import (
     ConfigDict,
     ConfigValue,
     KerasSerializable,
+    SupportsCall,
     SupportsGetConfig,
+    SymbolicTensorProtocol,
     TensorLike,
 )
 
@@ -145,20 +147,43 @@ def deserialize_from_registry(
 
         for k, v in list(conf.items()):
             if isinstance(v, dict) and "class_name" in v and "config" in v:
-                conf[k] = deserialize_from_registry(category, v, custom_objects=custom_objects)
+                deser_val = deserialize_from_registry(category, v, custom_objects=custom_objects)
+                conf[k] = (
+                    deser_val
+                    if isinstance(
+                        deser_val,
+                        (
+                            int,
+                            float,
+                            bool,
+                            str,
+                            tuple,
+                            list,
+                            dict,
+                            SymbolicTensorProtocol,
+                            SupportsCall,
+                        ),
+                    )
+                    or deser_val is None
+                    else v
+                )
 
         if custom_objects and class_name_raw in custom_objects:
-            custom_fn = custom_objects[class_name_raw]
+            custom_fn: ConfigValue | type[KerasSerializable] = custom_objects[class_name_raw]
             if isinstance(custom_fn, type) and issubclass(custom_fn, KerasSerializable):
                 return custom_fn.from_config(conf)
             if callable(custom_fn):
                 return custom_fn(**conf)
 
-        cls = lookup_class(category, class_name_raw)
-        if cls is not None:
-            if isinstance(cls, type) and issubclass(cls, KerasSerializable):
-                return cls.from_config(conf)
-            return cls(**conf)
+        reg_cls: ConstructorFn | type[KerasSerializable] | None = lookup_class(
+            category, class_name_raw
+        )
+        if reg_cls is not None:
+            return (
+                reg_cls.from_config(conf)
+                if isinstance(reg_cls, type) and issubclass(reg_cls, KerasSerializable)
+                else reg_cls(**conf)
+            )
 
     return config
 

@@ -5,8 +5,23 @@ from __future__ import annotations
 from collections.abc import Sequence
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer
-from zero_keras.types import TensorLike
+from zero_keras.core_layers import DTypePolicy, Layer, NestedTensorLike
+from zero_keras.types import ConfigValue, EvaluatedTensor, TensorLike, parse_shape
+
+
+def _as_tensor_seq(inputs: NestedTensorLike) -> tuple[EvaluatedTensor, ...]:
+    """Convert a nested sequence of inputs into a tuple of ``EvaluatedTensor`` values.
+
+    Args:
+        inputs: Sequence of input tensors passed to a merging layer.
+
+    Returns:
+        tuple[EvaluatedTensor, ...]: Tuple of converted tensors.
+    """
+    seq: Sequence[TensorLike] = (
+        inputs if isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes)) else ()
+    )
+    return tuple(_to_tensor(t) for t in seq)
 
 
 class Add(Layer):
@@ -34,19 +49,27 @@ class Add(Layer):
 
     """
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the elementwise sum of a sequence of input tensors.
 
         Args:
             inputs: Sequence of tensors with matching shapes.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Elementwise sum tensor.
         """
-        res = _to_tensor(inputs[0])
-        for t in inputs[1:]:
-            res = ops.add(res, _to_tensor(t))
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
+        res = tensors[0]
+        for t in tensors[1:]:
+            res = ops.add(res, t)
         return _wrap(res)
 
 
@@ -76,17 +99,25 @@ class Subtract(Layer):
 
     """
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute ``inputs[0] - inputs[1]`` elementwise.
 
         Args:
             inputs: Pair of tensors with matching shapes.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Elementwise difference tensor.
         """
-        return _wrap(ops.subtract(_to_tensor(inputs[0]), _to_tensor(inputs[1])))
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
+        return _wrap(ops.subtract(tensors[0], tensors[1]))
 
 
 class Multiply(Layer):
@@ -114,19 +145,27 @@ class Multiply(Layer):
 
     """
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the elementwise product of a sequence of input tensors.
 
         Args:
             inputs: Sequence of tensors with matching shapes.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Elementwise product tensor.
         """
-        res = _to_tensor(inputs[0])
-        for t in inputs[1:]:
-            res = ops.multiply(res, _to_tensor(t))
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
+        res = tensors[0]
+        for t in tensors[1:]:
+            res = ops.multiply(res, t)
         return _wrap(res)
 
 
@@ -155,21 +194,29 @@ class Average(Layer):
 
     """
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the elementwise mean of a sequence of input tensors.
 
         Args:
             inputs: Sequence of tensors with matching shapes.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Elementwise average tensor.
         """
-        res = _to_tensor(inputs[0])
-        for t in inputs[1:]:
-            res = ops.add(res, _to_tensor(t))
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
+        res = tensors[0]
+        for t in tensors[1:]:
+            res = ops.add(res, t)
 
-        res = ops.divide(res, _to_tensor(float(len(inputs))))
+        res = ops.divide(res, _to_tensor(float(len(tensors))))
         return _wrap(res)
 
 
@@ -198,19 +245,27 @@ class Maximum(Layer):
 
     """
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the elementwise maximum across a sequence of input tensors.
 
         Args:
             inputs: Sequence of tensors with matching shapes.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Elementwise maximum tensor.
         """
-        res = _to_tensor(inputs[0])
-        for t in inputs[1:]:
-            res = ops.maximum(res, _to_tensor(t))
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
+        res = tensors[0]
+        for t in tensors[1:]:
+            res = ops.maximum(res, t)
         return _wrap(res)
 
 
@@ -239,19 +294,27 @@ class Minimum(Layer):
 
     """
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the elementwise minimum across a sequence of input tensors.
 
         Args:
             inputs: Sequence of tensors with matching shapes.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Elementwise minimum tensor.
         """
-        res = _to_tensor(inputs[0])
-        for t in inputs[1:]:
-            res = ops.minimum(res, _to_tensor(t))
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
+        res = tensors[0]
+        for t in tensors[1:]:
+            res = ops.minimum(res, t)
         return _wrap(res)
 
 
@@ -282,7 +345,11 @@ class Concatenate(Layer):
 
     """
 
-    def __init__(self, axis: int = -1, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        axis: int = -1,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Concatenate layer.
 
         Args:
@@ -292,17 +359,24 @@ class Concatenate(Layer):
         super().__init__(**kwargs)
         self.axis = int(axis)
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Concatenate ``inputs`` along ``self.axis``.
 
         Args:
             inputs: Sequence of tensors to concatenate.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Concatenated tensor.
         """
-        tensors = tuple(_to_tensor(t) for t in inputs)
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
         return _wrap(ops.concatenate(list(tensors), self.axis))
 
 
@@ -349,7 +423,10 @@ class Dot(Layer):
     """
 
     def __init__(
-        self, axes: int | Sequence[int], normalize: bool = False, **kwargs: TensorLike
+        self,
+        axes: int | Sequence[int],
+        normalize: bool = False,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Dot product layer.
 
@@ -362,17 +439,25 @@ class Dot(Layer):
         self.axes = axes
         self.normalize = bool(normalize)
 
-    def call(self, inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the dot product (or cosine similarity) of ``inputs[0]`` and ``inputs[1]``.
 
         Args:
             inputs: Pair of tensors ``[a, b]``.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Dot product tensor.
         """
-        a, b = _to_tensor(inputs[0]), _to_tensor(inputs[1])
+        _ = args, kwargs
+        tensors = _as_tensor_seq(inputs)
+        a, b = tensors[0], tensors[1]
         axes = self.axes
         if isinstance(axes, int):
             axes = (axes, axes)
@@ -404,8 +489,8 @@ class Dot(Layer):
         chars = string.ascii_lowercase
         batch_char = chars[0]
 
-        ndim1 = len(a.shape)
-        ndim2 = len(b.shape)
+        ndim1 = len(parse_shape(a.shape))
+        ndim2 = len(parse_shape(b.shape))
 
         ax0 = axes[0] if axes[0] >= 0 else ndim1 + axes[0]
         ax1 = axes[1] if axes[1] >= 0 else ndim2 + axes[1]
@@ -414,7 +499,7 @@ class Dot(Layer):
         sum_char = x1_chars[ax0]
 
         fresh_start = ndim1
-        x2_chars = []
+        x2_chars: list[str] = []
         for i in range(ndim2):
             if i == 0:
                 x2_chars.append(batch_char)
@@ -431,13 +516,16 @@ class Dot(Layer):
         eq = f"{''.join(x1_chars)},{''.join(x2_chars)}->{''.join(out_chars)}"
         out = einsum(eq, a, b)
 
-        if len(out.shape) == 1:
+        if len(parse_shape(out.shape)) == 1:
             out = ops.expand_dims(out, -1)
 
         return _wrap(out)
 
 
-def add(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+def add(
+    inputs: Sequence[TensorLike],
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
+) -> TensorLike:
     """Functional interface to the ``Add`` layer.
 
     Args:
@@ -450,7 +538,10 @@ def add(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
     return Add(**kwargs)(inputs)
 
 
-def subtract(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+def subtract(
+    inputs: Sequence[TensorLike],
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
+) -> TensorLike:
     """Functional interface to the ``Subtract`` layer.
 
     Args:
@@ -463,7 +554,10 @@ def subtract(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
     return Subtract(**kwargs)(inputs)
 
 
-def multiply(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+def multiply(
+    inputs: Sequence[TensorLike],
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
+) -> TensorLike:
     """Functional interface to the ``Multiply`` layer.
 
     Args:
@@ -476,7 +570,10 @@ def multiply(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
     return Multiply(**kwargs)(inputs)
 
 
-def average(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+def average(
+    inputs: Sequence[TensorLike],
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
+) -> TensorLike:
     """Functional interface to the ``Average`` layer.
 
     Args:
@@ -489,7 +586,10 @@ def average(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
     return Average(**kwargs)(inputs)
 
 
-def maximum(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+def maximum(
+    inputs: Sequence[TensorLike],
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
+) -> TensorLike:
     """Functional interface to the ``Maximum`` layer.
 
     Args:
@@ -502,7 +602,10 @@ def maximum(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
     return Maximum(**kwargs)(inputs)
 
 
-def minimum(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
+def minimum(
+    inputs: Sequence[TensorLike],
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
+) -> TensorLike:
     """Functional interface to the ``Minimum`` layer.
 
     Args:
@@ -515,7 +618,11 @@ def minimum(inputs: Sequence[TensorLike], **kwargs: TensorLike) -> TensorLike:
     return Minimum(**kwargs)(inputs)
 
 
-def concatenate(inputs: Sequence[TensorLike], axis: int = -1, **kwargs: TensorLike) -> TensorLike:
+def concatenate(
+    inputs: Sequence[TensorLike],
+    axis: int = -1,
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
+) -> TensorLike:
     """Functional interface to the ``Concatenate`` layer.
 
     Args:
@@ -533,7 +640,7 @@ def dot(
     inputs: Sequence[TensorLike],
     axes: int | Sequence[int],
     normalize: bool = False,
-    **kwargs: TensorLike,
+    **kwargs: ConfigValue | TensorLike | DTypePolicy,
 ) -> TensorLike:
     """Functional interface to the ``Dot`` layer.
 

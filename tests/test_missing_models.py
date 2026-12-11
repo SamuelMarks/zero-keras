@@ -1,9 +1,9 @@
 """Unit and behavioral tests for missing models in zero_keras."""
 
 from __future__ import annotations
-
 from zero_keras import layers, models, ops
 from zero_keras.core_layers import Functional, Input
+from zero_keras.types import ShapeCarrierProtocol
 
 
 def test_clone_model_functional() -> None:
@@ -22,8 +22,8 @@ def test_clone_model_functional() -> None:
     print(model.get_config()["layers"])
     cloned = models.clone_model(model)
     assert cloned.name == "test_func"
-    assert len(cloned.inputs) == 2
-    assert isinstance(cloned.outputs, list) or hasattr(cloned.outputs, "shape")
+    assert isinstance(cloned.inputs, list) and len(cloned.inputs) == 2
+    assert isinstance(cloned.outputs, (list, ShapeCarrierProtocol))
 
     x1 = ops.ones((2, 10), dtype="float32")
     x2 = ops.ones((2, 10), dtype="float32")
@@ -51,4 +51,4 @@ def test_model_from_json_functional() -> None:
     assert model.name == "model1"
     x = ops.ones((2, 10), dtype="float32")
     y = model(x)
-    assert y.shape == (2, 5)
+    assert ops.shape(y) == (2, 5)

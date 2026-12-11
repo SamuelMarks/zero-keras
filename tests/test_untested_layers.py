@@ -2,12 +2,32 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from zero_keras import layers, ops, random
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import ConfigValue, TensorLike, parse_shape
+
+
+def _identity_flax_module(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    """Identity module helper for ``FlaxLayer`` instantiation tests.
+
+    Args:
+        *args: Positional input tensors.
+        **kwargs: Optional keyword configuration values.
+
+    Returns:
+        TensorLike: First positional input tensor or ``0.0``.
+    """
+    _ = kwargs
+    return args[0] if args else 0.0
 
 
 def test_instantiate_and_call_all_untested_layers() -> None:
     """Instantiate and execute forward passes across vision, audio, and core layers."""
-    layer_specs = [
+    layer_specs: list[
+        tuple[Callable[..., layers.Layer], tuple[int, ...], dict[str, ConfigValue]]
+    ] = [
         (layers.Convolution1D, (2, 10, 3), {"filters": 4, "kernel_size": 3}),
         (layers.Convolution1DTranspose, (2, 10, 3), {"filters": 4, "kernel_size": 3}),
         (layers.Convolution2D, (2, 10, 10, 3), {"filters": 4, "kernel_size": 3}),
@@ -27,7 +47,7 @@ def test_instantiate_and_call_all_untested_layers() -> None:
         (layers.CategoryEncoding, (2, 10), {"num_tokens": 4}),
         (layers.CenterCrop, (2, 10, 10, 3), {"height": 5, "width": 5}),
         (layers.CutMix, (2, 10, 10, 3), {}),
-        (layers.FlaxLayer, (2, 10), {"module": lambda x: x, "variables": {}}),
+        (layers.FlaxLayer, (2, 10), {"module": _identity_flax_module, "variables": None}),
         (layers.MixUp, (2, 10, 10, 3), {}),
         (layers.Normalization, (2, 10), {"axis": -1}),
         (layers.Pipeline, (2, 10), {"layers": []}),
@@ -54,7 +74,7 @@ def test_instantiate_and_call_all_untested_layers() -> None:
 
     mha = layers.MultiHeadAttention(num_heads=2, key_dim=2)
     q = random.uniform((2, 10, 4), dtype="float32")
-    assert mha(q, q).shape == (2, 10, 4)
+    assert as_eager_tensor(mha(q, q)).shape == (2, 10, 4)
 
 
 def test_string_lookup_vocab() -> None:
@@ -80,8 +100,8 @@ def test_mha_coverage() -> None:
     layer = layers.MultiHeadAttention(num_heads=2, key_dim=2, value_dim=3, output_shape=(4,))
     q = random.uniform((2, 10, 4), dtype="float32")
     v = random.uniform((2, 5, 4), dtype="float32")
-    layer.build((q.shape, v.shape))
-    _out, _scores = layer(
+    layer.build([parse_shape(q.shape), parse_shape(v.shape)])
+    mha_res = layer(
         q,
         v,
         key=v,
@@ -89,6 +109,8 @@ def test_mha_coverage() -> None:
         return_attention_scores=True,
         use_causal_mask=True,
     )
+    assert isinstance(mha_res, (list, tuple))
+    _out, _scores = mha_res[0], mha_res[1]
     layer2 = layers.MultiHeadAttention(num_heads=2, key_dim=2, value_dim=3, output_shape=4)
     layer2(q, v)
 
@@ -125,7 +147,7 @@ def test_random_invert() -> None:
 
 def test_missing_layer_coverage() -> None:
     """Test ``missing_layer_coverage`` behavior and edge cases in ``test_untested_layers``."""
-    layer = layers.RandomFlip()
+    layer: layers.Layer = layers.RandomFlip()
     layer(ops.ones((2, 10, 10, 3)), training=True)
     layer = layers.RandomRotation(0.2)
     layer(ops.ones((2, 10, 10, 3)), training=True)

@@ -182,7 +182,8 @@ from zero_keras.layers.rnn import (
     SimpleRNNCell,
     StackedRNNCells,
 )
-from zero_keras.saving.registry import register_classes
+from zero_keras.saving.registry import ConstructorFn, register_classes
+from zero_keras.types import ConfigValue, TensorLike
 
 Convolution1D = Conv1D
 Convolution2D = Conv2D
@@ -376,7 +377,37 @@ LAYER_REGISTRY: dict[str, type[Layer]] = {
     "ZeroPadding3D": ZeroPadding3D,
 }
 
-register_classes("layers", dict(LAYER_REGISTRY))
+
+def _make_layer_constructor(layer_cls: type[Layer]) -> ConstructorFn:
+    """Wrap ``layer_cls`` in a ``ConstructorFn`` delegating to ``from_config``.
+
+    Args:
+        layer_cls: Layer class to adapt for ``register_classes``.
+
+    Returns:
+        ConstructorFn: Factory callable constructing ``layer_cls`` instances.
+    """
+
+    def _construct(*args: TensorLike, **kwargs: ConfigValue) -> Layer:
+        """Instantiate ``layer_cls`` from keyword configuration arguments.
+
+        Args:
+            *args: Positional constructor arguments (unused for config deserialization).
+            **kwargs: Configuration dictionary entries passed to ``layer_cls.from_config``.
+
+        Returns:
+            Layer: Constructed ``Layer`` instance.
+        """
+        _ = args
+        return layer_cls.from_config(dict(kwargs))
+
+    return _construct
+
+
+register_classes(
+    "layers",
+    {name: _make_layer_constructor(cls) for name, cls in LAYER_REGISTRY.items()},
+)
 
 __all__ = [
     "Activation",

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
-from typing import Protocol, Union, runtime_checkable
+from typing import Protocol, TypeVar, Union, runtime_checkable
 
 from ml_switcheroo_compiler import random as msc_random
 from ml_switcheroo_compiler.core.dtype import DType
 
 from zero_keras import ops
 from zero_keras.activations import _to_tensor
+from zero_keras.saving.registry import get_object_class_name
 from zero_keras.types import (
     ConfigDict,
     ConfigValue,
@@ -19,7 +20,11 @@ from zero_keras.types import (
     ShapeLike,
     SupportsCall,
     TensorLike,
+    parse_int_shape,
 )
+
+_InitSelfT = TypeVar("_InitSelfT", bound="Initializer")
+_ZerosSelfT = TypeVar("_ZerosSelfT", bound="Zeros")
 
 __all__ = [
     "STFT",
@@ -68,7 +73,7 @@ __all__ = [
 class _HasNodeIdProtocol(Protocol):
     """Protocol for symbolic IR nodes exposing an ``id`` attribute."""
 
-    id: str
+    id: str | int
 
 
 @runtime_checkable
@@ -112,7 +117,8 @@ def _wrap(x: TensorLike) -> TensorLike:
     from zero_keras.core_layers import KerasTensor
 
     if isinstance(x, _HasSymbolicDataProtocol):
-        if isinstance(x.data, _HasNodeIdProtocol):
+        d_cand: TensorLike | _HasNodeIdProtocol = x.data
+        if isinstance(d_cand, _HasNodeIdProtocol):
             return KerasTensor(x.shape, x.dtype, data=x)
         return x.data
     return x
@@ -162,25 +168,25 @@ class Initializer:
         """
         _ = kwargs
         dt = _get_dtype(dtype)
-        return _wrap(ops.zeros(_normalize_shape(shape), dtype=dt))
+        return _wrap(ops.zeros(parse_int_shape(shape), dtype=dt))
 
-    def clone(self) -> Initializer:
+    def clone(self: _InitSelfT) -> _InitSelfT:
         """Return a copy of the initializer recreated from its configuration.
 
         Returns:
-            Initializer: Cloned initializer instance.
+            _InitSelfT: Cloned initializer instance.
         """
         return type(self).from_config(self.get_config())
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> Initializer:
+    def from_config(cls: type[_InitSelfT], config: ConfigDict) -> _InitSelfT:
         """Instantiate an initializer from a configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            Initializer: Reconstructed initializer instance.
+            _InitSelfT: Reconstructed initializer instance.
         """
         return cls(**config)
 
@@ -222,7 +228,7 @@ class Constant(Initializer):
         """
         _ = kwargs
         dt = _get_dtype(dtype)
-        return _wrap(ops.full(_normalize_shape(shape), self.value, dtype=dt))
+        return _wrap(ops.full(parse_int_shape(shape), self.value, dtype=dt))
 
 
 class Zeros(Initializer):
@@ -246,25 +252,25 @@ class Zeros(Initializer):
         """
         _ = kwargs
         dt = _get_dtype(dtype)
-        return _wrap(ops.zeros(_normalize_shape(shape), dtype=dt))
+        return _wrap(ops.zeros(parse_int_shape(shape), dtype=dt))
 
-    def clone(self) -> Zeros:
+    def clone(self: _ZerosSelfT) -> _ZerosSelfT:
         """Return a copy of this Zeros initializer.
 
         Returns:
-            Zeros: Cloned Zeros instance.
+            _ZerosSelfT: Cloned Zeros instance.
         """
         return type(self).from_config(self.get_config())
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> Zeros:
+    def from_config(cls: type[_ZerosSelfT], config: ConfigDict) -> _ZerosSelfT:
         """Instantiate Zeros from configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            Zeros: Reconstructed Zeros instance.
+            _ZerosSelfT: Reconstructed Zeros instance.
         """
         return cls(**config)
 
@@ -298,7 +304,7 @@ class Ones(Initializer):
         """
         _ = kwargs
         dt = _get_dtype(dtype)
-        return _wrap(ops.ones(_normalize_shape(shape), dtype=dt))
+        return _wrap(ops.ones(parse_int_shape(shape), dtype=dt))
 
 
 class Identity(Initializer):
@@ -332,13 +338,13 @@ class Identity(Initializer):
             ValueError: If ``shape`` does not have rank 2.
         """
         _ = kwargs
-        norm_shape = _normalize_shape(shape)
-        if len(norm_shape) != 2:
+        concrete_shape = parse_int_shape(shape)
+        if len(concrete_shape) != 2:
             raise ValueError("Identity matrix initializer can only be used for 2D matrices.")
         dt = _get_dtype(dtype)
         return _wrap(
             ops.multiply(
-                ops.eye(norm_shape[0], norm_shape[1], dtype=dt),
+                ops.eye(concrete_shape[0], concrete_shape[1], dtype=dt),
                 _to_tensor(self.gain),
             )
         )
@@ -1008,7 +1014,7 @@ def serialize(initializer: InitializerIdentifier) -> ConfigDict | str | None:
         return initializer
     cfg = initializer.get_config() if isinstance(initializer, Initializer) else {}
     return {
-        "class_name": type(initializer).__name__,
+        "class_name": get_object_class_name(initializer),
         "config": cfg,
     }
 

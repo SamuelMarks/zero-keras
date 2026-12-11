@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager
 import json
 
 from zero_keras import ops, random
@@ -42,7 +43,7 @@ def load_data(
     seed: int = 113,
     start_char: int | None = 1,
     oov_char: int | None = 2,
-    index_from: int = 3,
+    index_from: int | None = 3,
     **kwargs: ConfigValue,
 ) -> tuple[tuple[list[list[int]], list[int]], tuple[list[list[int]], list[int]]]:
     """Load the IMDB sentiment classification dataset.
@@ -72,10 +73,16 @@ def load_data(
         origin=f"{origin_folder}imdb.npz",
         file_hash="69664113be75683a8fe16e3ed0ab59fda8886cb3cd7ada244f7d9544e4676b9f",
     )
-    with ops.load(resolved_path, allow_pickle=True) as f:
-        x_train: list[list[int]] = [list(seq) for seq in f["x_train"]]
+    archive = ops.load(resolved_path, allow_pickle=True)
+    assert isinstance(archive, AbstractContextManager)
+    with archive as f:
+        x_train: list[list[int]] = [
+            [int(tok) for tok in (seq if isinstance(seq, Iterable) else ())] for seq in f["x_train"]
+        ]
         labels_train: list[int] = [int(lbl) for lbl in f["y_train"]]
-        x_test: list[list[int]] = [list(seq) for seq in f["x_test"]]
+        x_test: list[list[int]] = [
+            [int(tok) for tok in (seq if isinstance(seq, Iterable) else ())] for seq in f["x_test"]
+        ]
         labels_test: list[int] = [int(lbl) for lbl in f["y_test"]]
 
     rng = random.RandomState(seed)
@@ -90,9 +97,10 @@ def load_data(
     x_test = [x_test[i] for i in indices_test]
     labels_test = [labels_test[i] for i in indices_test]
 
+    idx_offset = index_from if index_from is not None else 0
     if start_char is not None:
-        x_train = [[start_char] + [w + index_from for w in x] for x in x_train]
-        x_test = [[start_char] + [w + index_from for w in x] for x in x_test]
+        x_train = [[start_char] + [w + idx_offset for w in x] for x in x_train]
+        x_test = [[start_char] + [w + idx_offset for w in x] for x in x_test]
     elif index_from:
         x_train = [[w + index_from for w in x] for x in x_train]
         x_test = [[w + index_from for w in x] for x in x_test]

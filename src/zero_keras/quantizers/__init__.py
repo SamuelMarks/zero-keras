@@ -2,36 +2,54 @@
 
 from __future__ import annotations
 
+from typing import ClassVar, TypeVar
+
 from zero_keras import ops
-from zero_keras.types import ConfigDict, ConfigValue, TensorLike
+from zero_keras.types import ConfigDict, ConfigValue, EvaluatedTensor, TensorLike
+
+_QuantizerSelfT = TypeVar("_QuantizerSelfT", bound="Quantizer")
+_AbsMaxSelfT = TypeVar("_AbsMaxSelfT", bound="AbsMaxQuantizer")
 
 
 class Quantizer:
     """Base class for weight and activation quantizers."""
 
+    _class_name: ClassVar[str] = "Quantizer"
+
+    def __init__(self, *args: ConfigValue, **kwargs: ConfigValue) -> None:
+        """Initialize a base Quantizer instance.
+
+        Args:
+            *args: Optional positional configuration arguments.
+            **kwargs: Optional keyword configuration arguments.
+        """
+        _ = args, kwargs
+
     @classmethod
-    def from_config(cls, config: TensorLike) -> TensorLike:
-        """Instantiate `Quantizer` from its serialized configuration dictionary.
+    def from_config(cls: type[_QuantizerSelfT], config: ConfigDict) -> _QuantizerSelfT:
+        """Instantiate ``Quantizer`` from its serialized configuration dictionary.
 
         Args:
             config: Configuration dictionary describing object hyperparameters.
 
         Returns:
-            TensorLike: Computed result for `from_config`.
+            _QuantizerSelfT: Reconstructed quantizer instance.
         """
         return cls(**config)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return the quantizer configuration dictionary.
 
         Returns:
-            dict[str, str]: Configuration dictionary containing ``name``.
+            ConfigDict: Configuration dictionary containing ``name``.
         """
-        return {"name": type(self).__name__}
+        return {"name": self._class_name}
 
 
 class AbsMaxQuantizer(Quantizer):
     """Symmetric abs-max int8 quantizer."""
+
+    _class_name: ClassVar[str] = "AbsMaxQuantizer"
 
     def __init__(
         self,
@@ -51,14 +69,14 @@ class AbsMaxQuantizer(Quantizer):
         self.axis = axis
         self._name = name
 
-    def __call__(self, x: TensorLike) -> TensorLike:
+    def __call__(self, x: TensorLike) -> EvaluatedTensor:
         """Quantize tensor ``x`` using abs-max scaling.
 
         Args:
             x: Input tensor.
 
         Returns:
-            TensorLike: Quantized int8 tensor.
+            EvaluatedTensor: Quantized int8 tensor.
         """
         return abs_max_quantize(x, self.axis)[0]
 
@@ -71,14 +89,14 @@ class AbsMaxQuantizer(Quantizer):
         return {"axis": self.axis, "name": self._name}
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> AbsMaxQuantizer:
+    def from_config(cls: type[_AbsMaxSelfT], config: ConfigDict) -> _AbsMaxSelfT:
         """Instantiate an AbsMaxQuantizer from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            AbsMaxQuantizer: Reconstructed quantizer instance.
+            _AbsMaxSelfT: Reconstructed quantizer instance.
         """
         axis_raw = config.get("axis", -1)
         axis = int(axis_raw) if isinstance(axis_raw, (int, float)) else -1
@@ -90,7 +108,7 @@ class AbsMaxQuantizer(Quantizer):
 def abs_max_quantize(
     x: TensorLike,
     axis: int = -1,
-) -> tuple[TensorLike, TensorLike]:
+) -> tuple[EvaluatedTensor, EvaluatedTensor]:
     """Quantize ``x`` to int8 using symmetric abs-max scaling along ``axis``.
 
     Args:
@@ -98,7 +116,7 @@ def abs_max_quantize(
         axis: Axis along which to compute scale factor.
 
     Returns:
-        tuple[TensorLike, TensorLike]: ``(quantized_x, scale)`` tuple.
+        tuple[EvaluatedTensor, EvaluatedTensor]: ``(quantized_x, scale)`` tuple.
     """
     t = ops.convert_to_tensor(x)
     scale = ops.max(ops.abs(t), axis=axis, keepdims=True)
@@ -111,7 +129,7 @@ def abs_max_quantize(
 def compute_float8_amax_history(
     x: TensorLike,
     amax_history: TensorLike,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Update the rolling FP8 absolute-maximum history tensor with ``x``.
 
     Args:
@@ -119,7 +137,7 @@ def compute_float8_amax_history(
         amax_history: Rolling 1-D history tensor.
 
     Returns:
-        TensorLike: Updated amax history tensor.
+        EvaluatedTensor: Updated amax history tensor.
     """
     hist_t = ops.convert_to_tensor(amax_history)
     amax = ops.max(ops.abs(x))
@@ -133,7 +151,7 @@ def compute_float8_scale(
     scale: TensorLike,
     dtype_max: float | TensorLike,
     margin: int = 0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute new FP8 scaling factor from ``amax_history`` and ``dtype_max``.
 
     Args:
@@ -143,7 +161,7 @@ def compute_float8_scale(
         margin: Power-of-two safety margin.
 
     Returns:
-        TensorLike: Updated FP8 scale tensor.
+        EvaluatedTensor: Updated FP8 scale tensor.
     """
     _ = scale, margin
     amax = ops.max(amax_history)
@@ -175,7 +193,7 @@ def fake_quant_with_min_max_vars(
     max: float | TensorLike,
     num_bits: int = 8,
     narrow_range: bool = False,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Simulate quantization clamping between ``min`` and ``max``.
 
     Args:
@@ -186,7 +204,7 @@ def fake_quant_with_min_max_vars(
         narrow_range: Whether to exclude the minimum negative integer value.
 
     Returns:
-        TensorLike: Clamped fake-quantized tensor.
+        EvaluatedTensor: Clamped fake-quantized tensor.
     """
     _ = num_bits, narrow_range
     return ops.clip(inputs, min, max)
@@ -212,7 +230,7 @@ def quantize_and_dequantize(
     dtype_max: float | TensorLike,
     num_bits: int = 8,
     narrow_range: bool = False,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Quantize ``inputs`` using ``scale`` and immediately dequantize back.
 
     Args:
@@ -223,7 +241,7 @@ def quantize_and_dequantize(
         narrow_range: Whether to use narrow symmetric range.
 
     Returns:
-        TensorLike: Dequantized tensor.
+        EvaluatedTensor: Dequantized tensor.
     """
     _ = num_bits, narrow_range
     scale_dt = ops.dtype(scale)

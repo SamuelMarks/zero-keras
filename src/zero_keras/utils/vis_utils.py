@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from zero_keras.types import ConfigValue
+from zero_keras.types import ConfigValue, TensorLike
 from zero_keras.utils.dataset_utils import (
     array_to_img,
     img_to_array,
@@ -39,11 +39,11 @@ class _ContainerModelProtocol(_NamedLayerProtocol, Protocol):
     """Protocol for models exposing a sequence of child layers."""
 
     @property
-    def layers(self) -> Sequence[_NamedLayerProtocol | ConfigValue]:
+    def layers(self) -> Sequence[_NamedLayerProtocol | TensorLike | ConfigValue]:
         """Return the sequence of child layers.
 
         Returns:
-            Sequence[_NamedLayerProtocol | ConfigValue]: Child layers.
+            Sequence[_NamedLayerProtocol | TensorLike | ConfigValue]: Child layers.
         """
 
 
@@ -127,7 +127,7 @@ class DotGraph:
 
 
 def model_to_dot(
-    model: _NamedLayerProtocol | None,
+    model: _NamedLayerProtocol | TensorLike | None,
     show_shapes: bool = False,
     show_dtype: bool = False,
     show_layer_names: bool = True,
@@ -160,13 +160,13 @@ def model_to_dot(
     if model is None:
         return dot
 
-    layers_seq: Sequence[_NamedLayerProtocol] = (
+    layers_seq: Sequence[_NamedLayerProtocol | TensorLike | ConfigValue] = (
         model.layers if isinstance(model, _ContainerModelProtocol) else ()
     )
     prev_id: str | None = None
     for idx, layer in enumerate(layers_seq):
         layer_name = layer.name if isinstance(layer, _NamedLayerProtocol) else f"layer_{idx}"
-        cls_name = type(layer).__name__
+        cls_name = str(type(layer)).rsplit("'", 2)[-2].rsplit(".", 1)[-1]
         label = f"{layer_name}: {cls_name}" if show_layer_names else cls_name
         node_id = f"{idx}_{layer_name}"
         dot.add_node(node_id, label)
@@ -177,7 +177,7 @@ def model_to_dot(
 
 
 def plot_model(
-    model: _NamedLayerProtocol | None,
+    model: _NamedLayerProtocol | TensorLike | None,
     to_file: str | Path = "model.png",
     show_shapes: bool = False,
     show_dtype: bool = False,
@@ -208,6 +208,8 @@ def plot_model(
         DotGraph: Constructed DOT graph object.
     """
     _ = show_layer_activations
+    extra_kwargs = dict(kwargs)
+    subgraph_flag = bool(extra_kwargs.pop("subgraph", False))
     dot = model_to_dot(
         model,
         show_shapes=show_shapes,
@@ -216,8 +218,9 @@ def plot_model(
         rankdir=rankdir,
         expand_nested=expand_nested,
         dpi=dpi,
+        subgraph=subgraph_flag,
         show_trainable=show_trainable,
-        **kwargs,
+        **extra_kwargs,
     )
     if to_file:
         parent = os.path.dirname(str(to_file))

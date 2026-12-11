@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 import struct
 from unittest import mock
 
+from ml_switcheroo_compiler.core.dataset import Dataset
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.tensor import Tensor
 
 from zero_keras import (
     activations,
@@ -21,8 +24,9 @@ from zero_keras import (
     random,
 )
 from zero_keras.core_layers import KerasTensor
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.optimizers import schedules
-from zero_keras.types import TensorLike
+from zero_keras.types import ConfigValue, TensorLike
 from zero_keras.utils import dataset_utils, generic_utils, vis_utils
 
 
@@ -57,7 +61,7 @@ def test_generic_utils_and_vis_utils_coverage(tmp_path: Path) -> None:
 
     ds = MyDataset(workers=2, use_multiprocessing=False, max_queue_size=5)
     assert list(ds) == [0, 10]
-    assert ds.on_epoch_end() is None
+    ds.on_epoch_end()
 
     fs = generic_utils.FeatureSpace(
         features={"a": "float"},
@@ -90,16 +94,43 @@ def test_generic_utils_and_vis_utils_coverage(tmp_path: Path) -> None:
     assert "Dense" in dot_no_names.to_string()
 
     class UnnamedLayer:
-        """Layer without name property."""
+        """Callable layer stub without a ``name`` property."""
+
+        def __call__(self, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+            """Return zero scalar from unnamed layer stub.
+
+            Args:
+                *args: Positional input tensors.
+                **kwargs: Keyword configuration arguments.
+
+            Returns:
+                TensorLike: Constant scalar ``0``.
+            """
+            _ = args, kwargs
+            return 0
 
     class CustomContainer:
         """Container with unnamed layer."""
 
-        name = "c"
-        layers: list[TensorLike] = [UnnamedLayer()]
+        @property
+        def name(self) -> str:
+            """Return container name.
 
-    custom_cont: TensorLike = CustomContainer()
-    dot_custom = vis_utils.model_to_dot(custom_cont)
+            Returns:
+                str: Container identifier ``"c"``.
+            """
+            return "c"
+
+        @property
+        def layers(self) -> Sequence[ConfigValue]:
+            """Return child layer stubs including an unnamed layer.
+
+            Returns:
+                Sequence[ConfigValue]: Sequence containing ``UnnamedLayer()``.
+            """
+            return [UnnamedLayer()]
+
+    dot_custom = vis_utils.model_to_dot(CustomContainer())
     assert "layer_0" in dot_custom.to_string()
 
     out_plot = tmp_path / "subdir" / "model.png"
@@ -116,14 +147,22 @@ def test_dataset_utils_coverage(tmp_path: Path) -> None:
     Args:
         tmp_path: Temporary directory fixture.
     """
-    with mock.patch("zero_keras.utils.dataset_utils.msc_audio", return_value="audio_ds"):
-        assert dataset_utils.audio_dataset_from_directory(tmp_path, class_names=["a"]) == "audio_ds"
-    with mock.patch("zero_keras.utils.dataset_utils.msc_image", return_value="img_ds"):
-        assert dataset_utils.image_dataset_from_directory(tmp_path, class_names=["a"]) == "img_ds"
-    with mock.patch("zero_keras.utils.dataset_utils.msc_text", return_value="txt_ds"):
-        assert dataset_utils.text_dataset_from_directory(tmp_path, class_names=["a"]) == "txt_ds"
-    with mock.patch("zero_keras.utils.dataset_utils.msc_timeseries", return_value="ts_ds"):
-        assert dataset_utils.timeseries_dataset_from_array([1, 2, 3], None, 2) == "ts_ds"
+    fake_audio_ds = Dataset()
+    fake_img_ds = Dataset()
+    fake_txt_ds = Dataset()
+    fake_ts_ds = Dataset()
+    with mock.patch("zero_keras.utils.dataset_utils.msc_audio", return_value=fake_audio_ds):
+        assert (
+            dataset_utils.audio_dataset_from_directory(tmp_path, class_names=["a"]) is fake_audio_ds
+        )
+    with mock.patch("zero_keras.utils.dataset_utils.msc_image", return_value=fake_img_ds):
+        assert (
+            dataset_utils.image_dataset_from_directory(tmp_path, class_names=["a"]) is fake_img_ds
+        )
+    with mock.patch("zero_keras.utils.dataset_utils.msc_text", return_value=fake_txt_ds):
+        assert dataset_utils.text_dataset_from_directory(tmp_path, class_names=["a"]) is fake_txt_ds
+    with mock.patch("zero_keras.utils.dataset_utils.msc_timeseries", return_value=fake_ts_ds):
+        assert dataset_utils.timeseries_dataset_from_array([1, 2, 3], None, 2) is fake_ts_ds
 
     nds = dataset_utils.NumpyDataset([[1.0, 2.0]], [1.0], batch_size=1, seed=42)
     assert nds is not None
@@ -269,7 +308,7 @@ def test_random_constraints_schedules_distribution_dtype_activations_initializer
 
         def __init__(self) -> None:
             """Initialize wrapper."""
-            self._tensor = ops.zeros((1, 2))
+            self._tensor: Tensor = as_eager_tensor(ops.zeros((1, 2)))
 
     assert activations._to_tensor(HasUnderlyingTensor()) is not None
 
@@ -293,11 +332,25 @@ def test_random_constraints_schedules_distribution_dtype_activations_initializer
     assert z.get_config() == {}
     assert isinstance(initializers.get({"class_name": "Zeros", "config": {}}), initializers.Zeros)
     assert initializers.deserialize("nonexistent_init") == "nonexistent_init"
+
+    def _custom_init_fn(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+        """Construct a custom zero tensor from deserialized initializer config.
+
+        Args:
+            *args: Positional arguments forwarded to custom initializer.
+            **kwargs: Deserialized configuration keyword arguments.
+
+        Returns:
+            TensorLike: Scalar zero tensor.
+        """
+        _ = args, kwargs
+        return as_eager_tensor(0.0)
+
     assert isinstance(
         initializers.deserialize(
-            {"class_name": "Custom", "config": {}}, custom_objects={"Custom": initializers.Zeros}
+            {"class_name": "Custom", "config": {}}, custom_objects={"Custom": _custom_init_fn}
         ),
-        initializers.Zeros,
+        Tensor,
     )
     assert initializers.deserialize(
         {"class_name": "Custom", "config": {}}, custom_objects={"Custom": "not_callable"}

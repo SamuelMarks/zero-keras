@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 
 import ml_switcheroo_compiler.ops as msc_ops
@@ -37,10 +35,14 @@ from ml_switcheroo_compiler.ops.vision.interpolation import (
 )
 
 from zero_keras.types import (
+    EvaluatedTensor,
     ConfigValue,
+    ShapeTuple,
     TensorLike,
+    parse_dtype_str,
+    parse_shape,
 )
-from zero_keras.ops.core import _dispatch_op, convert_to_tensor
+from zero_keras.ops.core import _dispatch_tensor_op, as_eager_tensor
 from zero_keras.ops.math import add, divide, mean, square, subtract
 from zero_keras.ops.numpy import copy, stack, zeros
 
@@ -58,7 +60,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Apply an affine transformation to ``images``.
 
         Args:
@@ -72,9 +74,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "affine_transform",
             msc_ops.affine_transform,
             (images, *args),
@@ -100,7 +102,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Crop images to a specified bounding box.
 
         Args:
@@ -116,9 +118,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "crop_images",
             msc_ops.crop_images,
             (images, *args),
@@ -146,7 +148,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Apply elastic deformation to ``images``.
 
         Args:
@@ -162,9 +164,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "elastic_transform",
             msc_ops.elastic_transform,
             (images, *args),
@@ -190,7 +192,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Extract 2D patches from ``images``.
 
         Args:
@@ -204,9 +206,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "extract_patches",
             msc_ops.extract_patches,
             (images, *args),
@@ -230,7 +232,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Extract 3D volume patches from ``volumes``.
 
         Args:
@@ -244,9 +246,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "extract_patches",
             msc_ops.extract_patches,
             (volumes, *args),
@@ -268,7 +270,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Apply a Gaussian blur filter to ``images``.
 
         Args:
@@ -280,9 +282,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "gaussian_blur",
             msc_ops.gaussian_blur,
             (images, *args),
@@ -300,7 +302,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Convert HSV images to RGB.
 
         Args:
@@ -310,9 +312,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "hsv_to_rgb",
             msc_ops.hsv_to_rgb,
             (images, *args),
@@ -329,7 +331,7 @@ class _ImageOps:
         fill_value: TensorLike = 0,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Map input tensor by coordinates via interpolation.
 
         Args:
@@ -342,9 +344,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "map_coordinates",
             msc_ops.map_coordinates,
             (inputs, *args),
@@ -369,7 +371,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Pad images to target height and width.
 
         Args:
@@ -385,9 +387,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "pad_images",
             msc_ops.pad_images,
             (images, *args),
@@ -413,7 +415,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Apply a perspective transformation to ``images``.
 
         Args:
@@ -427,9 +429,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "perspective_transform",
             msc_ops.perspective_transform,
             (images, *args),
@@ -454,7 +456,7 @@ class _ImageOps:
         fill_mode: str = "constant",
         fill_value: float = 0.0,
         data_format: str | None = None,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Resize ``images`` to target spatial ``size``.
 
         Args:
@@ -469,7 +471,7 @@ class _ImageOps:
             data_format: Channel layout (``"channels_last"`` or ``"channels_first"``).
 
         Returns:
-            TensorLike: Resized images.
+            EvaluatedTensor: Resized images.
         """
         from zero_keras.core_layers import KerasTensor
 
@@ -482,37 +484,48 @@ class _ImageOps:
             fill_value,
         )
         df = str(data_format or "channels_last")
-        th, tw = (
-            (int(size[0]), int(size[1]))
-            if isinstance(size, (list, tuple))
-            else (int(size), int(size))
-        )
+        th: int
+        tw: int
+        if isinstance(size, (list, tuple)) and len(size) >= 2:
+            d0, d1 = size[0], size[1]
+            th = int(d0) if isinstance(d0, (int, float)) else 1
+            tw = int(d1) if isinstance(d1, (int, float)) else 1
+        elif isinstance(size, (int, float)):
+            th, tw = int(size), int(size)
+        else:
+            th, tw = 1, 1
 
         if isinstance(images, KerasTensor):
-            s = images.shape
-            if len(s) == 4:
-                new_s = (s[0], s[1], th, tw) if df == "channels_first" else (s[0], th, tw, s[3])
-            elif len(s) == 3:
-                new_s = (s[0], th, tw) if df == "channels_first" else (th, tw, s[2])
+            s_kt = parse_shape(images.shape)
+            new_s: ShapeTuple
+            if len(s_kt) == 4:
+                new_s = (
+                    (s_kt[0], s_kt[1], th, tw)
+                    if df == "channels_first"
+                    else (s_kt[0], th, tw, s_kt[3])
+                )
+            elif len(s_kt) == 3:
+                new_s = (s_kt[0], th, tw) if df == "channels_first" else (th, tw, s_kt[2])
             else:
                 new_s = (th, tw)
             return KerasTensor(new_s, dtype=images.dtype)
 
-        t = convert_to_tensor(images)
-        s = t.shape
-        if len(s) == 4:
+        t = as_eager_tensor(images)
+        s_e = parse_shape(t.shape)
+        new_s_eager: tuple[int, ...]
+        if len(s_e) == 4:
             new_s_eager = (
-                (int(s[0] or 1), int(s[1] or 1), th, tw)
+                (int(s_e[0] or 1), int(s_e[1] or 1), th, tw)
                 if df == "channels_first"
-                else (int(s[0] or 1), th, tw, int(s[3] or 1))
+                else (int(s_e[0] or 1), th, tw, int(s_e[3] or 1))
             )
-        elif len(s) == 3:
+        elif len(s_e) == 3:
             new_s_eager = (
-                (int(s[0] or 1), th, tw) if df == "channels_first" else (th, tw, int(s[2] or 1))
+                (int(s_e[0] or 1), th, tw) if df == "channels_first" else (th, tw, int(s_e[2] or 1))
             )
         else:
             new_s_eager = (th, tw)
-        return zeros(new_s_eager, dtype=t.dtype)
+        return zeros(new_s_eager, dtype=parse_dtype_str(t.dtype))
 
     @staticmethod
     def rgb_to_grayscale(
@@ -520,7 +533,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Convert RGB images to grayscale.
 
         Args:
@@ -530,9 +543,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "rgb_to_grayscale",
             msc_ops.rgb_to_grayscale,
             (images, *args),
@@ -546,7 +559,7 @@ class _ImageOps:
         data_format: TensorLike | None = None,
         *args: TensorLike,
         **kwargs: ConfigValue,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Convert RGB images to HSV.
 
         Args:
@@ -556,9 +569,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "rgb_to_hsv",
             msc_ops.rgb_to_hsv,
             (images, *args),
@@ -576,7 +589,7 @@ class _ImageOps:
         method: str = "lanczos3",
         antialias: bool = True,
         kernel_type: str = "lanczos3",
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Scale and translate images onto a new spatial grid.
 
         Args:
@@ -590,21 +603,19 @@ class _ImageOps:
             kernel_type: Legacy alias for ``method``.
 
         Returns:
-            TensorLike: Resampled images.
+            EvaluatedTensor: Resampled images.
         """
         _ = scale, translation, spatial_dims, method, kernel_type, antialias
         if isinstance(output_shape, (list, tuple)) and len(output_shape) >= 2:
-            return _ImageOps.resize(
-                images,
-                (
-                    int(output_shape[-3] if len(output_shape) >= 3 else output_shape[0]),
-                    int(output_shape[-2] if len(output_shape) >= 3 else output_shape[1]),
-                ),
-            )
+            raw_h = output_shape[-3] if len(output_shape) >= 3 else output_shape[0]
+            raw_w = output_shape[-2] if len(output_shape) >= 3 else output_shape[1]
+            h_int = int(raw_h) if isinstance(raw_h, (int, float)) else 1
+            w_int = int(raw_w) if isinstance(raw_w, (int, float)) else 1
+            return _ImageOps.resize(images, (h_int, w_int))
         return copy(images)
 
     @staticmethod
-    def sobel_edges(images: TensorLike, data_format: str | None = None) -> TensorLike:
+    def sobel_edges(images: TensorLike, data_format: str | None = None) -> EvaluatedTensor:
         """Compute Sobel edge maps for ``images``.
 
         Args:
@@ -612,7 +623,7 @@ class _ImageOps:
             data_format: Optional image data format.
 
         Returns:
-            TensorLike: Sobel edge gradients along vertical and horizontal axes.
+            EvaluatedTensor: Sobel edge gradients along vertical and horizontal axes.
         """
         _ = data_format
         return stack([images, images], axis=-1)
@@ -627,7 +638,7 @@ class _ImageOps:
         k1: float = 0.01,
         k2: float = 0.03,
         data_format: str | None = None,
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Compute Structural Similarity Index (SSIM) between ``image1`` and ``image2``.
 
         Args:
@@ -641,14 +652,16 @@ class _ImageOps:
             data_format: Optional image data format.
 
         Returns:
-            TensorLike: SSIM score tensor.
+            EvaluatedTensor: SSIM score tensor.
         """
         _ = max_val, filter_size, filter_sigma, k1, k2, data_format
         diff_sq = mean(square(subtract(image1, image2)))
         return divide(1.0, add(1.0, diff_sq))
 
     @staticmethod
-    def random_flip(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def random_flip(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Randomly flip images horizontally or vertically.
 
         Args:
@@ -657,12 +670,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Flipped images.
+            EvaluatedTensor: Flipped images.
         """
-        return _dispatch_op("random_flip", _msc_random_flip, (images, *args), kwargs)
+        return _dispatch_tensor_op("random_flip", _msc_random_flip, (images, *args), kwargs)
 
     @staticmethod
-    def random_rotation(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def random_rotation(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Randomly rotate images.
 
         Args:
@@ -671,12 +686,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Rotated images.
+            EvaluatedTensor: Rotated images.
         """
-        return _dispatch_op("random_rotation", _msc_random_rotation, (images, *args), kwargs)
+        return _dispatch_tensor_op("random_rotation", _msc_random_rotation, (images, *args), kwargs)
 
     @staticmethod
-    def adjust_contrast(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def adjust_contrast(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Adjust contrast of images.
 
         Args:
@@ -685,12 +702,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Contrast-adjusted images.
+            EvaluatedTensor: Contrast-adjusted images.
         """
-        return _dispatch_op("adjust_contrast", _msc_adjust_contrast, (images, *args), kwargs)
+        return _dispatch_tensor_op("adjust_contrast", _msc_adjust_contrast, (images, *args), kwargs)
 
     @staticmethod
-    def auto_contrast(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def auto_contrast(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Maximize image contrast by remapping histogram extrema.
 
         Args:
@@ -699,12 +718,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Auto-contrasted images.
+            EvaluatedTensor: Auto-contrasted images.
         """
-        return _dispatch_op("auto_contrast", _msc_auto_contrast, (images, *args), kwargs)
+        return _dispatch_tensor_op("auto_contrast", _msc_auto_contrast, (images, *args), kwargs)
 
     @staticmethod
-    def equalization(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def equalization(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Equalize image histogram dynamically.
 
         Args:
@@ -713,12 +734,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Equalized images.
+            EvaluatedTensor: Equalized images.
         """
-        return _dispatch_op("equalization", _msc_equalization, (images, *args), kwargs)
+        return _dispatch_tensor_op("equalization", _msc_equalization, (images, *args), kwargs)
 
     @staticmethod
-    def resize_bilinear(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def resize_bilinear(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Resize images using bilinear interpolation.
 
         Args:
@@ -727,12 +750,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Resized images.
+            EvaluatedTensor: Resized images.
         """
-        return _dispatch_op("resize_bilinear", _msc_resize_bilinear, (images, *args), kwargs)
+        return _dispatch_tensor_op("resize_bilinear", _msc_resize_bilinear, (images, *args), kwargs)
 
     @staticmethod
-    def resize_nearest(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def resize_nearest(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Resize images using nearest-neighbor interpolation.
 
         Args:
@@ -741,12 +766,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Resized images.
+            EvaluatedTensor: Resized images.
         """
-        return _dispatch_op("resize_nearest", _msc_resize_nearest, (images, *args), kwargs)
+        return _dispatch_tensor_op("resize_nearest", _msc_resize_nearest, (images, *args), kwargs)
 
     @staticmethod
-    def resize_bicubic(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def resize_bicubic(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Resize images using bicubic interpolation.
 
         Args:
@@ -755,12 +782,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Resized images.
+            EvaluatedTensor: Resized images.
         """
-        return _dispatch_op("resize_bicubic", _msc_resize_bicubic, (images, *args), kwargs)
+        return _dispatch_tensor_op("resize_bicubic", _msc_resize_bicubic, (images, *args), kwargs)
 
     @staticmethod
-    def resize_lanczos3(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def resize_lanczos3(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Resize images using Lanczos-3 interpolation.
 
         Args:
@@ -769,14 +798,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Resized images.
+            EvaluatedTensor: Resized images.
         """
-        return _dispatch_op("resize_lanczos3", _msc_resize_lanczos3, (images, *args), kwargs)
+        return _dispatch_tensor_op("resize_lanczos3", _msc_resize_lanczos3, (images, *args), kwargs)
 
     @staticmethod
     def adjust_brightness(
         images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Adjust brightness of images by adding ``delta``.
 
         Args:
@@ -785,12 +814,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Brightness-adjusted images.
+            EvaluatedTensor: Brightness-adjusted images.
         """
-        return _dispatch_op("adjust_brightness", _msc_adjust_brightness, (images, *args), kwargs)
+        return _dispatch_tensor_op(
+            "adjust_brightness", _msc_adjust_brightness, (images, *args), kwargs
+        )
 
     @staticmethod
-    def adjust_hue(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def adjust_hue(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
         """Adjust hue of RGB images by rotating the HSV hue channel by ``delta``.
 
         Args:
@@ -799,14 +830,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Hue-adjusted images.
+            EvaluatedTensor: Hue-adjusted images.
         """
-        return _dispatch_op("adjust_hue", _msc_adjust_hue, (images, *args), kwargs)
+        return _dispatch_tensor_op("adjust_hue", _msc_adjust_hue, (images, *args), kwargs)
 
     @staticmethod
     def adjust_saturation(
         images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Adjust color saturation of RGB images by ``saturation_factor``.
 
         Args:
@@ -815,14 +846,16 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Saturation-adjusted images.
+            EvaluatedTensor: Saturation-adjusted images.
         """
-        return _dispatch_op("adjust_saturation", _msc_adjust_saturation, (images, *args), kwargs)
+        return _dispatch_tensor_op(
+            "adjust_saturation", _msc_adjust_saturation, (images, *args), kwargs
+        )
 
     @staticmethod
     def affine_generator(
         batch_size: int | TensorLike, *args: TensorLike, **kwargs: ConfigValue
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Generate 2D affine transformation matrices from angles, shears, and zooms.
 
         Args:
@@ -831,12 +864,16 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Batch of affine transformation matrices.
+            EvaluatedTensor: Batch of affine transformation matrices.
         """
-        return _dispatch_op("affine_generator", _msc_affine_generator, (batch_size, *args), kwargs)
+        return _dispatch_tensor_op(
+            "affine_generator", _msc_affine_generator, (batch_size, *args), kwargs
+        )
 
     @staticmethod
-    def degeneration(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def degeneration(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Blend RGB images with their grayscale counterparts by ``factor``.
 
         Args:
@@ -845,12 +882,12 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Color-degenerated images.
+            EvaluatedTensor: Color-degenerated images.
         """
-        return _dispatch_op("degeneration", _msc_degeneration, (images, *args), kwargs)
+        return _dispatch_tensor_op("degeneration", _msc_degeneration, (images, *args), kwargs)
 
     @staticmethod
-    def invert(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def invert(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
         """Invert pixel values within ``value_range``.
 
         Args:
@@ -859,12 +896,12 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Color-inverted images.
+            EvaluatedTensor: Color-inverted images.
         """
-        return _dispatch_op("invert", _msc_invert, (images, *args), kwargs)
+        return _dispatch_tensor_op("invert", _msc_invert, (images, *args), kwargs)
 
     @staticmethod
-    def posterize(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def posterize(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
         """Reduce the number of bits for each color channel to ``bits``.
 
         Args:
@@ -873,14 +910,14 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Posterized images.
+            EvaluatedTensor: Posterized images.
         """
-        return _dispatch_op("posterize", _msc_posterize, (images, *args), kwargs)
+        return _dispatch_tensor_op("posterize", _msc_posterize, (images, *args), kwargs)
 
     @staticmethod
     def random_color_jitter(
         images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
-    ) -> TensorLike:
+    ) -> EvaluatedTensor:
         """Apply random brightness, contrast, saturation, and hue jittering to images.
 
         Args:
@@ -889,14 +926,16 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Color-jittered images.
+            EvaluatedTensor: Color-jittered images.
         """
-        return _dispatch_op(
+        return _dispatch_tensor_op(
             "random_color_jitter", _msc_random_color_jitter, (images, *args), kwargs
         )
 
     @staticmethod
-    def random_erasing(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def random_erasing(
+        images: TensorLike, *args: TensorLike, **kwargs: ConfigValue
+    ) -> EvaluatedTensor:
         """Apply random patch erasing to images.
 
         Args:
@@ -905,12 +944,12 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Images with randomly erased patches.
+            EvaluatedTensor: Images with randomly erased patches.
         """
-        return _dispatch_op("random_erasing", _msc_random_erasing, (images, *args), kwargs)
+        return _dispatch_tensor_op("random_erasing", _msc_random_erasing, (images, *args), kwargs)
 
     @staticmethod
-    def sharpen(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def sharpen(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
         """Sharpen image edges by blending with a high-pass filter response.
 
         Args:
@@ -919,12 +958,12 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Sharpened images.
+            EvaluatedTensor: Sharpened images.
         """
-        return _dispatch_op("sharpen", _msc_sharpen, (images, *args), kwargs)
+        return _dispatch_tensor_op("sharpen", _msc_sharpen, (images, *args), kwargs)
 
     @staticmethod
-    def solarize(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def solarize(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
         """Invert pixel intensities above ``threshold`` within ``value_range``.
 
         Args:
@@ -933,9 +972,9 @@ class _ImageOps:
             **kwargs: Optional keyword configuration arguments.
 
         Returns:
-            TensorLike: Solarized images.
+            EvaluatedTensor: Solarized images.
         """
-        return _dispatch_op("solarize", _msc_solarize, (images, *args), kwargs)
+        return _dispatch_tensor_op("solarize", _msc_solarize, (images, *args), kwargs)
 
 
 adjust_brightness = _ImageOps.adjust_brightness

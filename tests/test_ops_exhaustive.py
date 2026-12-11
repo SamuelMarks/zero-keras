@@ -6,7 +6,7 @@ from unittest import mock
 
 from zero_keras import ops
 from zero_keras.core_layers import KerasTensor, Variable
-from zero_keras.types import TensorLike
+from zero_keras.types import ConfigValue, TensorLike
 
 _ORIG_CONV1D_T = ops.conv1d_transpose
 _ORIG_CONV2D_T = ops.conv2d_transpose
@@ -18,11 +18,12 @@ def test_dispatch_and_wrap_op_branches() -> None:
     kt = KerasTensor((2, 4), dtype="float32")
 
     # Symbolic positional and list args, plus scalar and list kwargs
+    extra_list: list[ConfigValue] = [1, 2]
     res_single = ops._dispatch_op(
         "add",
         lambda *a, **k: a[0],
         ([kt], 1),
-        {"axis": 0, "extra": [kt]},
+        {"axis": 0, "extra": extra_list},
     )
     assert isinstance(res_single, KerasTensor)
 
@@ -35,14 +36,29 @@ def test_dispatch_and_wrap_op_branches() -> None:
         assert isinstance(res_multi, list) and len(res_multi) == 2
 
     # _wrap_op wrapper invocation
-    wrapped = ops._wrap_op("identity", lambda x: x)
+    def _identity_op(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+        """Return first positional argument unchanged.
+
+        Args:
+            *args: Positional tensor arguments.
+            **kwargs: Keyword configuration arguments.
+
+        Returns:
+            TensorLike: First positional argument.
+        """
+        _ = kwargs
+        return args[0]
+
+    wrapped = ops._wrap_op("identity", _identity_op)
     assert wrapped(42) == 42
 
 
 def test_all_top_level_and_image_ops_symbolic() -> None:
     """Invoke every operation in ``zero_keras.ops`` and ``zero_keras.ops.image`` symbolically."""
     kt = KerasTensor((2, 4), dtype="float32")
+    kt.data = None
     kt_mat = KerasTensor((2, 2), dtype="float32")
+    kt_mat.data = None
 
     skip_special = {
         "_dispatch_op",
@@ -99,7 +115,16 @@ def test_all_top_level_and_image_ops_symbolic() -> None:
     }
 
     with mock.patch("zero_keras.ops.compute_shape_propagation", return_value=(2, 4)):
-        for name, fn in list(ops.__dict__.items()):
+        import inspect
+        import sys
+
+        ops_modules = {
+            mod
+            for mod_name, mod in sys.modules.items()
+            if mod_name == "zero_keras.ops" or mod_name.startswith("zero_keras.ops.")
+        }
+
+        for name, fn in inspect.getmembers(ops):
             if (
                 name.startswith("_")
                 or not callable(fn)
@@ -107,7 +132,7 @@ def test_all_top_level_and_image_ops_symbolic() -> None:
                 or name in skip_special
             ):
                 continue
-            if not fn.__module__.startswith("zero_keras.ops"):
+            if inspect.getmodule(fn) not in ops_modules:
                 continue
             out = fn(kt, (2, 4))
             assert isinstance(out, (KerasTensor, list))
@@ -117,15 +142,41 @@ def test_all_top_level_and_image_ops_symbolic() -> None:
         assert _ORIG_CONV2D_T(kt, kt) is not None
         assert _ORIG_CONV3D_T(kt, kt) is not None
 
-        for name in ops.image.__all__:
-            if name in (
-                "resize",
-                "scale_and_translate",
-                "sobel_edges",
-                "ssim",
-            ):
-                continue
-            static_fn = vars(ops.image)[name]
+        image_ops_table = (
+            ("adjust_brightness", ops.image.adjust_brightness),
+            ("adjust_contrast", ops.image.adjust_contrast),
+            ("adjust_hue", ops.image.adjust_hue),
+            ("adjust_saturation", ops.image.adjust_saturation),
+            ("affine_generator", ops.image.affine_generator),
+            ("affine_transform", ops.image.affine_transform),
+            ("auto_contrast", ops.image.auto_contrast),
+            ("crop_images", ops.image.crop_images),
+            ("degeneration", ops.image.degeneration),
+            ("elastic_transform", ops.image.elastic_transform),
+            ("equalization", ops.image.equalization),
+            ("extract_patches", ops.image.extract_patches),
+            ("extract_patches_3d", ops.image.extract_patches_3d),
+            ("gaussian_blur", ops.image.gaussian_blur),
+            ("hsv_to_rgb", ops.image.hsv_to_rgb),
+            ("invert", ops.image.invert),
+            ("map_coordinates", ops.image.map_coordinates),
+            ("pad_images", ops.image.pad_images),
+            ("perspective_transform", ops.image.perspective_transform),
+            ("posterize", ops.image.posterize),
+            ("random_color_jitter", ops.image.random_color_jitter),
+            ("random_erasing", ops.image.random_erasing),
+            ("random_flip", ops.image.random_flip),
+            ("random_rotation", ops.image.random_rotation),
+            ("resize_bicubic", ops.image.resize_bicubic),
+            ("resize_bilinear", ops.image.resize_bilinear),
+            ("resize_lanczos3", ops.image.resize_lanczos3),
+            ("resize_nearest", ops.image.resize_nearest),
+            ("rgb_to_grayscale", ops.image.rgb_to_grayscale),
+            ("rgb_to_hsv", ops.image.rgb_to_hsv),
+            ("sharpen", ops.image.sharpen),
+            ("solarize", ops.image.solarize),
+        )
+        for _name, static_fn in image_ops_table:
             out_img = static_fn(kt, (2, 2))
             assert isinstance(out_img, (KerasTensor, list))
 
@@ -167,7 +218,8 @@ def test_custom_composed_ops_branches() -> None:
     assert ops.get_item(kt, 0) is not None
     assert ops.get_item([10, 20], 1) == 20
     assert ops.get_item([10, 20], x) == 10
-    assert ops.get_item(ops.array([5, 6]).data, 0) is not None
+    assert ops.get_item(ops.array([5, 6]), 0) is not None
+    assert ops.get_item(x, (0, 1)) is not None
 
     # is_tensor
     v = Variable("zeros", shape=(2,))
@@ -177,11 +229,37 @@ def test_custom_composed_ops_branches() -> None:
     assert ops.is_tensor(123) is False
 
     # jvp (has_aux=False, has_aux=True, empty tangents)
-    p_out, t_out = ops.jvp(lambda a: a, [x], [y], has_aux=False)
+    def _jvp_id(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+        """Identity primal callable for JVP testing.
+
+        Args:
+            *args: Primal tensor arguments.
+            **kwargs: Unused keyword arguments.
+
+        Returns:
+            TensorLike: First primal argument.
+        """
+        _ = kwargs
+        return args[0]
+
+    def _jvp_aux(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+        """Primal callable returning an auxiliary byte marker for JVP testing.
+
+        Args:
+            *args: Primal tensor arguments.
+            **kwargs: Unused keyword arguments.
+
+        Returns:
+            TensorLike: Pair of primal output and auxiliary bytes.
+        """
+        _ = kwargs
+        return (args[0], b"aux_val")
+
+    p_out, t_out = ops.jvp(_jvp_id, [x], [y], has_aux=False)
     assert p_out is not None and t_out is not None
-    p_out2, t_out2, aux = ops.jvp(lambda a: (a, "aux_val"), [x], [y], has_aux=True)
-    assert aux == "aux_val"
-    p_out3, t_out3 = ops.jvp(lambda a: a, [x], [], has_aux=False)
+    p_out2, t_out2, aux = ops.jvp(_jvp_aux, [x], [y], has_aux=True)
+    assert p_out2 is not None and t_out2 is not None and aux == b"aux_val"
+    p_out3, t_out3 = ops.jvp(_jvp_id, [x], [], has_aux=False)
     assert p_out3 is not None and t_out3 is not None
 
     # layer_normalization (with and without gamma/beta)
@@ -268,25 +346,25 @@ def test_custom_composed_ops_branches() -> None:
 def test_activation_wrappers_and_image_ops_in_ops() -> None:
     """Cover all activation wrappers and ``ops.image`` methods in ``zero_keras.ops``."""
     x = ops.convert_to_tensor([[-1.0, 0.5, 2.0, -0.5]], dtype="float32")
-    for act_name in [
-        "celu",
-        "elu",
-        "gelu",
-        "glu",
-        "hard_shrink",
-        "hard_sigmoid",
-        "hard_tanh",
-        "leaky_relu",
-        "relu",
-        "relu6",
-        "selu",
-        "silu",
-        "soft_shrink",
-        "sparsemax",
-        "swish",
-        "tanh_shrink",
-    ]:
-        fn = ops.__dict__[act_name]
+    activation_ops_table = (
+        ("celu", ops.celu),
+        ("elu", ops.elu),
+        ("gelu", ops.gelu),
+        ("glu", ops.glu),
+        ("hard_shrink", ops.hard_shrink),
+        ("hard_sigmoid", ops.hard_sigmoid),
+        ("hard_tanh", ops.hard_tanh),
+        ("leaky_relu", ops.leaky_relu),
+        ("relu", ops.relu),
+        ("relu6", ops.relu6),
+        ("selu", ops.selu),
+        ("silu", ops.silu),
+        ("soft_shrink", ops.soft_shrink),
+        ("sparsemax", ops.sparsemax),
+        ("swish", ops.swish),
+        ("tanh_shrink", ops.tanh_shrink),
+    )
+    for _act_name, fn in activation_ops_table:
         assert fn(x) is not None
     assert ops.threshold(x, 0.0, 0.0) is not None
 
@@ -346,7 +424,9 @@ def test_activation_wrappers_and_image_ops_in_ops() -> None:
             _ = exc_type, exc_val, exc_tb
 
     with mock.patch("ml_switcheroo_compiler.ops.load", return_value=DummyArchive()):
-        with ops.load("dummy.npz") as arch:
+        loaded_arch = ops.load("dummy.npz")
+        assert isinstance(loaded_arch, ops._ContextArchiveProtocol)
+        with loaded_arch as arch:
             assert "arr" in arch
 
     # Variable._tensor with shape=None and _value=None
@@ -358,12 +438,12 @@ def test_activation_wrappers_and_image_ops_in_ops() -> None:
     from zero_keras import layers
 
     add_att_scale = layers.AdditiveAttention(use_scale=True)
-    assert add_att_scale([ops.ones((1, 2, 3)), ops.ones((1, 2, 3))]).shape == (1, 2, 3)
+    assert ops.shape(add_att_scale([ops.ones((1, 2, 3)), ops.ones((1, 2, 3))])) == (1, 2, 3)
     add_att_noscale = layers.AdditiveAttention(use_scale=False)
-    assert add_att_noscale([ops.ones((1, 2, 3)), ops.ones((1, 2, 3))]).shape == (1, 2, 3)
+    assert ops.shape(add_att_noscale([ops.ones((1, 2, 3)), ops.ones((1, 2, 3))])) == (1, 2, 3)
 
     d_unbuilt = layers.Dense(2)
-    assert d_unbuilt.call(ops.ones((1, 3))).shape == (1, 2)
+    assert ops.shape(d_unbuilt.call(ops.ones((1, 3)))) == (1, 2)
     d_unbuilt.build((1, 3))
 
     il_with_tensor = layers.InputLayer(input_tensor=kt_load)
@@ -373,10 +453,10 @@ def test_activation_wrappers_and_image_ops_in_ops() -> None:
     assert ispec.dtype == "float32" and ispec.ndim == 2
 
     td_layer = layers.TimeDistributed(layers.Dense(2))
-    assert td_layer(ops.ones((2, 3, 4))).shape == (2, 3, 2)
+    assert ops.shape(td_layer(ops.ones((2, 3, 4)))) == (2, 3, 2)
 
     mnb = layers.MaxNumBoundingBoxes(max_number=5)
-    assert mnb(ops.ones((2, 4))).shape == (2, 4)
+    assert ops.shape(mnb(ops.ones((2, 4)))) == (2, 4)
 
     for p_cls, shp in [
         (layers.AveragePooling1D, (1, 4, 2)),

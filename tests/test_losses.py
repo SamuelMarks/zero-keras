@@ -1,11 +1,11 @@
 """Comprehensive unit and branch coverage tests for zero_keras.losses."""
 
 from __future__ import annotations
-
 from ml_switcheroo_compiler.core.tensor import Tensor
+import pytest
 
 from zero_keras import losses, ops, random
-from zero_keras.types import TensorLike
+from zero_keras.types import SupportsToNumpy, TensorLike
 
 
 def test_losses() -> None:
@@ -19,20 +19,20 @@ def test_losses() -> None:
     y_true_sparse = ops.convert_to_tensor([0, 1])
 
     res = losses.BinaryCrossentropy()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.BinaryCrossentropy(from_logits=True, label_smoothing=0.1)(
         y_true_binary, y_pred_binary
     )
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.BinaryFocalCrossentropy()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.BinaryFocalCrossentropy(
         apply_class_balancing=True, from_logits=True, label_smoothing=0.1
     )(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.CategoricalCrossentropy(from_logits=True, label_smoothing=0.1)(
         y_true_cat, y_pred_cat
@@ -49,49 +49,49 @@ def test_losses() -> None:
     losses.Tversky()(y_true_binary, y_pred_binary)
 
     res = losses.CategoricalCrossentropy()(y_true_cat, y_pred_cat)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.CategoricalFocalCrossentropy()(y_true_cat, y_pred_cat)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.CategoricalHinge()(y_true_cat, y_pred_cat)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.CosineSimilarity()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.Hinge()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.Huber()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.KLDivergence()(y_true_cat, y_pred_cat)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.LogCosh()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.MeanAbsoluteError()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.MeanAbsolutePercentageError()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.MeanSquaredError()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.MeanSquaredLogarithmicError()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.Poisson()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.SparseCategoricalCrossentropy()(y_true_sparse, y_pred_cat)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.SquaredHinge()(y_true_binary, y_pred_binary)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
 
 def test_reductions() -> None:
@@ -100,22 +100,22 @@ def test_reductions() -> None:
     y_pred = ops.convert_to_tensor([[0.9, 0.1], [0.1, 0.9]])
 
     res = losses.MeanSquaredError(reduction="sum")(y_true, y_pred)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.MeanSquaredError(reduction="none")(y_true, y_pred)
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
     res = losses.MeanSquaredError(reduction="sum_over_batch_size")(
         y_true, y_pred, sample_weight=ops.convert_to_tensor([1.0, 0.5])
     )
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
 
 def test_base_loss() -> None:
     """Test ``base_loss`` behavior and edge cases in ``test_losses``."""
     loss = losses.Loss()
     res = loss(ops.convert_to_tensor([1.0]), ops.convert_to_tensor([1.0]))
-    assert hasattr(res, "numpy") or isinstance(res, (float, int, Tensor))
+    assert isinstance(res, (SupportsToNumpy, float, int, Tensor))
 
 
 def test_loss_functions() -> None:
@@ -187,7 +187,7 @@ def test_tversky_loss() -> None:
     assert loss.shape == () or loss.shape == (2,)
 
 
-def test_ctc_loss(monkeypatch: TensorLike) -> None:
+def test_ctc_loss(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test ``ctc_loss`` behavior and edge cases in ``test_losses``.
 
     Args:
@@ -213,9 +213,11 @@ def test_ctc_loss(monkeypatch: TensorLike) -> None:
         """
         return "ctc_success"
 
-    import ml_switcheroo_compiler.ops.loss as msc_loss
+    import ml_switcheroo_compiler.ops.nn.loss as msc_loss
+    import ml_switcheroo_compiler.ops.nn.nlp as msc_nlp
 
     monkeypatch.setattr(msc_loss, "ctc_loss", mock_ctc_loss)
+    monkeypatch.setattr(msc_nlp, "ctc_loss", mock_ctc_loss)
 
     y_true = ops.convert_to_tensor([[1, 2, 0]], dtype="int32")
     y_pred = random.uniform((1, 5, 3), dtype="float32")

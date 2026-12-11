@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from zero_keras import ops, quantizers
 
-from .conftest import assert_allclose_zero
+from .conftest import assert_allclose_zero, to_flat_floats
 
 
 def test_quantizers() -> None:
@@ -24,7 +24,7 @@ def test_quantizers() -> None:
     assert_allclose_zero(ops.convert_to_numpy(new_history), [3.0, 0.0, 0.0])
 
     new_scale = quantizers.compute_float8_scale(new_history, scale, dtype_max)
-    assert float(ops.convert_to_numpy(new_scale)) == 127.0 / 3.0
+    assert to_flat_floats(ops.convert_to_numpy(new_scale))[0] == 127.0 / 3.0
 
     fq = quantizers.fake_quant_with_min_max_vars(inputs, 1.5, 2.5)
     assert_allclose_zero(ops.convert_to_numpy(fq), [1.5, 2.0, 2.5])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from zero_keras import layers, ops, random
+from zero_keras.ops.core import as_eager_tensor
 
 
 def test_equalization() -> None:
@@ -33,20 +34,20 @@ def test_center_crop() -> None:
     """Test CenterCrop across 3D and 4D inputs and both data formats."""
     layer = layers.CenterCrop(height=5, width=5)
     out4 = layer(random.uniform((2, 10, 10, 3), dtype="float32"))
-    assert out4.shape == (2, 5, 5, 3)
+    assert as_eager_tensor(out4).shape == (2, 5, 5, 3)
 
     out3 = layer(random.uniform((10, 10, 3), dtype="float32"))
-    assert out3.shape == (5, 5, 3)
+    assert as_eager_tensor(out3).shape == (5, 5, 3)
 
     layer_cf = layers.CenterCrop(height=5, width=5, data_format="channels_first")
     out4_cf = layer_cf(random.uniform((2, 3, 10, 10), dtype="float32"))
-    assert out4_cf.shape == (2, 3, 5, 5)
+    assert as_eager_tensor(out4_cf).shape == (2, 3, 5, 5)
 
     out3_cf = layer_cf(random.uniform((3, 10, 10), dtype="float32"))
-    assert out3_cf.shape == (3, 5, 5)
+    assert as_eager_tensor(out3_cf).shape == (3, 5, 5)
 
     out2 = layer(ops.ones((4, 4), dtype="float32"))
-    assert out2.shape == (4, 4)
+    assert as_eager_tensor(out2).shape == (4, 4)
 
     disc = layers.Discretization(num_bins=3)
     disc.adapt(ops.convert_to_tensor([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype="float32"))

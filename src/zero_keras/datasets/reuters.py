@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from contextlib import AbstractContextManager
 import json
 
 from zero_keras import ops, random
@@ -42,7 +43,7 @@ def load_data(
     seed: int = 113,
     start_char: int | None = 1,
     oov_char: int | None = 2,
-    index_from: int = 3,
+    index_from: int | None = 3,
 ) -> tuple[tuple[list[list[int]], list[int]], tuple[list[list[int]], list[int]]]:
     """Load the Reuters newswire classification dataset.
 
@@ -67,8 +68,12 @@ def load_data(
         origin=f"{origin_folder}reuters.npz",
         file_hash="d6586e694ee56d7a4e65172e12b3e987c03096cb01eab99753921ef915959916",
     )
-    with ops.load(resolved_path, allow_pickle=True) as f:
-        xs: list[list[int]] = [list(seq) for seq in f["x"]]
+    archive = ops.load(resolved_path, allow_pickle=True)
+    assert isinstance(archive, AbstractContextManager)
+    with archive as f:
+        xs: list[list[int]] = [
+            [int(tok) for tok in (seq if isinstance(seq, Iterable) else ())] for seq in f["x"]
+        ]
         labels: list[int] = [int(lbl) for lbl in f["y"]]
 
     rng = random.RandomState(seed)
@@ -77,8 +82,9 @@ def load_data(
     xs = [xs[i] for i in indices]
     labels = [labels[i] for i in indices]
 
+    idx_offset = index_from if index_from is not None else 0
     if start_char is not None:
-        xs = [[start_char] + [w + index_from for w in x] for x in xs]
+        xs = [[start_char] + [w + idx_offset for w in x] for x in xs]
     elif index_from:
         xs = [[w + index_from for w in x] for x in xs]
     else:

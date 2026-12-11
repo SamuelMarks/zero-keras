@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 
 import ml_switcheroo_compiler.ops as msc_ops
@@ -23,11 +21,12 @@ from ml_switcheroo_compiler.ops.linalg.decompositions import (
 )
 
 from zero_keras.types import (
+    EvaluatedTensor,
     ConfigValue,
     SupportsCall,
     TensorLike,
 )
-from zero_keras.ops.core import _dispatch_op
+from zero_keras.ops.core import _dispatch_op, _dispatch_tensor_op
 
 
 def cholesky(
@@ -35,7 +34,7 @@ def cholesky(
     upper: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the Cholesky decomposition of a positive semi-definite matrix.
 
     Args:
@@ -45,9 +44,9 @@ def cholesky(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "cholesky",
         _msc_decompositions_cholesky,
         (x, *args),
@@ -56,7 +55,7 @@ def cholesky(
     )
 
 
-def cholesky_inverse(x: TensorLike, upper: bool = False) -> TensorLike:
+def cholesky_inverse(x: TensorLike, upper: bool = False) -> EvaluatedTensor:
     """Compute the inverse of a symmetric positive-definite matrix from its Cholesky factor.
 
     Args:
@@ -64,7 +63,7 @@ def cholesky_inverse(x: TensorLike, upper: bool = False) -> TensorLike:
         upper: Whether ``x`` is upper-triangular instead of lower-triangular.
 
     Returns:
-        TensorLike: Inverse matrix tensor.
+        EvaluatedTensor: Inverse matrix tensor.
     """
     from zero_keras.ops.numpy import matmul, transpose
 
@@ -73,7 +72,7 @@ def cholesky_inverse(x: TensorLike, upper: bool = False) -> TensorLike:
     return inv(prod_mat)
 
 
-def det(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def det(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes the determinant of a square tensor.
 
     Args:
@@ -82,9 +81,9 @@ def det(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``det``.
+        EvaluatedTensor: Result tensor of ``det``.
     """
-    return _dispatch_op("det", _msc_decompositions_det, (x, *args), kwargs)
+    return _dispatch_tensor_op("det", _msc_decompositions_det, (x, *args), kwargs)
 
 
 def eig(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
@@ -115,7 +114,7 @@ def eigh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
     return _dispatch_op("eigh", _msc_decompositions_eigh, (x, *args), kwargs)
 
 
-def inv(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def inv(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes the inverse of a square tensor.
 
     Args:
@@ -124,9 +123,9 @@ def inv(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``inv``.
+        EvaluatedTensor: Result tensor of ``inv``.
     """
-    return _dispatch_op("inv", _msc_decompositions_inv, (x, *args), kwargs)
+    return _dispatch_tensor_op("inv", _msc_decompositions_inv, (x, *args), kwargs)
 
 
 def jvp(
@@ -155,7 +154,7 @@ def jvp(
     return out, zeros_like(tangents[0] if tangents else out)
 
 
-def logdet(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def logdet(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes log of the determinant of a hermitian positive definite matrix.
 
     Args:
@@ -164,9 +163,9 @@ def logdet(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``logdet``.
+        EvaluatedTensor: Result tensor of ``logdet``.
     """
-    return _dispatch_op("logdet", msc_ops.logdet, (x, *args), kwargs)
+    return _dispatch_tensor_op("logdet", msc_ops.logdet, (x, *args), kwargs)
 
 
 def lstsq(
@@ -216,7 +215,7 @@ def matrix_rank(
     tol: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Return the matrix rank of one or more matrices using SVD.
 
     Args:
@@ -226,9 +225,9 @@ def matrix_rank(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "matrix_rank", msc_ops.matrix_rank, (x, *args), kwargs, (("tol", tol, None, False),)
     )
 
@@ -240,7 +239,7 @@ def norm(
     keepdims: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Matrix or vector norm.
 
     Args:
@@ -252,9 +251,9 @@ def norm(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "norm",
         msc_ops.norm,
         (x, *args),
@@ -272,7 +271,7 @@ def pinv(
     rcond: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute the (Moore-Penrose) pseudoinverse of a matrix.
 
     Args:
@@ -282,9 +281,9 @@ def pinv(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "pinv", _msc_decompositions_pinv, (x, *args), kwargs, (("rcond", rcond, None, False),)
     )
 
@@ -330,7 +329,7 @@ def solve(
     b: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Solves a linear system of equations given by `a x = b`.
 
     Args:
@@ -340,9 +339,9 @@ def solve(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "solve", _msc_decompositions_solve, (a, *args), kwargs, (("b", b, None, True),)
     )
 
@@ -353,7 +352,7 @@ def solve_triangular(
     lower: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Solves a linear system of equations given by `a x = b`.
 
     Args:
@@ -364,9 +363,9 @@ def solve_triangular(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "solve_triangular",
         _msc_decompositions_solve_triangular,
         (a, *args),

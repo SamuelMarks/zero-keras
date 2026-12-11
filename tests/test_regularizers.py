@@ -107,7 +107,4 @@ def test_serialize_deserialize() -> None:
         regularizers.OrthogonalRegularizer,
     )
 
-    class Dummy:
-        """Test helper class `Dummy` for regularizers."""
-
-    assert isinstance(regularizers.serialize(Dummy()), dict)
+    assert isinstance(regularizers.serialize(123), dict)

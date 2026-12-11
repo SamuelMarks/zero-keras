@@ -1,15 +1,56 @@
 """Tests for zero_keras layers parity with Keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 import keras
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import Tensor
 import numpy as np
 import pytest
 
 from zero_keras import layers
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import ConfigDict, ConfigValue, ShapeLike, ShapeTuple, TensorLike, parse_shape
 
 from .utils import assert_allclose_keras_zero, set_seed
+
+
+@runtime_checkable
+class _KerasLayerProtocol(Protocol):
+    """Protocol representing a reference Keras layer used in parity assertions."""
+
+    def build(self, input_shape: ShapeLike | Sequence[ShapeLike] | None = None) -> None:
+        """Build reference Keras layer weights for ``input_shape``.
+
+        Args:
+            input_shape: Single input shape tuple or sequence of input shape tuples.
+        """
+
+    def get_weights(self) -> list[OpValue]:
+        """Return reference Keras layer weight arrays.
+
+        Returns:
+            list[OpValue]: List of NumPy weight arrays.
+        """
+
+    def __call__(
+        self,
+        inputs: OpValue | Sequence[OpValue],
+        **kwargs: ConfigValue | TensorLike,
+    ) -> OpValue:
+        """Evaluate reference Keras layer on ``inputs``.
+
+        Args:
+            inputs: Single input array or sequence of input arrays.
+            **kwargs: Optional call keyword arguments.
+
+        Returns:
+            OpValue: Reference Keras layer output array or tensor.
+        """
 
 
 @pytest.fixture(autouse=True)
@@ -19,13 +60,13 @@ def _set_seed() -> None:
 
 
 def check_layer_parity(
-    layer_cls: TensorLike,
-    keras_cls: TensorLike,
-    inputs: TensorLike,
+    layer_cls: Callable[..., layers.Layer],
+    keras_cls: Callable[..., _KerasLayerProtocol],
+    inputs: TensorLike | OpValue | Sequence[TensorLike | OpValue],
     atol: float = 1e-5,
     rtol: float = 1e-5,
-    call_kwargs: dict[str, TensorLike] | None = None,
-    **kwargs: TensorLike,
+    call_kwargs: dict[str, ConfigValue | TensorLike] | None = None,
+    **kwargs: ConfigValue | TensorLike | Callable[[Tensor], Tensor],
 ) -> None:
     """Compare output of a zero_keras layer against its Keras counterpart.
 
@@ -40,23 +81,30 @@ def check_layer_parity(
     """
     if call_kwargs is None:
         call_kwargs = {}
+    in_shape: list[ShapeTuple] | ShapeTuple = (
+        [parse_shape(as_eager_tensor(x).shape) for x in inputs]
+        if isinstance(inputs, list)
+        else parse_shape(as_eager_tensor(inputs).shape)
+    )
+    zero_inputs: list[Tensor] | Tensor = (
+        [as_eager_tensor(x) for x in inputs]
+        if isinstance(inputs, list)
+        else as_eager_tensor(inputs)
+    )
     set_seed(42)
     keras_layer = keras_cls(**kwargs)
-    if hasattr(keras_layer, "build"):
-        keras_layer.build([x.shape for x in inputs] if isinstance(inputs, list) else inputs.shape)
-    keras_out = keras_layer(inputs)
+    keras_layer.build(in_shape)
+    keras_out = keras_layer(inputs, **call_kwargs)
 
     set_seed(42)
     zero_layer = layer_cls(**kwargs)
-    if hasattr(zero_layer, "build"):
-        zero_layer.build([x.shape for x in inputs] if isinstance(inputs, list) else inputs.shape)
+    zero_layer.build(in_shape)
 
-    if hasattr(keras_layer, "get_weights") and hasattr(zero_layer, "set_weights"):
-        kw = keras_layer.get_weights()
-        if len(kw) > 0:
-            zero_layer.set_weights(kw)
+    kw = keras_layer.get_weights()
+    if len(kw) > 0:
+        zero_layer.set_weights(kw)
 
-    zero_out = zero_layer(inputs)
+    zero_out = zero_layer(zero_inputs, **call_kwargs)
 
     assert_allclose_keras_zero(keras_out, zero_out, atol=atol, rtol=rtol)
 
@@ -68,7 +116,7 @@ def test_layer_Dense() -> None:
     dense.build((None, 10))  # already built
     dense.get_weights()
     assert dense.kernel is not None and dense.bias is not None
-    dense.set_weights([dense.kernel.data, dense.bias.data])
+    dense.set_weights([as_eager_tensor(dense.kernel).data, as_eager_tensor(dense.bias).data])
 
     dense2 = layers.Dense(10, use_bias=False)
     dense2.build((None, 10))
@@ -84,13 +132,13 @@ def test_layer_Dense() -> None:
 def test_layer_Dropout() -> None:
     """Test Dropout layer inference pass-through and training stochastic drop rate."""
     x = np.ones((10, 10), dtype=np.float32)
+    zx = as_eager_tensor(x)
     zero_layer = layers.Dropout(rate=0.5)
-    zero_out = zero_layer(x)
-    zero_layer(x, training=True)
-    if hasattr(zero_out, "numpy"):
-        zero_out = zero_out.numpy()
-    assert zero_out.shape == x.shape
-    assert 0.2 < np.mean(zero_out == 0.0) < 0.8
+    zero_out = as_eager_tensor(zero_layer(zx))
+    zero_layer(zx, training=True)
+    zero_np = np.asarray(zero_out.numpy())
+    assert zero_np.shape == x.shape
+    assert 0.2 < float(np.mean(zero_np == 0.0)) < 0.8
 
 
 def test_layer_Flatten() -> None:
@@ -125,8 +173,20 @@ def test_layer_Masking() -> None:
 
 def test_layer_Lambda() -> None:
     """Test Lambda layer parity against Keras."""
+
+    def _square_fn(t: Tensor) -> Tensor:
+        """Compute element-wise square of ``t``.
+
+        Args:
+            t: Input tensor.
+
+        Returns:
+            Tensor: Element-wise squared tensor.
+        """
+        return t**2
+
     x = np.random.rand(2, 3).astype(np.float32)
-    check_layer_parity(layers.Lambda, keras.layers.Lambda, x, function=lambda x: x**2)
+    check_layer_parity(layers.Lambda, keras.layers.Lambda, x, function=_square_fn)
 
 
 def test_layer_LayerNormalization() -> None:
@@ -142,12 +202,12 @@ def test_layer_BatchNormalization() -> None:
 
 
 def check_layer_multi_parity(
-    layer_cls: TensorLike,
-    keras_cls: TensorLike,
-    inputs: TensorLike,
+    layer_cls: Callable[..., layers.Layer],
+    keras_cls: Callable[..., _KerasLayerProtocol],
+    inputs: Sequence[TensorLike | OpValue],
     atol: float = 1e-5,
     rtol: float = 1e-5,
-    **kwargs: TensorLike,
+    **kwargs: ConfigValue,
 ) -> None:
     """Compare output of a multi-input zero_keras layer against its Keras counterpart.
 
@@ -165,7 +225,8 @@ def check_layer_multi_parity(
 
     set_seed(42)
     zero_layer = layer_cls(**kwargs)
-    zero_out = zero_layer(inputs)
+    zero_inputs: list[Tensor] = [as_eager_tensor(item) for item in inputs]
+    zero_out = zero_layer(zero_inputs)
 
     assert_allclose_keras_zero(keras_out, zero_out, atol=atol, rtol=rtol)
 
@@ -226,33 +287,37 @@ def test_layer_Dot() -> None:
     check_layer_multi_parity(layers.Dot, keras.layers.Dot, [x1, x2], axes=1)
 
 
-def test_unsupported_layers_instantiate(tmp_path: TensorLike) -> None:
+def test_unsupported_layers_instantiate(tmp_path: Path) -> None:
     """Test forward-pass execution of specialized, preprocessing, and wrapper layers.
 
     Args:
         tmp_path: Pytest temporary directory fixture for TFSMLayer artifact testing.
     """
     img = np.random.uniform(0.0, 255.0, size=(2, 4, 4, 3)).astype(np.float32)
+    img_t = as_eager_tensor(img)
     x_2d = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+    x_2d_t = as_eager_tensor(x_2d)
 
     # Discretization & Embedding & InputLayer & InputSpec
     disc = layers.Discretization(bin_boundaries=[1.5, 3.5, 5.5])
-    assert disc(x_2d).shape == (2, 3)
+    assert as_eager_tensor(disc(x_2d_t)).shape == (2, 3)
 
     emb = layers.Embedding(input_dim=8, output_dim=4)
-    assert emb(np.array([[0, 1], [2, 3]], dtype=np.int32)).shape == (2, 2, 4)
+    idx_t = as_eager_tensor(np.array([[0, 1], [2, 3]], dtype=np.int32))
+    assert as_eager_tensor(emb(idx_t)).shape == (2, 2, 4)
 
     inp_layer = layers.InputLayer(shape=(3,))
-    assert inp_layer(x_2d).shape == (2, 3)
+    assert as_eager_tensor(inp_layer(x_2d_t)).shape == (2, 3)
 
     spec = layers.InputSpec(dtype="float32", shape=(None, 3))
     assert spec.dtype == "float32" and spec.shape == (None, 3)
 
     # MaxNumBoundingBoxes & Pipeline & Wrapper
-    bboxes = np.ones((2, 3, 4), dtype=np.float32)
-    assert layers.MaxNumBoundingBoxes(max_number=5)(bboxes).shape == (2, 5, 4)
-    assert layers.MaxNumBoundingBoxes(max_number=3)(bboxes).shape == (2, 3, 4)
-    assert layers.MaxNumBoundingBoxes(max_number=3)(np.ones((3, 4), dtype=np.float32)).shape == (
+    bboxes_t = as_eager_tensor(np.ones((2, 3, 4), dtype=np.float32))
+    assert as_eager_tensor(layers.MaxNumBoundingBoxes(max_number=5)(bboxes_t)).shape == (2, 5, 4)
+    assert as_eager_tensor(layers.MaxNumBoundingBoxes(max_number=3)(bboxes_t)).shape == (2, 3, 4)
+    ones_3_4_t = as_eager_tensor(np.ones((3, 4), dtype=np.float32))
+    assert as_eager_tensor(layers.MaxNumBoundingBoxes(max_number=3)(ones_3_4_t)).shape == (
         3,
         4,
     )
@@ -265,33 +330,68 @@ def test_unsupported_layers_instantiate(tmp_path: TensorLike) -> None:
     assert v_scalar._tensor.shape == ()
 
     pipe = layers.Pipeline([layers.Identity(), layers.ReLU()])
-    assert pipe(x_2d).shape == (2, 3)
+    assert as_eager_tensor(pipe(x_2d_t)).shape == (2, 3)
 
     wrap = layers.Wrapper(layers.Dense(4))
     wrap.build((2, 3))
-    assert wrap(x_2d).shape == (2, 3)
+    assert as_eager_tensor(wrap(x_2d_t)).shape == (2, 3)
+
+    def _flax_fn(t: OpValue) -> OpValue:
+        """Scale ``t`` by 2.0 to simulate a Flax forward function.
+
+        Args:
+            t: Input array buffer.
+
+        Returns:
+            OpValue: Scaled array buffer.
+        """
+        return np.asarray(t) * 2.0
+
+    def _jax_fn(params: ConfigDict | None, t: OpValue) -> OpValue:
+        """Add 1.0 to ``t`` to simulate a stateless JAX forward function.
+
+        Args:
+            params: Parameter dictionary passed by JaxLayer.
+            t: Input array buffer.
+
+        Returns:
+            OpValue: Shifted array buffer.
+        """
+        _ = params
+        return np.asarray(t) + 1.0
+
+    def _torch_fn(t: OpValue) -> OpValue:
+        """Subtract 1.0 from ``t`` to simulate a PyTorch module forward call.
+
+        Args:
+            t: Input array buffer.
+
+        Returns:
+            OpValue: Shifted array buffer.
+        """
+        return np.asarray(t) - 1.0
 
     # Foreign framework wrappers with real callables
-    flax_l = layers.FlaxLayer(module=lambda t: np.asarray(t) * 2.0, variables={})
-    assert np.allclose(flax_l(x_2d), x_2d * 2.0)
+    flax_l = layers.FlaxLayer(module=_flax_fn, variables=None)
+    assert np.allclose(np.asarray(as_eager_tensor(flax_l(x_2d_t)).numpy()), x_2d * 2.0)
 
-    jax_l = layers.JaxLayer(call_fn=lambda params, t: np.asarray(t) + 1.0, params={})
-    assert np.allclose(jax_l(x_2d), x_2d + 1.0)
+    jax_l = layers.JaxLayer(call_fn=_jax_fn, params={})
+    assert np.allclose(np.asarray(as_eager_tensor(jax_l(x_2d_t)).numpy()), x_2d + 1.0)
 
-    torch_l = layers.TorchModuleWrapper(module=lambda t: np.asarray(t) - 1.0)
-    assert np.allclose(torch_l(x_2d), x_2d - 1.0)
+    torch_l = layers.TorchModuleWrapper(module=_torch_fn)
+    assert np.allclose(np.asarray(as_eager_tensor(torch_l(x_2d_t)).numpy()), x_2d - 1.0)
 
     from zero_keras import models
 
     saved_model_path = str(tmp_path / "saved_dense.keras")
     m = models.Sequential([layers.InputLayer(shape=(3,)), layers.Dense(2)])
-    m(x_2d)
+    m(x_2d_t)
     m.save(saved_model_path)
     tfsm = layers.TFSMLayer(filepath=saved_model_path)
-    assert tfsm(x_2d).shape == (2, 2)
+    assert as_eager_tensor(tfsm(x_2d_t)).shape == (2, 2)
 
     # Verify all image augmentation layers run forward passes on real tensors
-    for aug_cls in [
+    aug_classes: list[Callable[[], layers.Layer]] = [
         layers.AugMix,
         layers.AutoContrast,
         layers.CutMix,
@@ -314,10 +414,11 @@ def test_unsupported_layers_instantiate(tmp_path: TensorLike) -> None:
         layers.RandomSharpness,
         layers.RandomShear,
         layers.Solarization,
-    ]:
+    ]
+    for aug_cls in aug_classes:
         layer_inst = aug_cls()
-        out = layer_inst(img, training=True)
-        assert out.shape == (2, 4, 4, 3)
+        out = layer_inst(img_t, training=True)
+        assert as_eager_tensor(out).shape == (2, 4, 4, 3)
 
 
 def test_layer_Conv1D() -> None:
@@ -485,16 +586,16 @@ def test_spatial_layers() -> None:
 
 def test_attention_layers() -> None:
     """Test Attention and AdditiveAttention layers with scale enabled."""
-    q = np.random.rand(2, 5, 4).astype(np.float32)
-    v = np.random.rand(2, 5, 4).astype(np.float32)
+    q = as_eager_tensor(np.random.rand(2, 5, 4).astype(np.float32))
+    v = as_eager_tensor(np.random.rand(2, 5, 4).astype(np.float32))
 
     layer = layers.Attention(use_scale=True)
     out = layer([q, v])
-    assert out.shape == (2, 5, 4)
+    assert as_eager_tensor(out).shape == (2, 5, 4)
 
     layer2 = layers.AdditiveAttention(use_scale=True)
     out2 = layer2([q, v])
-    assert out2.shape == (2, 5, 4)
+    assert as_eager_tensor(out2).shape == (2, 5, 4)
 
 
 def test_embedding_layer() -> None:
@@ -507,14 +608,16 @@ def test_timedistributed_layer() -> None:
     """Test TimeDistributed wrapper over Dense layer."""
     x = np.random.rand(2, 3, 4).astype(np.float32)
     layer = layers.TimeDistributed(layers.Dense(5))
-    layer.build(x.shape)
-    out = layer(x)
-    assert out.shape == (2, 3, 5)
+    layer.build(parse_shape(x.shape))
+    out = layer(as_eager_tensor(x))
+    assert as_eager_tensor(out).shape == (2, 3, 5)
 
 
 def test_norm_layers() -> None:
     """Test normalization and regularization layers against Keras."""
     x = np.random.rand(2, 5, 4).astype(np.float32)
+    xt = as_eager_tensor(x)
+    x_shape = parse_shape(x.shape)
     check_layer_parity(
         layers.ActivityRegularization, keras.layers.ActivityRegularization, x, l1=0.1
     )
@@ -524,24 +627,24 @@ def test_norm_layers() -> None:
     check_layer_parity(layers.GaussianNoise, keras.layers.GaussianNoise, x, stddev=0.2)
 
     layer = layers.GroupNormalization(groups=2)
-    layer.build(x.shape)
-    out = layer(x)
-    assert out.shape == (2, 5, 4)
+    layer.build(x_shape)
+    out = layer(xt)
+    assert as_eager_tensor(out).shape == (2, 5, 4)
 
     layer2 = layers.RMSNormalization()
-    layer2.build(x.shape)
-    assert layer2(x).shape == (2, 5, 4)
+    layer2.build(x_shape)
+    assert as_eager_tensor(layer2(xt)).shape == (2, 5, 4)
 
     check_layer_parity(layers.UnitNormalization, keras.layers.UnitNormalization, x)
 
     layer3 = layers.SpectralNormalization(layers.Dense(4))
-    layer3.build(x.shape)
-    assert layer3(x).shape == (2, 5, 4)
+    layer3.build(x_shape)
+    assert as_eager_tensor(layer3(xt)).shape == (2, 5, 4)
 
 
 def test_augmentation_layers() -> None:
     """Test all 22 image augmentation layers with real tensor execution and shape/value checks."""
-    aug_layer_classes = [
+    aug_layer_classes: list[Callable[[], layers.Layer]] = [
         layers.AugMix,
         layers.AutoContrast,
         layers.CutMix,
@@ -566,18 +669,19 @@ def test_augmentation_layers() -> None:
         layers.Solarization,
     ]
     x = np.random.uniform(10.0, 240.0, size=(2, 5, 4, 3)).astype(np.float32)
+    xt = as_eager_tensor(x)
+    x_shape = parse_shape(x.shape)
     for zero_cls in aug_layer_classes:
         layer = zero_cls()
-        layer.build(x.shape)
-        out_train = layer(x, training=True)
-        assert out_train is not None
+        layer.build(x_shape)
+        out_train = as_eager_tensor(layer(xt, training=True))
         assert out_train.shape == (2, 5, 4, 3)
-        assert np.all(np.isfinite(np.asarray(out_train)))
+        assert np.all(np.isfinite(np.asarray(out_train.numpy())))
 
-        out_eval = layer(x, training=False)
+        out_eval = as_eager_tensor(layer(xt, training=False))
         assert out_eval.shape == (2, 5, 4, 3)
         if zero_cls not in (layers.AutoContrast, layers.Equalization):
-            np.testing.assert_allclose(np.asarray(out_eval), x, atol=1e-5)
+            np.testing.assert_allclose(np.asarray(out_eval.numpy()), x, atol=1e-5)
 
 
 def test_misc_layers() -> None:
@@ -587,25 +691,28 @@ def test_misc_layers() -> None:
     check_layer_parity(layers.Identity, keras.layers.Identity, x)
     check_layer_parity(layers.Normalization, keras.layers.Normalization, x)
 
-    for rank, zero_cls, keras_cls in [
+    spatial_pairs: list[
+        tuple[int, Callable[..., layers.Layer], Callable[..., _KerasLayerProtocol]]
+    ] = [
         (1, layers.SpatialDropout1D, keras.layers.SpatialDropout1D),
         (2, layers.SpatialDropout2D, keras.layers.SpatialDropout2D),
         (3, layers.SpatialDropout3D, keras.layers.SpatialDropout3D),
-    ]:
+    ]
+    for rank, zero_cls, keras_cls in spatial_pairs:
         shape = [2] + [5] * rank + [3]
         x_rank = np.random.rand(*shape).astype(np.float32)
         check_layer_parity(zero_cls, keras_cls, x_rank, rate=0.2)
 
     bbox_layer = layers.MaxNumBoundingBoxes(max_number=2)
     bbox_layer.build((2, 5, 4))
-    res_bbox = bbox_layer(np.ones((2, 5, 4), dtype=np.float32))
+    res_bbox = as_eager_tensor(bbox_layer(as_eager_tensor(np.ones((2, 5, 4), dtype=np.float32))))
     assert res_bbox.shape == (2, 2, 4)
 
     layer = layers.Discretization(bin_boundaries=[0.3, 0.7])
-    layer.build(x.shape)
-    res = layer(x)
+    layer.build(parse_shape(x.shape))
+    res = as_eager_tensor(layer(as_eager_tensor(x)))
     assert res.shape == (2, 5, 4, 3)
-    res_data = np.asarray(res)
+    res_data = np.asarray(res.numpy())
     assert np.all((res_data >= 0) & (res_data <= 2))
 
 
@@ -621,27 +728,22 @@ def test_norm_layers_more() -> None:
     check_layer_parity(layers.GroupNormalization, keras.layers.GroupNormalization, x, groups=2)
     check_layer_parity(layers.RMSNormalization, keras.layers.RMSNormalization, x, rtol=1e-2)
 
-    def layer_cls(**kwargs: TensorLike) -> TensorLike:
+    def layer_cls() -> layers.Layer:
         """Construct a zero_keras SpectralNormalization wrapping Dense(5).
 
-        Args:
-            **kwargs: Additional keyword arguments.
-
         Returns:
-            TensorLike: SpectralNormalization instance.
+            layers.Layer: SpectralNormalization instance.
         """
-        return layers.SpectralNormalization(layer=layers.Dense(5), **kwargs)
+        return layers.SpectralNormalization(layer=layers.Dense(5))
 
-    def k_layer_cls(**kwargs: TensorLike) -> TensorLike:
+    def k_layer_cls() -> _KerasLayerProtocol:
         """Construct a Keras SpectralNormalization wrapping Dense(5).
 
-        Args:
-            **kwargs: Additional keyword arguments.
-
         Returns:
-            TensorLike: Keras SpectralNormalization instance.
+            _KerasLayerProtocol: Keras SpectralNormalization instance.
         """
-        return keras.layers.SpectralNormalization(layer=keras.layers.Dense(5), **kwargs)
+        res: _KerasLayerProtocol = keras.layers.SpectralNormalization(layer=keras.layers.Dense(5))
+        return res
 
     check_layer_parity(layer_cls, k_layer_cls, x)
 

@@ -1,7 +1,6 @@
 """Unit and behavioral tests for optimizers extra in zero_keras."""
 
 from __future__ import annotations
-
 from zero_keras import ops, optimizers, random
 from zero_keras.core_layers import Variable
 
@@ -30,7 +29,7 @@ def test_optimizers_io() -> None:
 
 def test_legacy() -> None:
     """Test ``legacy`` behavior and edge cases in ``test_optimizers_extra``."""
-    assert hasattr(optimizers, "legacy")
+    assert optimizers.legacy is not None
 
 
 def test_optimizer_methods_extra() -> None:
@@ -39,7 +38,7 @@ def test_optimizer_methods_extra() -> None:
 
     opt = Optimizer()
     opt.add_optimizer_variables([])
-    assert opt.add_variable_from_reference(None) is None
+    opt.add_variable_from_reference(None)
     opt.apply([], [])
     opt.finalize_variable_values([])
     assert opt.get_config() == {}

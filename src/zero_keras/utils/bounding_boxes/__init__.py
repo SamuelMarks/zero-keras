@@ -7,7 +7,7 @@ import math
 
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.types import ShapeLike, TensorLike
+from zero_keras.types import EvaluatedTensor, ShapeLike, TensorLike
 
 _VALID_FORMATS: frozenset[str] = frozenset(
     {
@@ -55,19 +55,21 @@ def _extract_hw(
     )
 
 
-def _split_coords(boxes: TensorLike) -> tuple[TensorLike, TensorLike, TensorLike, TensorLike]:
+def _split_coords(
+    boxes: TensorLike,
+) -> tuple[EvaluatedTensor, EvaluatedTensor, EvaluatedTensor, EvaluatedTensor]:
     """Split a bounding box tensor of shape ``(..., 4)`` into 4 coordinate tensors.
 
     Args:
         boxes: Bounding box tensor with last dimension 4.
 
     Returns:
-        tuple[TensorLike, TensorLike, TensorLike, TensorLike]: Coordinate slices
+        tuple[EvaluatedTensor, EvaluatedTensor, EvaluatedTensor, EvaluatedTensor]: Coordinate slices
             ``(c0, c1, c2, c3)`` with shape ``(..., 1)``.
     """
     t = _to_tensor(boxes)
     parts = ops.split(t, 4, axis=-1)
-    return parts[0], parts[1], parts[2], parts[3]
+    return _to_tensor(parts[0]), _to_tensor(parts[1]), _to_tensor(parts[2]), _to_tensor(parts[3])
 
 
 def _to_xyxy(
@@ -75,7 +77,7 @@ def _to_xyxy(
     fmt: str,
     h: float = 1.0,
     w: float = 1.0,
-) -> tuple[TensorLike, TensorLike, TensorLike, TensorLike]:
+) -> tuple[EvaluatedTensor, EvaluatedTensor, EvaluatedTensor, EvaluatedTensor]:
     """Convert boxes from ``fmt`` into absolute ``(x1, y1, x2, y2)`` components.
 
     Args:
@@ -85,7 +87,7 @@ def _to_xyxy(
         w: Image width for relative formats.
 
     Returns:
-        tuple[TensorLike, TensorLike, TensorLike, TensorLike]: ``(x1, y1, x2, y2)``.
+        tuple[EvaluatedTensor, EvaluatedTensor, EvaluatedTensor, EvaluatedTensor]: ``(x1, y1, x2, y2)``.
 
     Raises:
         ValueError: If ``fmt`` is not a recognized bounding box format.
@@ -131,7 +133,7 @@ def _from_xyxy(
     fmt: str,
     h: float = 1.0,
     w: float = 1.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Convert ``(x1, y1, x2, y2)`` coordinate tensors into target format ``fmt``.
 
     Args:
@@ -144,7 +146,7 @@ def _from_xyxy(
         w: Image width for relative formats.
 
     Returns:
-        TensorLike: Combined bounding box tensor of shape ``(..., 4)``.
+        EvaluatedTensor: Combined bounding box tensor of shape ``(..., 4)``.
 
     Raises:
         ValueError: If ``fmt`` is not a recognized bounding box format.
@@ -417,12 +419,12 @@ def affine_transform(
 
     if transform is not None and not isinstance(transform, (int, float)):
         mat = ops.reshape(ops.cast(_to_tensor(transform), "float32"), (-1,))
-        a0 = mat[0]
-        a1 = mat[1]
-        a2 = mat[2]
-        b0 = mat[3]
-        b1 = mat[4]
-        b2 = mat[5]
+        a0: EvaluatedTensor | float = mat[0]
+        a1: EvaluatedTensor | float = mat[1]
+        a2: EvaluatedTensor | float = mat[2]
+        b0: EvaluatedTensor | float = mat[3]
+        b1: EvaluatedTensor | float = mat[4]
+        b2: EvaluatedTensor | float = mat[5]
     else:
         rad = math.radians(float(angle))
         cos_a = math.cos(rad) * float(scale)

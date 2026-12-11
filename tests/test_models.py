@@ -2,34 +2,48 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
+from pathlib import Path
+from typing import TYPE_CHECKING
+
 import pytest
 
+from tests.conftest import PrivateNameCarrierProtocol
 from zero_keras import core_layers, models, ops, optimizers, random
-from zero_keras.core_layers import Layer, Model
-from zero_keras.types import TensorLike
+from zero_keras.core_layers import Layer, Model, NestedTensorLike
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import ConfigDict, ConfigValue, ShapeCarrierProtocol, TensorLike
+
+
+class _DictTensor(dict[str, TensorLike]):
+    """Dictionary test helper satisfying SupportsShapeAndDType statically for Layer.call."""
+
+    if TYPE_CHECKING:
+        shape: tuple[int | None, ...]
+        dtype: str
 
 
 class DummyLayer(Layer):
     """Test helper class `DummyLayer` for models."""
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return the serializable configuration dictionary for ``DummyLayer``.
 
         Returns:
-            TensorLike: Result from `get_config`.
+            ConfigDict: Result from `get_config`.
         """
         return {"name": "dummy"}
 
     @classmethod
-    def from_config(cls, config: TensorLike) -> TensorLike:
+    def from_config(cls, config: ConfigDict) -> DummyLayer:
         """Reconstruct a ``DummyLayer`` instance from its configuration dictionary.
 
         Args:
             config: Serialized configuration dictionary.
 
         Returns:
-            TensorLike: Result from `from_config`.
+            DummyLayer: Reconstructed ``DummyLayer`` instance.
         """
         _ = config
         return cls()
@@ -51,7 +65,7 @@ def test_clone_model() -> None:
         models.clone_model("not a model")
 
 
-def test_save_model(tmp_path: TensorLike) -> None:
+def test_save_model(tmp_path: Path) -> None:
     """Test ``save_model`` behavior and edge cases in ``test_models``.
 
     Args:
@@ -81,7 +95,7 @@ def test_model_from_json() -> None:
     }
     model = models.model_from_json(json.dumps(seq_config))
     assert isinstance(model, models.Sequential)
-    assert (model._name if hasattr(model, "_name") else None) == "seq1"
+    assert (model._name if isinstance(model, PrivateNameCarrierProtocol) else None) == "seq1"
 
     base_config = {"class_name": "Model", "config": {"name": "model1"}}
     base = models.model_from_json(json.dumps(base_config))
@@ -98,11 +112,20 @@ def test_models_clone_function_fallback() -> None:
     """Test ``models_clone_function_fallback`` behavior and edge cases in ``test_models``."""
 
     class MockLayer:
-        """Test helper class `MockLayer` for missing coverage 1."""
+        """Non-Layer entry satisfying SupportsGetConfig for clone fallback coverage."""
+
+        def get_config(self) -> ConfigDict:
+            """Return an empty serializable configuration dictionary.
+
+            Returns:
+                ConfigDict: Empty dictionary.
+            """
+            return {}
 
     mock_layer = MockLayer()
     model = models.Sequential([mock_layer])
     cloned = models.clone_model(model)
+    assert isinstance(cloned, models.Sequential)
     assert cloned.layers[0] is mock_layer
 
 
@@ -110,7 +133,20 @@ def test_models_save_model_fallback() -> None:
     """Test ``models_save_model_fallback`` behavior and edge cases in ``test_models``."""
 
     class MockModel:
-        """Test helper class `MockModel` for missing coverage 1."""
+        """Non-Model callable object exercising ``save_model`` fallback error handling."""
+
+        def __call__(self, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+            """Return scalar zero for SupportsCall compliance.
+
+            Args:
+                *args: Positional arguments.
+                **kwargs: Keyword arguments.
+
+            Returns:
+                TensorLike: Zero scalar.
+            """
+            _ = args, kwargs
+            return 0
 
     mock_model = MockModel()
     with pytest.raises(Exception):
@@ -190,16 +226,25 @@ def test_model_list_outputs() -> None:
     class ListOutputLayer(core_layers.Layer):
         """Test helper class `ListOutputLayer` for missing coverage 5."""
 
-        def call(self, x: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``ListOutputLayer``.
 
             Args:
-                x: Input tensor or feature array.
+                inputs: Input tensor or feature array.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Two-element list of input tensors.
             """
-            return [x, x]
+            _ = args, kwargs
+            t: TensorLike = 0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return [t, t]
 
     layer_out = ListOutputLayer()(inp)
 
@@ -215,16 +260,25 @@ def test_model_dict_outputs() -> None:
     class DictOutputLayer(core_layers.Layer):
         """Test helper class `DictOutputLayer` for missing coverage 5."""
 
-        def call(self, x: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``DictOutputLayer``.
 
             Args:
-                x: Input tensor or feature array.
+                inputs: Input tensor or feature array.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Dictionary of named output tensors.
             """
-            return {"a": x, "b": x}
+            _ = args, kwargs
+            t: TensorLike = 0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return _DictTensor({"a": t, "b": t})
 
     layer_out = DictOutputLayer()(inp)
 
@@ -242,15 +296,15 @@ def test_model_sequential_functional_and_deserialization_unit() -> None:
 
     x = random.uniform((2, 5))
     res = z_seq(x)
-    assert res.shape == x.shape
+    assert ops.shape(res) == x.shape
 
     z_in = core_layers.Input(shape=(5,))
     z_out = core_layers.Layer()(z_in)
     z_func = core_layers.Functional(inputs=z_in, outputs=z_out)
     res_f = z_func(x)
     assert (
-        res_f.shape if hasattr(res_f, "shape") else None
-    ) == z_in.shape or res_f.shape == x.shape
+        res_f.shape if isinstance(res_f, ShapeCarrierProtocol) else None
+    ) == z_in.shape or ops.shape(res_f) == x.shape
 
     m = core_layers.Model()
     m.compile(optimizer="sgd", loss="mse")
@@ -263,13 +317,13 @@ def test_model_sequential_functional_and_deserialization_unit() -> None:
     ev = m.evaluate(x_1d, y_1d)
     assert "loss" in ev
     pred = m.predict(x_1d)
-    assert pred.shape[0] == 3
+    assert ops.shape(as_eager_tensor(pred))[0] == 3
 
     from zero_keras.core_layers import deserialize
     from zero_keras.layers import Dense
 
     assert core_layers.get("Dense") == Dense
-    cfg = {"class_name": "Dense", "config": {"units": 10}}
+    cfg: ConfigDict = {"class_name": "Dense", "config": {"units": 10}}
     obj = core_layers.get(cfg)
     assert isinstance(obj, Dense)
     assert obj.units == 10

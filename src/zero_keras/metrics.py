@@ -2,23 +2,57 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+import math
+from typing import TypeVar, Union
+
+from ml_switcheroo_compiler.core.dtype import DType
+
+from zero_keras import ops
+from zero_keras.activations import _to_tensor, _wrap
 from zero_keras.core_layers import Variable
+from zero_keras.losses import (
+    binary_crossentropy as binary_crossentropy,
+    log_cosh as log_cosh,
+    sparse_categorical_crossentropy as sparse_categorical_crossentropy,
+)
 from zero_keras.types import (
     ConfigDict,
+    ConfigValue,
     DTypeLike,
+    DTypePolicyProtocol,
+    EvaluatedTensor,
+    InitializerSpec,
+    MetricProtocol,
     ShapeTuple,
     SupportsCall,
     TensorLike,
+    parse_int_shape,
+    parse_shape,
 )
 
-# Aliases from losses (exported)
-from zero_keras import ops
-from zero_keras.losses import (
-    binary_crossentropy,
-    log_cosh,
-    sparse_categorical_crossentropy,
-)
+_MetricSelfT = TypeVar("_MetricSelfT", bound="Metric")
+_MetricIdT = TypeVar("_MetricIdT")
+_MetricKwarg = Union[ConfigValue, TensorLike]
+MetricFn = Union[Callable[[TensorLike, TensorLike], TensorLike], SupportsCall]
+
+
+def _eval_top_k(x: TensorLike, k: int) -> tuple[EvaluatedTensor, EvaluatedTensor]:
+    """Evaluate ``ops.top_k`` and return a typed ``(values, indices)`` pair.
+
+    Args:
+        x: Input score tensor.
+        k: Number of top elements to select.
+
+    Returns:
+        tuple[EvaluatedTensor, EvaluatedTensor]: Top-k values and indices tensors.
+    """
+    raw = ops.top_k(x, k=k)
+    return (
+        (_to_tensor(raw[0]), _to_tensor(raw[1]))
+        if isinstance(raw, (list, tuple))
+        else (_to_tensor(raw), _to_tensor(0))
+    )
 
 
 def _filter_top_k_and_class_id(
@@ -26,7 +60,7 @@ def _filter_top_k_and_class_id(
     y_pred: TensorLike,
     top_k: int | None,
     class_id: int | None,
-) -> tuple[TensorLike, TensorLike]:
+) -> tuple[EvaluatedTensor, EvaluatedTensor]:
     """Filter predictions by top-k scores and optional target class index.
 
     Args:
@@ -36,21 +70,18 @@ def _filter_top_k_and_class_id(
         class_id: Optional class index to slice along the last dimension.
 
     Returns:
-        tuple[TensorLike, TensorLike]: Filtered ``(y_true, y_pred)`` pair.
+        tuple[EvaluatedTensor, EvaluatedTensor]: Filtered ``(y_true, y_pred)`` pair.
     """
-    from zero_keras import ops
-
+    yt = _to_tensor(y_true)
+    yp = _to_tensor(y_pred)
     if top_k is not None:
-        top_k_vals, _ = ops.top_k(y_pred, k=top_k)
+        top_k_vals, _ = _eval_top_k(yp, top_k)
         min_top_k = ops.min(top_k_vals, axis=-1, keepdims=True)
-        y_pred = ops.where(y_pred >= min_top_k, y_pred, _to_tensor(0.0))
+        yp = ops.where(yp >= min_top_k, yp, _to_tensor(0.0))
     if class_id is not None:
-        y_true = y_true[..., class_id]
-        y_pred = y_pred[..., class_id]
-    return y_true, y_pred
-
-
-from zero_keras.activations import _to_tensor, _wrap
+        yt = yt[..., class_id]
+        yp = yp[..., class_id]
+    return yt, yp
 
 
 def _accumulate_weighted_values(
@@ -70,9 +101,10 @@ def _accumulate_weighted_values(
     vals = ops.cast(_to_tensor(values), dtype="float32")
     if sample_weight is not None:
         sw = ops.cast(_to_tensor(sample_weight), dtype="float32")
-        while len(sw.shape) < len(vals.shape):
+        vals_shape = parse_int_shape(vals.shape)
+        while len(parse_shape(sw.shape)) < len(vals_shape):
             sw = ops.expand_dims(sw, axis=-1)
-        sw = ops.broadcast_to(sw, vals.shape)
+        sw = ops.broadcast_to(sw, vals_shape)
         vals = ops.multiply(vals, sw)
         c_inc = ops.cast(ops.sum(sw), dtype="float32")
     else:
@@ -80,9 +112,6 @@ def _accumulate_weighted_values(
     t_inc = ops.cast(ops.sum(vals), dtype="float32")
     count_var.assign(ops.add(_to_tensor(count_var), c_inc))
     total_var.assign(ops.add(_to_tensor(total_var), t_inc))
-
-
-"""Keras metrics."""
 
 
 class Metric:
@@ -169,14 +198,13 @@ class Metric:
     weights: list[Variable] | None = None
     _dtype: DTypeLike = None
     name: str | None = None
-    total: Variable | None = None
-    count: Variable | None = None
     top_k: int | None = None
+    _kwargs: dict[str, _MetricKwarg]
 
     def add_variable(
         self,
         shape: ShapeTuple,
-        initializer: str | SupportsCall,
+        initializer: InitializerSpec | TensorLike,
         dtype: DTypeLike = None,
         aggregation: str = "sum",
         name: str | None = None,
@@ -201,7 +229,7 @@ class Metric:
     def add_weight(
         self,
         shape: ShapeTuple = (),
-        initializer: str | SupportsCall = "zeros",
+        initializer: InitializerSpec | TensorLike = "zeros",
         dtype: DTypeLike = None,
         name: str | None = None,
     ) -> Variable:
@@ -239,14 +267,14 @@ class Metric:
         self._dtype = value
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> Metric:
+    def from_config(cls: type[_MetricSelfT], config: ConfigDict) -> _MetricSelfT:
         """Instantiate a metric from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            Metric: Reconstructed metric instance.
+            _MetricSelfT: Reconstructed metric instance.
         """
         return cls(**config)
 
@@ -272,6 +300,7 @@ class Metric:
         Returns:
             TensorLike: Metric result tensor.
         """
+        _ = args, kwargs
         return self.result()
 
     def stateless_update_state(self, *args: TensorLike, **kwargs: TensorLike) -> None:
@@ -293,7 +322,10 @@ class Metric:
         return list(self.weights) if self.weights is not None else list(self._weights)
 
     def __init__(
-        self, name: str | None = None, dtype: DTypeLike = None, **kwargs: TensorLike
+        self,
+        name: str | ConfigValue | None = None,
+        dtype: DTypeLike | ConfigValue = None,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the base Metric instance.
 
@@ -302,19 +334,26 @@ class Metric:
             dtype: Optional computation data type.
             **kwargs: Additional keyword arguments.
         """
-        self._weights: list[Variable] = []
-        self.name = name
-        self.dtype = dtype
-        self._kwargs = kwargs
+        self._weights = []
+        self.name = str(name) if name is not None else None
+        self.dtype = dtype if isinstance(dtype, (str, DType, DTypePolicyProtocol)) else None
+        self._kwargs = dict(kwargs)
 
-    def update_state(self, *args: TensorLike, **kwargs: TensorLike) -> None:
+    def update_state(
+        self,
+        y_true: TensorLike,
+        y_pred: TensorLike,
+        sample_weight: TensorLike | None = None,
+        /,
+    ) -> None:
         """Accumulate statistics for the metric.
 
         Args:
-            *args: Positional arguments.
-            **kwargs: Keyword arguments.
+            y_true: Ground-truth target values.
+            y_pred: Predicted values.
+            sample_weight: Optional weighting for each example.
         """
-        _ = args, kwargs
+        _ = y_true, y_pred, sample_weight
         return None
 
     def result(self) -> TensorLike:
@@ -331,10 +370,8 @@ class Metric:
         This function is called between epochs/steps,
         when a metric is evaluated during training.
         """
-        if isinstance(self.total, Variable):
-            self.total.assign(_to_tensor(0.0))
-        if isinstance(self.count, Variable):
-            self.count.assign(_to_tensor(0.0))
+        for var in self._weights:
+            var.assign(_to_tensor(0.0))
 
     def __call__(self, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
         """Update metric state and return the current metric result.
@@ -350,7 +387,44 @@ class Metric:
         return self.result()
 
 
-class Mean(Metric):
+class _WeightedMeanBase(Metric):
+    """Internal base class for metrics accumulating ``total`` and ``count`` state variables."""
+
+    total: Variable
+    count: Variable
+
+    def __init__(
+        self,
+        name: str | None = None,
+        dtype: DTypeLike = None,
+        **kwargs: _MetricKwarg,
+    ) -> None:
+        """Initialize ``total`` and ``count`` state variables.
+
+        Args:
+            name: Optional string name of the metric instance.
+            dtype: Optional data type of the metric result.
+            **kwargs: Additional keyword arguments.
+        """
+        super().__init__(name=name, dtype=dtype, **kwargs)
+        self.total = self.add_weight(shape=(), initializer="zeros", name="total")
+        self.count = self.add_weight(shape=(), initializer="zeros", name="count")
+
+    def result(self) -> EvaluatedTensor:
+        """Compute the current weighted mean value ``total / count``.
+
+        Returns:
+            EvaluatedTensor: Scalar mean tensor.
+        """
+        return _wrap(_to_tensor(self.total) / ops.maximum(_to_tensor(self.count), 1e-7))
+
+    def reset_state(self) -> None:
+        """Reset ``total`` and ``count`` state variables to zero."""
+        self.total.assign(_to_tensor(0.0))
+        self.count.assign(_to_tensor(0.0))
+
+
+class Mean(_WeightedMeanBase):
     """Compute the (weighted) mean of the given values.
 
     For example, if values is `[1, 3, 5, 7]` then the mean is 4.
@@ -376,7 +450,9 @@ class Mean(Metric):
 
     """
 
-    def __init__(self, name: str = "mean", dtype: DTypeLike = None, **kwargs: TensorLike) -> None:
+    def __init__(
+        self, name: str | None = "mean", dtype: DTypeLike = None, **kwargs: _MetricKwarg
+    ) -> None:
         """Initialize the Mean metric.
 
         Args:
@@ -385,30 +461,22 @@ class Mean(Metric):
             **kwargs: Additional keyword arguments.
         """
         super().__init__(name=name, dtype=dtype, **kwargs)
-        self.total = self.add_weight(shape=(), initializer="zeros", name="total")
-        self.count = self.add_weight(shape=(), initializer="zeros", name="count")
 
-    def update_state(self, values: TensorLike, sample_weight: TensorLike | None = None) -> None:
+    def update_state(
+        self,
+        values: TensorLike,
+        sample_weight: TensorLike | None = None,
+        *_extra: TensorLike | None,
+    ) -> None:
         """Accumulate weighted mean statistics.
 
         Args:
             values: Per-example input values.
             sample_weight: Optional weighting for each value.
+            *_extra: Optional extra positional arguments ignored by univariate ``Mean``.
         """
+        _ = _extra
         _accumulate_weighted_values(values, sample_weight, self.total, self.count)
-
-    def result(self) -> TensorLike:
-        """Compute the current weighted mean value.
-
-        Returns:
-            TensorLike: Scalar mean tensor.
-        """
-        return _wrap(_to_tensor(self.total) / ops.maximum(_to_tensor(self.count), 1e-7))
-
-    def reset_state(self) -> None:
-        """Reset ``total`` and ``count`` state variables to zero."""
-        self.total.assign(_to_tensor(0.0))
-        self.count.assign(_to_tensor(0.0))
 
 
 class Sum(Metric):
@@ -437,7 +505,9 @@ class Sum(Metric):
 
     """
 
-    def __init__(self, name: str = "sum", dtype: DTypeLike = None, **kwargs: TensorLike) -> None:
+    total: Variable
+
+    def __init__(self, name: str = "sum", dtype: DTypeLike = None, **kwargs: _MetricKwarg) -> None:
         """Initialize the Sum metric.
 
         Args:
@@ -448,26 +518,31 @@ class Sum(Metric):
         super().__init__(name=name, dtype=dtype, **kwargs)
         self.total = self.add_weight(shape=(), initializer="zeros", name="total")
 
-    def update_state(self, values: TensorLike, sample_weight: TensorLike | None = None) -> None:
+    def update_state(
+        self,
+        values: TensorLike,
+        sample_weight: TensorLike | None = None,
+        *_extra: TensorLike | None,
+    ) -> None:
         """Accumulate weighted sum statistics.
 
         Args:
             values: Per-example input values.
             sample_weight: Optional weighting for each value.
+            *_extra: Optional extra positional arguments ignored by univariate ``Sum``.
         """
-        values = _to_tensor(values)
+        _ = _extra
+        vals = _to_tensor(values)
         if sample_weight is not None:
-            sample_weight = _to_tensor(sample_weight)
-            values = ops.multiply(values, sample_weight)
-        self.total.assign(
-            ops.add(_to_tensor(self.total), ops.cast(ops.sum(values), dtype="float32"))
-        )
+            sw = _to_tensor(sample_weight)
+            vals = ops.multiply(vals, sw)
+        self.total.assign(ops.add(_to_tensor(self.total), ops.cast(ops.sum(vals), dtype="float32")))
 
-    def result(self) -> TensorLike:
+    def result(self) -> EvaluatedTensor:
         """Compute the current sum value.
 
         Returns:
-            TensorLike: Scalar sum tensor.
+            EvaluatedTensor: Scalar sum tensor.
         """
         return _wrap(_to_tensor(self.total))
 
@@ -476,7 +551,7 @@ class Sum(Metric):
         self.total.assign(_to_tensor(0.0))
 
 
-class MeanMetricWrapper(Mean):
+class MeanMetricWrapper(_WeightedMeanBase):
     """Wrap a stateless metric function with the `Mean` metric.
 
     You could use this class to quickly build a mean metric from a function. The
@@ -504,10 +579,10 @@ class MeanMetricWrapper(Mean):
 
     def __init__(
         self,
-        fn: SupportsCall,
+        fn: MetricFn,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the MeanMetricWrapper.
 
@@ -518,7 +593,7 @@ class MeanMetricWrapper(Mean):
             **kwargs: Additional keyword arguments.
         """
         super().__init__(name=name, dtype=dtype, **kwargs)
-        self.fn = fn
+        self.fn: MetricFn = fn
 
     def update_state(
         self, y_true: TensorLike, y_pred: TensorLike, sample_weight: TensorLike | None = None
@@ -531,7 +606,7 @@ class MeanMetricWrapper(Mean):
             sample_weight: Optional weighting for each example.
         """
         matches = self.fn(y_true, y_pred)
-        super().update_state(matches, sample_weight=sample_weight)
+        _accumulate_weighted_values(matches, sample_weight, self.total, self.count)
 
 
 class Accuracy(MeanMetricWrapper):
@@ -572,7 +647,7 @@ class Accuracy(MeanMetricWrapper):
     """
 
     def __init__(
-        self, name: str = "accuracy", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "accuracy", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the Accuracy metric.
 
@@ -641,7 +716,7 @@ class BinaryAccuracy(MeanMetricWrapper):
         name: str = "binary_accuracy",
         dtype: DTypeLike = None,
         threshold: float = 0.5,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the BinaryAccuracy metric.
 
@@ -719,7 +794,7 @@ class CategoricalAccuracy(MeanMetricWrapper):
         self,
         name: str = "categorical_accuracy",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the CategoricalAccuracy metric.
 
@@ -797,7 +872,7 @@ class SparseCategoricalAccuracy(MeanMetricWrapper):
         self,
         name: str = "sparse_categorical_accuracy",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the SparseCategoricalAccuracy metric.
 
@@ -817,14 +892,16 @@ class SparseCategoricalAccuracy(MeanMetricWrapper):
             Returns:
                 TensorLike: Float32 indicator tensor where ``1.0`` denotes a match.
             """
-            y_true = _to_tensor(y_true)
-            y_pred = _to_tensor(y_pred)
-            if len(y_true.shape) == len(y_pred.shape):
-                if y_true.shape and y_true.shape[-1] == 1:
-                    y_true = ops.squeeze(y_true, -1)
-            y_pred_classes = ops.argmax(y_pred, axis=-1)
+            yt = _to_tensor(y_true)
+            yp = _to_tensor(y_pred)
+            yt_s = parse_shape(yt.shape)
+            yp_s = parse_shape(yp.shape)
+            if len(yt_s) == len(yp_s):
+                if yt_s and yt_s[-1] == 1:
+                    yt = ops.squeeze(yt, -1)
+            y_pred_classes = ops.argmax(yp, axis=-1)
             return ops.cast(
-                ops.equal(ops.cast(y_true, dtype=y_pred_classes.dtype), y_pred_classes),
+                ops.equal(ops.cast(yt, dtype=y_pred_classes.dtype), y_pred_classes),
                 dtype="float32",
             )
 
@@ -869,7 +946,7 @@ class TopKCategoricalAccuracy(MeanMetricWrapper):
         k: int = 5,
         name: str = "top_k_categorical_accuracy",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the TopKCategoricalAccuracy metric.
 
@@ -890,10 +967,10 @@ class TopKCategoricalAccuracy(MeanMetricWrapper):
             Returns:
                 TensorLike: Float32 indicator tensor where ``1.0`` denotes top-k hit.
             """
-            y_true = _to_tensor(y_true)
-            y_pred = _to_tensor(y_pred)
-            y_true_rank = ops.argmax(y_true, axis=-1)
-            _, top_indices = ops.top_k(y_pred, k)
+            yt = _to_tensor(y_true)
+            yp = _to_tensor(y_pred)
+            y_true_rank = ops.argmax(yt, axis=-1)
+            _, top_indices = _eval_top_k(yp, k)
             y_true_rank = ops.expand_dims(y_true_rank, -1)
             matches = ops.any(ops.equal(top_indices, y_true_rank), axis=-1)
             return ops.cast(matches, "float32")
@@ -966,7 +1043,7 @@ class SparseTopKCategoricalAccuracy(MeanMetricWrapper):
         name: str = "sparse_top_k_categorical_accuracy",
         dtype: DTypeLike = None,
         from_sorted_ids: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the SparseTopKCategoricalAccuracy metric.
 
@@ -989,20 +1066,19 @@ class SparseTopKCategoricalAccuracy(MeanMetricWrapper):
             Returns:
                 TensorLike: Float32 indicator tensor where ``1.0`` denotes top-k hit.
             """
-            y_true = _to_tensor(y_true)
-            y_pred = _to_tensor(y_pred)
+            yt = ops.cast(_to_tensor(y_true), "int32")
+            yp = _to_tensor(y_pred)
 
-            y_true = ops.cast(y_true, "int32")
-
-            _, top_indices = ops.top_k(y_pred, k)
-            if len(y_true.shape) == 1:
-                y_true = ops.expand_dims(y_true, -1)
-            elif len(y_true.shape) == 2 and y_true.shape[-1] == 1:
+            _, top_indices = _eval_top_k(yp, k)
+            yt_s = parse_shape(yt.shape)
+            if len(yt_s) == 1:
+                yt = ops.expand_dims(yt, -1)
+            elif len(yt_s) == 2 and yt_s[-1] == 1:
                 pass
             else:
-                y_true = ops.expand_dims(y_true, -1)
+                yt = ops.expand_dims(yt, -1)
 
-            matches = ops.any(ops.equal(top_indices, y_true), axis=-1)
+            matches = ops.any(ops.equal(top_indices, yt), axis=-1)
             return ops.cast(matches, "float32")
 
         super().__init__(fn=sparse_top_k_fn, name=name, dtype=dtype, **kwargs)
@@ -1017,7 +1093,7 @@ class _ConfusionMatrixMetric(Metric):
         metric_type: str = "FP",
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the confusion-matrix metric accumulator.
 
@@ -1033,13 +1109,12 @@ class _ConfusionMatrixMetric(Metric):
         super().__init__(name=name, dtype=dtype, **kwargs)
         self.thresholds = 0.5 if thresholds is None else thresholds
         self.metric_type = metric_type
-        if isinstance(self.thresholds, (list, tuple)):
-            self.accumulator: Variable | list[Variable] = [
-                self.add_weight(shape=(), initializer="zeros", name=f"accumulator_{i}")
-                for i in range(len(self.thresholds))
-            ]
-        else:
-            self.accumulator = self.add_weight(shape=(), initializer="zeros", name="accumulator")
+        acc_shape: tuple[int, ...] = (
+            (len(self.thresholds),) if isinstance(self.thresholds, (list, tuple)) else ()
+        )
+        self.accumulator: Variable = self.add_weight(
+            shape=acc_shape, initializer="zeros", name="accumulator"
+        )
         self.reset_state()
 
     def update_state(
@@ -1052,71 +1127,65 @@ class _ConfusionMatrixMetric(Metric):
             y_pred: Predicted probabilities or scores.
             sample_weight: Optional sample weights.
         """
-        y_true = _to_tensor(y_true)
-        y_pred = _to_tensor(y_pred)
-        y_true = ops.cast(_to_tensor(y_true), "bool")
+        y_true_t = ops.cast(_to_tensor(y_true), "bool")
+        y_pred_t = _to_tensor(y_pred)
 
-        if isinstance(self.accumulator, list) and isinstance(self.thresholds, (list, tuple)):
-            for i, t in enumerate(self.thresholds):
-                y_pred_i = ops.cast(ops.greater_equal(y_pred, t), "bool")
-                val = None
-                if self.metric_type == "FP":
-                    val = ops.logical_and(ops.logical_not(y_true), y_pred_i)
-                elif self.metric_type == "FN":
-                    val = ops.logical_and(y_true, ops.logical_not(y_pred_i))
-                elif self.metric_type == "TP":
-                    val = ops.logical_and(y_true, y_pred_i)
-                elif self.metric_type == "TN":
-                    val = ops.logical_and(ops.logical_not(y_true), ops.logical_not(y_pred_i))
-                else:
-                    raise ValueError(f"Unknown metric_type {self.metric_type}")
-
-                val = ops.cast(val, "float32")
-                if sample_weight is not None:
-                    val = val * ops.cast(sample_weight, "float32")
-                self.accumulator[i].assign(_to_tensor(self.accumulator[i]) + ops.sum(val))
-        else:
-            y_pred_bool = ops.cast(ops.greater_equal(y_pred, self.thresholds), "bool")
-            val = None
-            if self.metric_type == "FP":
-                val = ops.logical_and(ops.logical_not(y_true), y_pred_bool)
-            elif self.metric_type == "FN":
-                val = ops.logical_and(y_true, ops.logical_not(y_pred_bool))
-            elif self.metric_type == "TP":
-                val = ops.logical_and(y_true, y_pred_bool)
-            elif self.metric_type == "TN":
-                val = ops.logical_and(ops.logical_not(y_true), ops.logical_not(y_pred_bool))
-            else:
-                raise ValueError(f"Unknown metric_type {self.metric_type}")
-
-            val = ops.cast(val, "float32")
-            if sample_weight is not None:
-                val = val * ops.cast(sample_weight, "float32")
-
-            acc_var = (
-                self.accumulator[0] if isinstance(self.accumulator, list) else self.accumulator
+        if isinstance(self.thresholds, (list, tuple)):
+            k = len(self.thresholds)
+            pred_shape = parse_int_shape(y_pred_t.shape)
+            ndim = len(pred_shape)
+            n_elems = math.prod(pred_shape)
+            thresh_t = ops.reshape(
+                ops.convert_to_tensor(list(self.thresholds), dtype="float32"),
+                (k,) + (1,) * ndim,
             )
-            acc_var.assign(_to_tensor(acc_var) + ops.sum(val))
+            y_pred_cmp: EvaluatedTensor = ops.expand_dims(y_pred_t, axis=0)
+            y_true_cmp: EvaluatedTensor = ops.expand_dims(y_true_t, axis=0)
+            y_pred_bool = ops.cast(ops.greater_equal(y_pred_cmp, thresh_t), "bool")
+        else:
+            k = 0
+            n_elems = 1
+            y_true_cmp = y_true_t
+            y_pred_bool = ops.cast(ops.greater_equal(y_pred_t, self.thresholds), "bool")
 
-    def result(self) -> TensorLike:
+        if self.metric_type == "FP":
+            val = ops.logical_and(ops.logical_not(y_true_cmp), y_pred_bool)
+        elif self.metric_type == "FN":
+            val = ops.logical_and(y_true_cmp, ops.logical_not(y_pred_bool))
+        elif self.metric_type == "TP":
+            val = ops.logical_and(y_true_cmp, y_pred_bool)
+        elif self.metric_type == "TN":
+            val = ops.logical_and(ops.logical_not(y_true_cmp), ops.logical_not(y_pred_bool))
+        else:
+            raise ValueError(f"Unknown metric_type {self.metric_type}")
+
+        val_f = ops.cast(val, "float32")
+        if sample_weight is not None:
+            val_f = val_f * ops.cast(sample_weight, "float32")
+
+        delta = (
+            ops.sum(ops.reshape(val_f, (k, n_elems)), axis=1)
+            if isinstance(self.thresholds, (list, tuple))
+            else ops.sum(val_f)
+        )
+        self.accumulator.assign(_to_tensor(self.accumulator) + delta)
+
+    def result(self) -> EvaluatedTensor:
         """Compute the accumulated confusion-matrix count(s).
 
         Returns:
-            TensorLike: Scalar count tensor or 1D tensor across thresholds.
+            EvaluatedTensor: Scalar count tensor or 1D tensor across thresholds.
         """
-        if isinstance(self.accumulator, list):
-            from zero_keras import ops
-
-            return ops.stack([_to_tensor(acc) for acc in self.accumulator])
         return _to_tensor(self.accumulator)
 
     def reset_state(self) -> None:
         """Reset all confusion-matrix accumulator variables to zero."""
-        if isinstance(self.accumulator, list):
-            for acc in self.accumulator:
-                acc.assign(_to_tensor(0.0))
-        else:
-            self.accumulator.assign(_to_tensor(0.0))
+        zero_val: EvaluatedTensor = (
+            ops.zeros((len(self.thresholds),), dtype="float32")
+            if isinstance(self.thresholds, (list, tuple))
+            else _to_tensor(0.0)
+        )
+        self.accumulator.assign(zero_val)
 
 
 class FalsePositives(_ConfusionMatrixMetric):
@@ -1158,7 +1227,7 @@ class FalsePositives(_ConfusionMatrixMetric):
         thresholds: float | Sequence[float] | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the FalsePositives metric.
 
@@ -1210,7 +1279,7 @@ class FalseNegatives(_ConfusionMatrixMetric):
         thresholds: float | Sequence[float] | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the FalseNegatives metric.
 
@@ -1262,7 +1331,7 @@ class TrueNegatives(_ConfusionMatrixMetric):
         thresholds: float | Sequence[float] | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the TrueNegatives metric.
 
@@ -1314,7 +1383,7 @@ class TruePositives(_ConfusionMatrixMetric):
         thresholds: float | Sequence[float] | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the TruePositives metric.
 
@@ -1416,7 +1485,7 @@ class Precision(Metric):
         class_id: int | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the Precision metric.
 
@@ -1544,7 +1613,7 @@ class Recall(Metric):
         class_id: int | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the Recall metric.
 
@@ -1655,7 +1724,7 @@ class PrecisionAtRecall(Metric):
         class_id: int | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the PrecisionAtRecall metric.
 
@@ -1786,7 +1855,7 @@ class RecallAtPrecision(Metric):
         class_id: int | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the RecallAtPrecision metric.
 
@@ -1923,7 +1992,7 @@ class SensitivityAtSpecificity(Metric):
         class_id: int | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the SensitivityAtSpecificity metric.
 
@@ -2060,7 +2129,7 @@ class SpecificityAtSensitivity(Metric):
         class_id: int | None = None,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the SpecificityAtSensitivity metric.
 
@@ -2274,7 +2343,7 @@ class AUC(Metric):
         num_labels: int | None = None,
         label_weights: TensorLike | None = None,
         from_logits: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the AUC metric.
 
@@ -2444,7 +2513,7 @@ class CosineSimilarity(Metric):
         name: str = "cosine_similarity",
         dtype: DTypeLike = None,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the CosineSimilarity metric.
 
@@ -2530,7 +2599,7 @@ class MeanAbsoluteError(Metric):
     """
 
     def __init__(
-        self, name: str = "mean_absolute_error", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "mean_absolute_error", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the MeanAbsoluteError metric.
 
@@ -2614,7 +2683,7 @@ class MeanAbsolutePercentageError(Metric):
         self,
         name: str = "mean_absolute_percentage_error",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the MeanAbsolutePercentageError metric.
 
@@ -2683,7 +2752,7 @@ class MeanSquaredError(Metric):
     """
 
     def __init__(
-        self, name: str = "mean_squared_error", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "mean_squared_error", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the MeanSquaredError metric.
 
@@ -2767,7 +2836,7 @@ class MeanSquaredLogarithmicError(Metric):
         self,
         name: str = "mean_squared_logarithmic_error",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the MeanSquaredLogarithmicError metric.
 
@@ -2837,7 +2906,9 @@ class Hinge(Metric):
 
     """
 
-    def __init__(self, name: str = "hinge", dtype: DTypeLike = None, **kwargs: TensorLike) -> None:
+    def __init__(
+        self, name: str = "hinge", dtype: DTypeLike = None, **kwargs: _MetricKwarg
+    ) -> None:
         """Initialize the Hinge metric.
 
         Args:
@@ -2904,7 +2975,7 @@ class SquaredHinge(Metric):
     """
 
     def __init__(
-        self, name: str = "squared_hinge", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "squared_hinge", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the SquaredHinge metric.
 
@@ -2969,7 +3040,7 @@ class CategoricalHinge(Metric):
     """
 
     def __init__(
-        self, name: str = "categorical_hinge", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "categorical_hinge", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the CategoricalHinge metric.
 
@@ -3053,7 +3124,7 @@ class RootMeanSquaredError(Metric):
         self,
         name: str = "root_mean_squared_error",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the RootMeanSquaredError metric.
 
@@ -3164,7 +3235,7 @@ class SparseCategoricalCrossentropy(MeanMetricWrapper):
         from_logits: bool = False,
         ignore_class: int | None = None,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the SparseCategoricalCrossentropy metric.
 
@@ -3240,7 +3311,7 @@ class BinaryCrossentropy(MeanMetricWrapper):
         dtype: DTypeLike = None,
         from_logits: bool = False,
         label_smoothing: float = 0,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the BinaryCrossentropy metric.
 
@@ -3309,7 +3380,7 @@ class KLDivergence(Metric):
     """
 
     def __init__(
-        self, name: str = "kl_divergence", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "kl_divergence", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the KLDivergence metric.
 
@@ -3389,7 +3460,7 @@ class Poisson(Metric):
     """
 
     def __init__(
-        self, name: str = "poisson", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "poisson", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the Poisson metric.
 
@@ -3470,7 +3541,7 @@ class LogCoshError(MeanMetricWrapper):
     """
 
     def __init__(
-        self, name: str = "logcosh", dtype: DTypeLike = None, **kwargs: TensorLike
+        self, name: str = "logcosh", dtype: DTypeLike = None, **kwargs: _MetricKwarg
     ) -> None:
         """Initialize the LogCoshError metric.
 
@@ -3568,7 +3639,7 @@ class IoU(Metric):
         sparse_y_true: bool = True,
         sparse_y_pred: bool = True,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the IoU metric.
 
@@ -3760,7 +3831,7 @@ class MeanIoU(IoU):
         sparse_y_true: bool = True,
         sparse_y_pred: bool = True,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the MeanIoU metric.
 
@@ -3865,7 +3936,7 @@ class BinaryIoU(IoU):
         threshold: float = 0.5,
         name: str | None = None,
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the BinaryIoU metric.
 
@@ -3881,6 +3952,10 @@ class BinaryIoU(IoU):
             target_class_ids=target_class_ids,
             name=name,
             dtype=dtype,
+            ignore_class=None,
+            sparse_y_true=True,
+            sparse_y_pred=True,
+            axis=-1,
             **kwargs,
         )
         self.threshold = threshold
@@ -3989,7 +4064,7 @@ class OneHotMeanIoU(MeanIoU):
         ignore_class: int | None = None,
         sparse_y_pred: bool = False,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the OneHotMeanIoU metric.
 
@@ -4105,7 +4180,7 @@ class OneHotIoU(IoU):
         ignore_class: int | None = None,
         sparse_y_pred: bool = False,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the OneHotIoU metric.
 
@@ -4140,7 +4215,7 @@ class ConcordanceCorrelation(Metric):
         name: str = "concordance_correlation",
         dtype: DTypeLike = None,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the ConcordanceCorrelation metric.
 
@@ -4220,7 +4295,7 @@ class PearsonCorrelation(Metric):
         name: str = "pearson_correlation",
         dtype: DTypeLike = None,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the PearsonCorrelation metric.
 
@@ -4297,7 +4372,7 @@ class FBetaScore(Metric):
         threshold: float | None = None,
         name: str = "fbeta_score",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the FBetaScore metric.
 
@@ -4404,7 +4479,7 @@ class F1Score(FBetaScore):
         threshold: float | None = None,
         name: str = "f1_score",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the F1Score metric.
 
@@ -4434,7 +4509,7 @@ class R2Score(Metric):
         num_regressors: int = 0,
         name: str = "r2_score",
         dtype: DTypeLike = None,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize the R2Score metric.
 
@@ -4466,19 +4541,20 @@ class R2Score(Metric):
         from zero_keras import ops
         from zero_keras.activations import _to_tensor
 
-        y_true = ops.cast(_to_tensor(y_true), "float32")
-        y_pred = ops.cast(_to_tensor(y_pred), "float32")
+        yt = ops.cast(_to_tensor(y_true), "float32")
+        yp = ops.cast(_to_tensor(y_pred), "float32")
         if sample_weight is not None:
             w = ops.cast(_to_tensor(sample_weight), "float32")
-            while len(w.shape) < len(y_true.shape):
+            yt_int_shape = parse_int_shape(yt.shape)
+            while len(parse_shape(w.shape)) < len(yt_int_shape):
                 w = ops.expand_dims(w, axis=-1)
-            w = ops.broadcast_to(w, y_true.shape)
+            w = ops.broadcast_to(w, yt_int_shape)
         else:
-            w = ops.ones_like(y_true)
+            w = ops.ones_like(yt)
 
-        ss = ops.sum((y_true ** _to_tensor(2.0)) * w, axis=0)
-        su = ops.sum(y_true * w, axis=0)
-        re = ops.sum(((y_true - y_pred) ** _to_tensor(2.0)) * w, axis=0)
+        ss = ops.sum((yt ** _to_tensor(2.0)) * w, axis=0)
+        su = ops.sum(yt * w, axis=0)
+        re = ops.sum(((yt - yp) ** _to_tensor(2.0)) * w, axis=0)
         cn = ops.sum(w, axis=0)
         self.squared_sum.assign(ops.add(_to_tensor(self.squared_sum), ss))
         self.sum.assign(ops.add(_to_tensor(self.sum), su))
@@ -4523,14 +4599,35 @@ class R2Score(Metric):
         self.count.assign(_to_tensor(0.0))
 
 
-def serialize(metric: TensorLike) -> TensorLike:
+MetricIdentifier = Union[
+    Metric,
+    MetricProtocol,
+    Callable[..., TensorLike],
+    ConfigDict,
+    ConfigValue,
+    TensorLike,
+    str,
+    None,
+]
+CustomMetricEntry = Union[
+    type[Metric],
+    Callable[..., Union[Metric, ConfigValue, TensorLike]],
+    str,
+    int,
+    float,
+    bool,
+    None,
+]
+
+
+def serialize(metric: MetricIdentifier) -> ConfigDict | str | None:
     """Serialize a metric instance or identifier into a configuration dictionary.
 
     Args:
         metric: Metric instance or string identifier.
 
     Returns:
-        TensorLike: Serialized metric dictionary, string, or None.
+        ConfigDict | str | None: Serialized metric dictionary, string, or ``None``.
     """
     if metric is None:
         return None
@@ -4543,8 +4640,9 @@ def serialize(metric: TensorLike) -> TensorLike:
 
 
 def deserialize(
-    config: TensorLike, custom_objects: ConfigDict | TensorLike | None = None
-) -> TensorLike:
+    config: MetricIdentifier | _MetricIdT,
+    custom_objects: Mapping[str, CustomMetricEntry] | ConfigValue | TensorLike | None = None,
+) -> MetricIdentifier | _MetricIdT:
     """Deserialize a metric from its configuration dictionary or string identifier.
 
     Args:
@@ -4552,12 +4650,12 @@ def deserialize(
         custom_objects: Optional mapping of custom metric classes.
 
     Returns:
-        TensorLike: Reconstructed metric instance or original config.
+        MetricIdentifier | _MetricIdT: Reconstructed metric instance or original config.
     """
     if config is None:
         return None
     if isinstance(config, str):
-        if isinstance(custom_objects, dict) and config in custom_objects:
+        if isinstance(custom_objects, Mapping) and config in custom_objects:
             custom_cls = custom_objects[config]
             return custom_cls() if callable(custom_cls) else custom_cls
         return get(config)
@@ -4565,7 +4663,7 @@ def deserialize(
         class_name = config.get("class_name")
         conf = config.get("config", {})
         if isinstance(class_name, str) and isinstance(conf, dict):
-            if isinstance(custom_objects, dict) and class_name in custom_objects:
+            if isinstance(custom_objects, Mapping) and class_name in custom_objects:
                 custom_cls = custom_objects[class_name]
                 if callable(custom_cls):
                     return custom_cls(**conf)
@@ -4575,14 +4673,14 @@ def deserialize(
     return config
 
 
-def get(identifier: TensorLike) -> TensorLike:
+def get(identifier: MetricIdentifier | _MetricIdT) -> MetricIdentifier | _MetricIdT:
     """Retrieve a Keras metric object via an identifier.
 
     Args:
         identifier: Metric instance or string name.
 
     Returns:
-        TensorLike: Resolved metric instance, string, or None.
+        MetricIdentifier | _MetricIdT: Resolved metric instance, string, or ``None``.
     """
     if identifier is None:
         return None
@@ -4661,7 +4759,9 @@ concordance_correlation = ConcordanceCorrelation
 pearson_correlation = PearsonCorrelation
 
 
-def binary_accuracy(y_true: TensorLike, y_pred: TensorLike, threshold: float = 0.5) -> TensorLike:
+def binary_accuracy(
+    y_true: TensorLike, y_pred: TensorLike, threshold: float = 0.5
+) -> EvaluatedTensor:
     """Compute binary accuracy between ``y_true`` and ``y_pred`` at ``threshold``.
 
     Args:
@@ -4670,17 +4770,16 @@ def binary_accuracy(y_true: TensorLike, y_pred: TensorLike, threshold: float = 0
         threshold: Decision threshold in ``[0, 1]``.
 
     Returns:
-        TensorLike: Per-sample binary accuracy tensor.
+        EvaluatedTensor: Per-sample binary accuracy tensor.
     """
-    from zero_keras import ops
+    yp = _to_tensor(y_pred)
+    yt = ops.cast(_to_tensor(y_true), yp.dtype)
+    threshold_t = ops.cast(threshold, yp.dtype)
+    y_pred_thresholded = ops.cast(yp > threshold_t, yp.dtype)
+    return ops.mean(ops.cast(ops.equal(yt, y_pred_thresholded), yp.dtype), axis=-1)
 
-    y_true = ops.cast(y_true, y_pred.dtype)
-    threshold_t = ops.cast(threshold, y_pred.dtype)
-    y_pred_thresholded = ops.cast(y_pred > threshold_t, y_pred.dtype)
-    return ops.mean(ops.cast(ops.equal(y_true, y_pred_thresholded), y_pred.dtype), axis=-1)
 
-
-def categorical_accuracy(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def categorical_accuracy(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Compute one-hot categorical accuracy between ``y_true`` and ``y_pred``.
 
     Args:
@@ -4688,17 +4787,17 @@ def categorical_accuracy(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
         y_pred: Predicted class probabilities or logits.
 
     Returns:
-        TensorLike: Per-sample categorical accuracy tensor.
+        EvaluatedTensor: Per-sample categorical accuracy tensor.
     """
-    from zero_keras import ops
-
+    yt = _to_tensor(y_true)
+    yp = _to_tensor(y_pred)
     return ops.cast(
-        ops.equal(ops.argmax(y_true, axis=-1), ops.argmax(y_pred, axis=-1)),
-        y_pred.dtype,
+        ops.equal(ops.argmax(yt, axis=-1), ops.argmax(yp, axis=-1)),
+        yp.dtype,
     )
 
 
-def sparse_categorical_accuracy(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def sparse_categorical_accuracy(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Compute sparse integer categorical accuracy between ``y_true`` and ``y_pred``.
 
     Args:
@@ -4706,20 +4805,22 @@ def sparse_categorical_accuracy(y_true: TensorLike, y_pred: TensorLike) -> Tenso
         y_pred: Predicted class probabilities or logits.
 
     Returns:
-        TensorLike: Per-sample sparse categorical accuracy tensor.
+        EvaluatedTensor: Per-sample sparse categorical accuracy tensor.
     """
-    from zero_keras import ops
-
-    y_pred_rank = len(y_pred.shape)
-    y_true_rank = len(y_true.shape)
-    y_true = ops.squeeze(y_true, -1) if y_true_rank == y_pred_rank else y_true
+    yt = _to_tensor(y_true)
+    yp = _to_tensor(y_pred)
+    y_pred_rank = len(parse_shape(yp.shape))
+    y_true_rank = len(parse_shape(yt.shape))
+    yt_squeezed = ops.squeeze(yt, -1) if y_true_rank == y_pred_rank else yt
     return ops.cast(
-        ops.equal(ops.cast(y_true, "int32"), ops.cast(ops.argmax(y_pred, axis=-1), "int32")),
-        y_pred.dtype,
+        ops.equal(ops.cast(yt_squeezed, "int32"), ops.cast(ops.argmax(yp, axis=-1), "int32")),
+        yp.dtype,
     )
 
 
-def top_k_categorical_accuracy(y_true: TensorLike, y_pred: TensorLike, k: int = 5) -> TensorLike:
+def top_k_categorical_accuracy(
+    y_true: TensorLike, y_pred: TensorLike, k: int = 5
+) -> EvaluatedTensor:
     """Compute top-k categorical accuracy for one-hot targets.
 
     Args:
@@ -4728,16 +4829,14 @@ def top_k_categorical_accuracy(y_true: TensorLike, y_pred: TensorLike, k: int = 
         k: Number of top predictions considered.
 
     Returns:
-        TensorLike: Per-sample top-k categorical accuracy tensor.
+        EvaluatedTensor: Per-sample top-k categorical accuracy tensor.
     """
-    from zero_keras import ops
-
     return ops.top_k_categorical_accuracy(y_true, y_pred, k=k)
 
 
 def sparse_top_k_categorical_accuracy(
     y_true: TensorLike, y_pred: TensorLike, k: int = 5
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute top-k categorical accuracy for integer class targets.
 
     Args:
@@ -4746,10 +4845,8 @@ def sparse_top_k_categorical_accuracy(
         k: Number of top predictions considered.
 
     Returns:
-        TensorLike: Per-sample sparse top-k categorical accuracy tensor.
+        EvaluatedTensor: Per-sample sparse top-k categorical accuracy tensor.
     """
-    from zero_keras import ops
-
     return ops.sparse_top_k_categorical_accuracy(y_true, y_pred, k=k)
 
 
@@ -4763,7 +4860,7 @@ class CategoricalCrossentropy(Metric):
         from_logits: bool = False,
         label_smoothing: float = 0,
         axis: int = -1,
-        **kwargs: TensorLike,
+        **kwargs: _MetricKwarg,
     ) -> None:
         """Initialize CategoricalCrossentropy metric.
 
@@ -4869,3 +4966,65 @@ _METRIC_REGISTRY: dict[str, type[Metric]] = {
     "TrueNegatives": TrueNegatives,
     "TruePositives": TruePositives,
 }
+
+__all__ = [
+    "AUC",
+    "Accuracy",
+    "BinaryAccuracy",
+    "BinaryCrossentropy",
+    "BinaryIoU",
+    "CategoricalAccuracy",
+    "CategoricalCrossentropy",
+    "CategoricalHinge",
+    "ConcordanceCorrelation",
+    "CosineSimilarity",
+    "F1Score",
+    "FBetaScore",
+    "FalseNegatives",
+    "FalsePositives",
+    "Hinge",
+    "IoU",
+    "KLDivergence",
+    "LogCoshError",
+    "Mean",
+    "MeanAbsoluteError",
+    "MeanAbsolutePercentageError",
+    "MeanIoU",
+    "MeanMetricWrapper",
+    "MeanSquaredError",
+    "MeanSquaredLogarithmicError",
+    "Metric",
+    "OneHotIoU",
+    "OneHotMeanIoU",
+    "PearsonCorrelation",
+    "Poisson",
+    "Precision",
+    "PrecisionAtRecall",
+    "R2Score",
+    "Recall",
+    "RecallAtPrecision",
+    "RootMeanSquaredError",
+    "SensitivityAtSpecificity",
+    "SparseCategoricalAccuracy",
+    "SparseCategoricalCrossentropy",
+    "SparseTopKCategoricalAccuracy",
+    "SpecificityAtSensitivity",
+    "SquaredHinge",
+    "Sum",
+    "TopKCategoricalAccuracy",
+    "TrueNegatives",
+    "TruePositives",
+    "binary_accuracy",
+    "binary_crossentropy",
+    "categorical_accuracy",
+    "concordance_correlation",
+    "deserialize",
+    "get",
+    "log_cosh",
+    "pearson_correlation",
+    "serialize",
+    "sparse_categorical_accuracy",
+    "sparse_categorical_crossentropy",
+    "sparse_top_k_categorical_accuracy",
+    "top_k_categorical_accuracy",
+]

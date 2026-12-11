@@ -1,13 +1,14 @@
-"""AST static typing linter enforcing strict typing rules across ``zero-keras``.
+"""AST static typing linter enforcing strict Haskell-inspired typing rules across ``zero-keras``.
 
 Verifies that ``src/zero_keras``, ``scripts``, and ``tests`` contain:
 1. Explicit type annotations on every function/method parameter (except ``self``/``cls``) and return type.
 2. Zero ``typing.Any`` annotations or imports.
-3. Zero ``object`` type annotations.
-4. Zero ``typing.cast`` calls.
-5. Zero ``getattr``, ``setattr``, or ``delattr`` calls.
-6. Zero ``__dict__`` or ``globals()``/``locals()`` accesses in ``src/zero_keras``.
-7. Zero ``# type: ignore`` comments.
+3. Zero ``object`` type annotations or references.
+4. Zero ``typing.cast`` imports or calls.
+5. Zero ``getattr``, ``setattr``, ``delattr``, ``hasattr``, or ``operator.attrgetter`` calls.
+6. Zero ``vars()``, ``globals()``, ``locals()``, ``exec()``, ``eval()``, ``.__dict__``, or ``.__class__`` accesses.
+7. Zero non-``super()`` direct dunder method calls or dunder attribute tricks (``__enter__``, ``__exit__``, ``__array__``, ``__module__``, ``__spec__``, ``__del__``).
+8. Zero ``# type: ignore`` comments.
 """
 
 from __future__ import annotations
@@ -55,6 +56,45 @@ def _has_value_return_or_stub(func_node: ast.FunctionDef | ast.AsyncFunctionDef)
     return False
 
 
+_DISALLOWED_DUNDER_ATTRS: frozenset[str] = frozenset(
+    {
+        "__dict__",
+        "__class__",
+        "__enter__",
+        "__exit__",
+        "__array__",
+        "__module__",
+        "__spec__",
+        "__del__",
+    }
+)
+_DISALLOWED_BUILTIN_CALLS: frozenset[str] = frozenset(
+    {
+        "globals",
+        "locals",
+        "vars",
+        "exec",
+        "eval",
+        "hasattr",
+        "attrgetter",
+    }
+)
+
+
+def _is_super_call(expr: ast.expr) -> bool:
+    """Return whether ``expr`` is an ``ast.Call`` invoking ``super(...)``.
+
+    Args:
+        expr: AST expression node forming the target of an attribute lookup.
+
+    Returns:
+        bool: ``True`` if ``expr`` is ``super(...)``, else ``False``.
+    """
+    return (
+        isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "super"
+    )
+
+
 def check_file_typing(py_file: Path, strict_no_getattr: bool = True) -> list[str]:
     """Inspect a Python file for typing violations.
 
@@ -69,8 +109,6 @@ def check_file_typing(py_file: Path, strict_no_getattr: bool = True) -> list[str
     source = py_file.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(py_file))
 
-    is_src_file = str(py_file).startswith("src")
-
     for tok in tokenize.generate_tokens(io.StringIO(source).readline):
         if tok.type == tokenize.COMMENT and _TYPE_IGNORE_RE.search(tok.string):
             violations.append(f"{py_file}:{tok.start[0]}: Disallowed type-ignore comment")
@@ -83,6 +121,12 @@ def check_file_typing(py_file: Path, strict_no_getattr: bool = True) -> list[str
                     imported_typing_cast = True
                     violations.append(
                         f"{py_file}:{node.lineno}: Disallowed import of 'typing.cast'"
+                    )
+        elif isinstance(node, ast.ImportFrom) and node.module == "operator":
+            for alias in node.names:
+                if alias.name == "attrgetter":
+                    violations.append(
+                        f"{py_file}:{node.lineno}: Disallowed import of 'operator.attrgetter'"
                     )
 
     for node in ast.walk(tree):
@@ -136,8 +180,12 @@ def check_file_typing(py_file: Path, strict_no_getattr: bool = True) -> list[str
             elif node.id == "object":
                 violations.append(f"{py_file}:{node.lineno}: Disallowed usage of 'object'")
         elif isinstance(node, ast.Attribute):
-            if is_src_file and node.attr in ("__dict__", "__class__"):
+            if node.attr in _DISALLOWED_DUNDER_ATTRS and not _is_super_call(node.value):
                 violations.append(f"{py_file}:{node.lineno}: Disallowed access to '{node.attr}'")
+            elif node.attr == "attrgetter":
+                violations.append(
+                    f"{py_file}:{node.lineno}: Disallowed access to 'operator.attrgetter'"
+                )
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 if node.func.id == "cast" and imported_typing_cast:
@@ -146,14 +194,7 @@ def check_file_typing(py_file: Path, strict_no_getattr: bool = True) -> list[str
                     violations.append(
                         f"{py_file}:{node.lineno}: Disallowed usage of '{node.func.id}'"
                     )
-                elif is_src_file and node.func.id in (
-                    "globals",
-                    "locals",
-                    "vars",
-                    "exec",
-                    "eval",
-                    "hasattr",
-                ):
+                elif node.func.id in _DISALLOWED_BUILTIN_CALLS:
                     violations.append(
                         f"{py_file}:{node.lineno}: Disallowed usage of '{node.func.id}()'"
                     )

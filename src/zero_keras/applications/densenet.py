@@ -1,7 +1,14 @@
 """DenseNet architectures (DenseNet121, DenseNet169, DenseNet201) for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
+from collections.abc import Sequence
+
+from zero_keras.types import (
+    ActivationSpec,
+    ShapeCarrierProtocol,
+    TensorLike,
+    parse_int_shape,
+)
 
 from zero_keras import backend
 
@@ -25,7 +32,7 @@ DENSENET201_WEIGHT_PATH_NO_TOP = (
 )
 
 
-def dense_block(x: TensorLike, blocks: TensorLike, name: TensorLike) -> TensorLike:
+def dense_block(x: TensorLike, blocks: int, name: str) -> TensorLike:
     """A dense block.
 
     Args:
@@ -41,7 +48,7 @@ def dense_block(x: TensorLike, blocks: TensorLike, name: TensorLike) -> TensorLi
     return x
 
 
-def transition_block(x: TensorLike, reduction: TensorLike, name: TensorLike) -> TensorLike:
+def transition_block(x: TensorLike, reduction: float, name: str) -> TensorLike:
     """A transition block.
 
     Args:
@@ -55,8 +62,9 @@ def transition_block(x: TensorLike, reduction: TensorLike, name: TensorLike) -> 
     bn_axis = 3 if backend.image_data_format() == "channels_last" else 1
     x = layers.BatchNormalization(axis=bn_axis, epsilon=1.001e-5, name=f"{name}_bn")(x)
     x = layers.Activation("relu", name=f"{name}_relu")(x)
+    x_shape = parse_int_shape(x.shape) if isinstance(x, ShapeCarrierProtocol) else (1, 1, 1, 1)
     x = layers.Conv2D(
-        int(x.shape[bn_axis] * reduction),
+        int(x_shape[bn_axis] * reduction),
         1,
         use_bias=False,
         name=f"{name}_conv",
@@ -65,7 +73,7 @@ def transition_block(x: TensorLike, reduction: TensorLike, name: TensorLike) -> 
     return x
 
 
-def conv_block(x: TensorLike, growth_rate: TensorLike, name: TensorLike) -> TensorLike:
+def conv_block(x: TensorLike, growth_rate: int, name: str) -> TensorLike:
     """A building block for a dense block.
 
     Args:
@@ -88,16 +96,16 @@ def conv_block(x: TensorLike, growth_rate: TensorLike, name: TensorLike) -> Tens
 
 
 def DenseNet(
-    blocks: TensorLike,
+    blocks: Sequence[int],
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classes: int = 1000,
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = "densenet",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the DenseNet architecture.
 
     Reference:
@@ -195,6 +203,7 @@ def DenseNet(
         weights=weights,
     )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -236,6 +245,7 @@ def DenseNet(
 
     # Ensure that the model takes into account
     # any potential predecessors of `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -305,12 +315,12 @@ def DenseNet121(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "densenet121",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the Densenet121 architecture.
 
     Args:
@@ -343,12 +353,12 @@ def DenseNet169(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "densenet169",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the Densenet169 architecture.
 
     Args:
@@ -381,12 +391,12 @@ def DenseNet201(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "densenet201",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the Densenet201 architecture.
 
     Args:
@@ -428,7 +438,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return imagenet_utils.preprocess_input(x, data_format=data_format, mode="torch")
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for DenseNet.
 
     Args:

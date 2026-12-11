@@ -107,9 +107,11 @@ def test_activations_coverage() -> None:
     """Cover internal helper branches in ``zero_keras.activations``."""
 
     class MockKerasTensor:
-        """Stub with ``data`` attribute."""
+        """Stub with ``shape``, ``dtype``, and ``data`` attributes."""
 
-        data = "mock_data"
+        shape: tuple[int | None, ...] = ()
+        dtype: str = "float32"
+        data: float = 1.0
 
     x1 = MockKerasTensor()
     activations._to_tensor(x1)
@@ -121,7 +123,14 @@ def test_activations_coverage() -> None:
     class MockTensorWithUnderTensor:
         """Stub with ``_tensor`` attribute."""
 
-        _tensor = "mock_tensor"
+        @property
+        def _tensor(self) -> Tensor:
+            """Return the underlying backend tensor.
+
+            Returns:
+                Tensor: Underlying mock tensor instance.
+            """
+            return x2
 
     x3 = MockTensorWithUnderTensor()
     activations._to_tensor(x3)
@@ -146,5 +155,16 @@ def test_activations_coverage() -> None:
 
     class MockActivationWithoutName:
         """Callable stub without ``__name__``."""
+
+        def __call__(self, x: TensorLike) -> TensorLike:
+            """Return input tensor unchanged.
+
+            Args:
+                x: Input tensor value.
+
+            Returns:
+                TensorLike: Unchanged input tensor.
+            """
+            return x
 
     assert activations.serialize(MockActivationWithoutName()) == "MockActivationWithoutName"

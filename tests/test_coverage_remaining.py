@@ -9,7 +9,7 @@ from zero_keras.layers import Input as LayersInput
 from zero_keras.models import Sequential, clone_model, model_from_json
 from zero_keras.optimizers import LossScaleOptimizer
 from zero_keras.regularizers import deserialize as deserialize_regularizer
-from zero_keras.types import TensorLike
+from zero_keras.types import ConfigDict, ConfigValue, TensorLike
 
 
 def test_initializers_deserialize_invalid() -> None:
@@ -83,6 +83,24 @@ def test_models_from_json_edges() -> None:
 class DummyOptWithoutMethods:
     """Test helper class `DummyOptWithoutMethods` for coverage remaining."""
 
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return an empty shape tuple to satisfy ``SupportsShapeAndDType``.
+
+        Returns:
+            tuple[int, ...]: Empty shape tuple.
+        """
+        return ()
+
+    @property
+    def dtype(self) -> str:
+        """Return a dummy dtype string to satisfy ``SupportsShapeAndDType``.
+
+        Returns:
+            str: Dummy float32 dtype name.
+        """
+        return "float32"
+
 
 def test_optimizers_lossscale_no_inner_methods() -> None:
     """Test ``optimizers_lossscale_no_inner_methods`` behavior and edge cases in ``test_coverage_remaining``."""
@@ -104,7 +122,7 @@ def test_initializers_deserialize_custom() -> None:
     class MockInit:
         """Test helper class `MockInit` for coverage remaining."""
 
-        def __init__(self, **kwargs: TensorLike) -> None:
+        def __init__(self, **kwargs: ConfigValue) -> None:
             """Initialize the ``MockInit`` test helper instance.
 
             Args:
@@ -112,9 +130,41 @@ def test_initializers_deserialize_custom() -> None:
             """
             self.kwargs = kwargs
 
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return an empty shape tuple for ``SupportsShapeAndDType``.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return a dummy dtype string for ``SupportsShapeAndDType``.
+
+            Returns:
+                str: Dummy float32 dtype name.
+            """
+            return "float32"
+
+    def make_mock_init(*args: TensorLike, **kwargs: ConfigValue) -> MockInit:
+        """Construct a ``MockInit`` instance from deserialized configuration.
+
+        Args:
+            *args: Unused positional arguments.
+            **kwargs: Deserialized configuration keyword arguments.
+
+        Returns:
+            MockInit: Instantiated ``MockInit`` helper.
+        """
+        _ = args
+        return MockInit(**kwargs)
+
+    cfg: ConfigDict = {"class_name": "MockInit", "config": {"a": 1}}
     res = deserialize(
-        {"class_name": "MockInit", "config": {"a": 1}},
-        custom_objects={"MockInit": MockInit},
+        cfg,
+        custom_objects={"MockInit": make_mock_init},
     )
     assert isinstance(res, MockInit)
 
@@ -126,7 +176,7 @@ def test_layers_deserialize_custom() -> None:
     class MockLayer:
         """Test helper class `MockLayer` for coverage remaining."""
 
-        def __init__(self, **kwargs: TensorLike) -> None:
+        def __init__(self, **kwargs: ConfigValue) -> None:
             """Initialize the ``MockLayer`` test helper instance.
 
             Args:
@@ -134,8 +184,17 @@ def test_layers_deserialize_custom() -> None:
             """
             self.kwargs = kwargs
 
+        def get_config(self) -> ConfigDict:
+            """Return serialized configuration dictionary for ``MockLayer``.
+
+            Returns:
+                ConfigDict: Stored keyword configuration dictionary.
+            """
+            return dict(self.kwargs)
+
+    cfg_layer: ConfigDict = {"class_name": "MockLayer", "config": {"a": 1}}
     res = deserialize(
-        {"class_name": "MockLayer", "config": {"a": 1}},
+        cfg_layer,
         custom_objects={"MockLayer": MockLayer},
     )
     assert isinstance(res, MockLayer)

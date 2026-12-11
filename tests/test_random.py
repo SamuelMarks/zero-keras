@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from zero_keras import ops, random
+from zero_keras.ops.core import as_eager_tensor
 
-from .conftest import assert_allclose_zero, assert_array_equal_zero
+from .conftest import assert_allclose_zero, assert_array_equal_zero, to_flat_floats
 
 
 def test_random() -> None:
@@ -31,7 +32,7 @@ def test_random() -> None:
     assert tuple(random.uniform((2,), dtype="float32").shape) == (2,)
 
     scalar_t = ops.convert_to_tensor(5.0)
-    assert float(ops.convert_to_numpy(random.shuffle(scalar_t))) == 5.0
+    assert to_flat_floats(ops.convert_to_numpy(random.shuffle(scalar_t))) == [5.0]
 
     single_t = ops.convert_to_tensor([10.0])
     assert_allclose_zero(ops.convert_to_numpy(random.shuffle(single_t)), [10.0])
@@ -40,17 +41,18 @@ def test_random() -> None:
     shuf1 = ops.convert_to_numpy(random.shuffle(arr, seed=123))
     shuf2 = ops.convert_to_numpy(random.shuffle(arr, seed=123))
     assert_array_equal_zero(shuf1, shuf2)
-    assert sorted(shuf1.tolist()) == list(range(10))
-    assert shuf1.tolist() != list(range(10))
+    shuf1_ints = [int(v) for v in to_flat_floats(shuf1)]
+    assert sorted(shuf1_ints) == list(range(10))
+    assert shuf1_ints != list(range(10))
 
     shuf_gen = ops.convert_to_numpy(random.shuffle(arr, seed=random.SeedGenerator(99)))
-    assert sorted(shuf_gen.tolist()) == list(range(10))
+    assert sorted(int(v) for v in to_flat_floats(shuf_gen)) == list(range(10))
 
     shuf_tensor_seed = ops.convert_to_numpy(
-        random.shuffle(arr, seed=ops.convert_to_tensor([55, 56], dtype="int32"))
+        random.shuffle(arr, seed=as_eager_tensor([55, 56], dtype="int32"))
     )
-    assert sorted(shuf_tensor_seed.tolist()) == list(range(10))
+    assert sorted(int(v) for v in to_flat_floats(shuf_tensor_seed)) == list(range(10))
 
     mat = ops.convert_to_tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype="int32")
-    shuf_neg_axis = ops.convert_to_numpy(random.shuffle(mat, axis=-1, seed="ignored"))
-    assert shuf_neg_axis.shape == (2, 4)
+    shuf_neg_axis = random.shuffle(mat, axis=-1, seed="ignored")
+    assert as_eager_tensor(shuf_neg_axis).shape == (2, 4)

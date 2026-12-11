@@ -6,7 +6,7 @@ and image operations backed by ``ml_switcheroo_compiler`` and ``ml_switcheroo_ir
 
 from __future__ import annotations
 
-from ml_switcheroo_compiler.utils.operation_utils import (
+from zero_keras.ops.core import (
     compute_shape_propagation as compute_shape_propagation,
 )
 

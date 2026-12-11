@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import ParamSpec, Protocol
+
 import keras
 import pytest
 
 from zero_keras import optimizers
-from zero_keras.types import TensorLike
 
 from .utils import set_seed
+
+_P = ParamSpec("_P")
+
+
+class _KerasOptimizerInstanceProtocol(Protocol):
+    """Protocol representing an instantiated reference Keras optimizer."""
 
 
 @pytest.fixture(autouse=True)
@@ -18,20 +26,24 @@ def _set_seed() -> None:
 
 
 def check_optimizer_parity(
-    opt_cls: TensorLike, keras_cls: TensorLike, **kwargs: TensorLike
+    opt_cls: Callable[_P, optimizers.Optimizer],
+    keras_cls: Callable[..., _KerasOptimizerInstanceProtocol],
+    *args: _P.args,
+    **kwargs: _P.kwargs,
 ) -> None:
     """Verify that zero_keras and Keras optimizer classes share configuration and naming.
 
     Args:
         opt_cls: zero_keras optimizer class.
         keras_cls: Keras optimizer class.
-        **kwargs: Constructor keyword arguments.
+        *args: Positional arguments forwarded to both optimizer constructors.
+        **kwargs: Constructor keyword arguments forwarded to both optimizer constructors.
     """
-    zero_opt = opt_cls(**kwargs)
-    keras_opt = keras_cls(**kwargs)
+    zero_opt = opt_cls(*args, **kwargs)
+    keras_opt = keras_cls(*args, **kwargs)
     zero_opt.apply_gradients([])
 
-    assert zero_opt.__class__.__name__ == keras_opt.__class__.__name__
+    assert type(zero_opt).__name__ == type(keras_opt).__name__
 
 
 def test_optimizer_SGD() -> None:

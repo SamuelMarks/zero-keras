@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     ConfigDict,
     ConfigValue,
     LayerProtocol,
     SupportsCall,
     TensorLike,
+    parse_int_shape,
 )
 
 
@@ -144,8 +146,9 @@ class SKLearnClassifier(_BaseSKLearnWrapper):
         Returns:
             TensorLike: Predicted class index tensor.
         """
-        probs = _to_tensor(self.predict_proba(x))
-        if len(probs.shape) >= 2 and int(probs.shape[-1]) > 1:
+        probs = as_eager_tensor(self.predict_proba(x))
+        probs_shape = parse_int_shape(probs.shape)
+        if len(probs_shape) >= 2 and probs_shape[-1] > 1:
             return _wrap(ops.argmax(probs, axis=-1))
         return _wrap(ops.cast(ops.greater(probs, 0.5), "int32"))
 
@@ -162,8 +165,8 @@ class SKLearnClassifier(_BaseSKLearnWrapper):
         preds = ops.reshape(_to_tensor(self.predict(x)), (-1,))
         targets = ops.reshape(ops.cast(_to_tensor(y), preds.dtype), (-1,))
         matches = ops.cast(ops.equal(preds, targets), "float32")
-        mean_acc = ops.mean(matches)
-        return float(ops.convert_to_numpy(mean_acc))
+        mean_acc = as_eager_tensor(ops.mean(matches))
+        return float(mean_acc)
 
 
 class SKLearnRegressor(_BaseSKLearnWrapper):
@@ -195,8 +198,8 @@ class SKLearnRegressor(_BaseSKLearnWrapper):
         """
         preds = ops.cast(_to_tensor(self.predict(x)), "float32")
         targets = ops.cast(_to_tensor(y), "float32")
-        mse = ops.mean(ops.square(ops.subtract(targets, preds)))
-        return -float(ops.convert_to_numpy(mse))
+        mse = as_eager_tensor(ops.mean(ops.square(ops.subtract(targets, preds))))
+        return -float(mse)
 
 
 class SKLearnTransformer(_BaseSKLearnWrapper):

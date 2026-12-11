@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Union
+from typing import TypeVar, Union
 
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.types import ConfigDict, ConfigValue, TensorLike
+from zero_keras.saving.registry import get_object_class_name
+from zero_keras.types import ConfigDict, ConfigValue, EvaluatedTensor, TensorLike, parse_shape
+
+_RegSelfT = TypeVar("_RegSelfT", bound="Regularizer")
 
 
 class Regularizer:
@@ -21,14 +24,14 @@ class Regularizer:
         _ = kwargs
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> Regularizer:
+    def from_config(cls: type[_RegSelfT], config: ConfigDict) -> _RegSelfT:
         """Instantiate a regularizer from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            Regularizer: Reconstructed regularizer instance.
+            _RegSelfT: Reconstructed regularizer instance.
         """
         return cls(**config)
 
@@ -66,14 +69,14 @@ class L2(Regularizer):
         _ = kwargs
         self.l2 = float(l2)
 
-    def __call__(self, x: TensorLike) -> TensorLike:
+    def __call__(self, x: TensorLike) -> EvaluatedTensor:
         """Compute L2 penalty for ``x``.
 
         Args:
             x: Input weight or activity tensor.
 
         Returns:
-            TensorLike: Scalar L2 penalty tensor.
+            EvaluatedTensor: Scalar L2 penalty tensor.
         """
         t = _to_tensor(x)
         return _wrap(ops.sum(ops.multiply(self.l2, ops.square(t))))
@@ -100,14 +103,14 @@ class L1(Regularizer):
         _ = kwargs
         self.l1 = float(l1)
 
-    def __call__(self, x: TensorLike) -> TensorLike:
+    def __call__(self, x: TensorLike) -> EvaluatedTensor:
         """Compute L1 penalty for ``x``.
 
         Args:
             x: Input weight or activity tensor.
 
         Returns:
-            TensorLike: Scalar L1 penalty tensor.
+            EvaluatedTensor: Scalar L1 penalty tensor.
         """
         t = _to_tensor(x)
         return _wrap(ops.sum(ops.multiply(self.l1, ops.abs(t))))
@@ -141,14 +144,14 @@ class L1L2(Regularizer):
         self.l1 = float(l1)
         self.l2 = float(l2)
 
-    def __call__(self, x: TensorLike) -> TensorLike:
+    def __call__(self, x: TensorLike) -> EvaluatedTensor:
         """Compute combined L1 and L2 penalty for ``x``.
 
         Args:
             x: Input weight or activity tensor.
 
         Returns:
-            TensorLike: Scalar L1+L2 penalty tensor.
+            EvaluatedTensor: Scalar L1+L2 penalty tensor.
         """
         t = _to_tensor(x)
         regularization: TensorLike = ops.array(0.0, dtype=t.dtype)
@@ -187,32 +190,33 @@ class OrthogonalRegularizer(Regularizer):
         self.factor = float(factor)
         self.mode = mode
 
-    def __call__(self, x: TensorLike) -> TensorLike:
+    def __call__(self, x: TensorLike) -> EvaluatedTensor:
         """Compute orthogonality penalty on matrix or tensor ``x``.
 
         Args:
             x: Input tensor of rank >= 2.
 
         Returns:
-            TensorLike: Scalar orthogonality penalty tensor.
+            EvaluatedTensor: Scalar orthogonality penalty tensor.
 
         Raises:
             ValueError: If ``x`` has rank < 2 or ``mode`` is invalid.
         """
         t = _to_tensor(x)
-        if len(t.shape) < 2:
+        t_shape = parse_shape(t.shape)
+        if len(t_shape) < 2:
             raise ValueError(
                 f"Inputs to OrthogonalRegularizer must have rank >= 2. Received: inputs.shape={t.shape}"
             )
 
         if self.mode == "rows":
-            num_rows = int(t.shape[0] or 1)
+            num_rows = t_shape[0] if t_shape[0] is not None else 1
             flat_x = ops.reshape(t, (num_rows, -1))
             flat_x_t = ops.swapaxes(flat_x, 0, 1)
             product = ops.matmul(flat_x, flat_x_t)
             n = num_rows
         elif self.mode == "columns":
-            num_cols = int(t.shape[-1] or 1)
+            num_cols = t_shape[-1] if t_shape[-1] is not None else 1
             flat_x = ops.reshape(t, (-1, num_cols))
             flat_x_t = ops.swapaxes(flat_x, 0, 1)
             product = ops.matmul(flat_x_t, flat_x)
@@ -283,7 +287,7 @@ def serialize(regularizer: RegularizerIdentifier) -> ConfigDict | str | None:
         return regularizer
     cfg = regularizer.get_config() if isinstance(regularizer, Regularizer) else {}
     return {
-        "class_name": type(regularizer).__name__,
+        "class_name": get_object_class_name(regularizer),
         "config": cfg,
     }
 

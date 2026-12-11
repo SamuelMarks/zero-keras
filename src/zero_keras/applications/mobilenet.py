@@ -1,33 +1,31 @@
 """MobileNet v1 architecture for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
-
+from collections.abc import Sequence
 import warnings
 
-from zero_keras import backend
-
-from zero_keras import layers
+from zero_keras import backend, layers
 from zero_keras.applications import imagenet_utils
 from zero_keras.models import Functional
+from zero_keras.types import ActivationSpec, TensorLike
 from zero_keras.utils import file_utils, generic_utils, operation_utils
 
 BASE_WEIGHT_PATH = "https://storage.googleapis.com/tensorflow/keras-applications/mobilenet/"
 
 
 def MobileNet(
-    input_shape: ShapeTuple | TensorLike | None = None,
-    alpha: TensorLike = 1.0,
-    depth_multiplier: TensorLike = 1,
-    dropout: TensorLike = 1e-3,
+    input_shape: Sequence[int | None] | None = None,
+    alpha: float = 1.0,
+    depth_multiplier: int = 1,
+    dropout: float = 1e-3,
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classes: int = 1000,
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = None,
-) -> TensorLike:
+) -> Functional:
     """Instantiates the MobileNet architecture.
 
     Reference:
@@ -130,7 +128,7 @@ def MobileNet(
             rows = input_shape[0]
             cols = input_shape[1]
 
-        if rows == cols and rows in [128, 160, 192, 224]:
+        if rows == cols and rows is not None and rows in [128, 160, 192, 224]:
             default_size = rows
         else:
             default_size = 224
@@ -177,6 +175,7 @@ def MobileNet(
                 stacklevel=2,
             )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -219,6 +218,7 @@ def MobileNet(
 
     # Ensure that the model takes into account
     # any potential predecessors of `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -238,17 +238,18 @@ def MobileNet(
         else:
             alpha_text = "2_5"
 
+        resolved_rows = rows if rows is not None else 224
         if include_top:
             model_name = "mobilenet_%s_%d_tf.h5" % (
                 alpha_text,
-                rows,
+                resolved_rows,
             )
             weight_path = BASE_WEIGHT_PATH + model_name
             weights_path = generic_utils.get_file(model_name, weight_path, cache_subdir="models")
         else:
             model_name = "mobilenet_%s_%d_tf_no_top.h5" % (
                 alpha_text,
-                rows,
+                resolved_rows,
             )
             weight_path = BASE_WEIGHT_PATH + model_name
             weights_path = generic_utils.get_file(model_name, weight_path, cache_subdir="models")
@@ -261,10 +262,10 @@ def MobileNet(
 
 def _conv_block(
     inputs: TensorLike,
-    filters: TensorLike,
-    alpha: TensorLike,
-    kernel: TensorLike = (3, 3),
-    strides: TensorLike = (1, 1),
+    filters: int,
+    alpha: float,
+    kernel: int | Sequence[int] = (3, 3),
+    strides: int | Sequence[int] = (1, 1),
 ) -> TensorLike:
     """Adds an initial convolution layer (with batch normalization and relu6).
 
@@ -323,11 +324,11 @@ def _conv_block(
 
 def _depthwise_conv_block(
     inputs: TensorLike,
-    pointwise_conv_filters: TensorLike,
-    alpha: TensorLike,
-    depth_multiplier: TensorLike = 1,
-    strides: TensorLike = (1, 1),
-    block_id: TensorLike = 1,
+    pointwise_conv_filters: int,
+    alpha: float,
+    depth_multiplier: int = 1,
+    strides: int | Sequence[int] = (1, 1),
+    block_id: int = 1,
 ) -> TensorLike:
     """Adds a depthwise convolution block.
 
@@ -414,7 +415,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return imagenet_utils.preprocess_input(x, data_format=data_format, mode="tf")
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for MobileNet.
 
     Args:

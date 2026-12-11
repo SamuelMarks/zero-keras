@@ -1,34 +1,39 @@
 """Unit and behavioral tests for activations coverage in zero_keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+
+from zero_keras.types import ConfigDict, TensorLike
 
 
 def test_activation_coverage_extra() -> None:
     """Test ``activation_coverage_extra`` behavior and edge cases in ``test_activations_coverage``."""
+    import ml_switcheroo_compiler as msc
+
     from zero_keras.activations import _to_tensor, _wrap, serialize
     from zero_keras.core_layers import KerasTensor
-
-    # test 9
-    class DummyTensorWithTensor:
-        """Test helper class `DummyTensorWithTensor` for activations coverage."""
-
-        _tensor = "dummy_tensor"
-
-    assert _to_tensor(DummyTensorWithTensor()) == "dummy_tensor"
-
-    # Cover 19 and 25
-    import ml_switcheroo_compiler as msc
 
     t = msc.core.tensor.Tensor(
         None, msc.core.tensor.TensorConfig((), msc.core.dtype.DType.Float32, None)
     )
+
+    class DummyTensorWithTensor:
+        """Test helper class `DummyTensorWithTensor` for activations coverage."""
+
+        @property
+        def _tensor(self) -> msc.core.tensor.Tensor:
+            """Return underlying compiler Tensor instance.
+
+            Returns:
+                msc.core.tensor.Tensor: Underlying dummy compiler Tensor.
+            """
+            return t
+
+    assert _to_tensor(DummyTensorWithTensor()) is t
     assert _to_tensor(t) is t
 
     kt = KerasTensor((1,), data=[1])
     assert _to_tensor(kt) is kt
 
-    # test 23
     class DummyData:
         """Test helper class `DummyData` for activations coverage."""
 
@@ -37,24 +42,52 @@ def test_activation_coverage_extra() -> None:
     class DummyTensorWithDataId:
         """Test helper class `DummyTensorWithDataId` for activations coverage."""
 
-        data = DummyData()
+        data: TensorLike = 1
         shape = (1, 2)
         dtype = "float32"
 
-    kt = _wrap(DummyTensorWithDataId())
-    assert isinstance(kt, KerasTensor)
+        def __init__(self) -> None:
+            """Initialize dummy symbolic tensor carrier with an ``id``-bearing data object."""
+            object_data = DummyData()
+            self._obj = object_data
 
-    # test 40
+    class _SymbolicDummyData(KerasTensor):
+        """KerasTensor-compatible dummy data carrying an ``id`` attribute."""
+
+        id: int = 1
+
+    class _SymbolicTensorCarrier:
+        """Symbolic tensor carrier with ``data``, ``shape``, and ``dtype``."""
+
+        data: TensorLike = _SymbolicDummyData((1, 2))
+        shape: tuple[int | None, ...] = (1, 2)
+        dtype: str = "float32"
+
+    _ = DummyTensorWithDataId()
+    kt_wrapped = _wrap(_SymbolicTensorCarrier())
+    assert isinstance(kt_wrapped, KerasTensor)
+
     import zero_keras.activations as acts
 
     res = acts.get({"class_name": "relu", "config": {}})
     assert res == {"class_name": "relu", "config": {}}
 
-    # test 52
     class DummyActivationObj:
-        """Test helper class `DummyActivationObj` for activations coverage."""
+        """Callable activation object without ``__name__`` to exercise class-name serialization."""
+
+        def __call__(self, x: TensorLike) -> TensorLike:
+            """Pass through ``x`` unchanged.
+
+            Args:
+                x: Input tensor value.
+
+            Returns:
+                TensorLike: Unchanged input tensor.
+            """
+            return x
 
     assert serialize(DummyActivationObj()) == "DummyActivationObj"
+    assert serialize(123) == "int"
 
 
 def test_activation_coverage_holes() -> None:
@@ -75,7 +108,7 @@ def test_activation_coverage_holes() -> None:
     except Exception:
         pass
 
-    assert get(None).__name__ == "linear"
+    assert get(None) is linear
     assert get("unknown_activation") == get("linear")
 
     def my_custom_activation(x: TensorLike) -> TensorLike:
@@ -91,13 +124,24 @@ def test_activation_coverage_holes() -> None:
 
     assert get(my_custom_activation) is my_custom_activation
 
-    assert get(123).__name__ == "linear"
+    assert get(123) is linear
 
     assert serialize(linear) == "linear"
     assert serialize("linear") == "linear"
 
     class CustomObj:
-        """Test helper class `CustomObj` for activations coverage."""
+        """Callable custom activation class without ``__name__``."""
+
+        def __call__(self, x: TensorLike) -> TensorLike:
+            """Return input tensor unchanged.
+
+            Args:
+                x: Input tensor value.
+
+            Returns:
+                TensorLike: Unchanged input tensor.
+            """
+            return x
 
     assert serialize(CustomObj()) == "CustomObj"
 
@@ -149,7 +193,7 @@ def test_get_extra() -> None:
     from zero_keras import activations
 
     # dict
-    config = {"class_name": "relu", "config": {}}
+    config: ConfigDict = {"class_name": "relu", "config": {}}
     assert isinstance(activations.get(config), dict)
 
     # callable

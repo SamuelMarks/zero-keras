@@ -1,7 +1,9 @@
 """ResNet architectures (ResNet50, ResNet101, ResNet152) and residual blocks for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
+from collections.abc import Callable, Sequence
+
+from zero_keras.types import ActivationSpec, TensorLike
 
 from zero_keras import backend
 
@@ -48,19 +50,19 @@ WEIGHTS_HASHES = {
 
 
 def ResNet(
-    stack_fn: TensorLike,
-    preact: TensorLike,
-    use_bias: TensorLike,
+    stack_fn: Callable[[TensorLike], TensorLike],
+    preact: bool,
+    use_bias: bool,
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classes: int = 1000,
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = "resnet",
     weights_name: str | None = None,
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ResNet, ResNetV2, and ResNeXt architecture.
 
     Args:
@@ -135,6 +137,7 @@ def ResNet(
         weights=weights,
     )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -179,6 +182,7 @@ def ResNet(
 
     # Ensure that the model takes into account
     # any potential predecessors of `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -188,7 +192,7 @@ def ResNet(
     model = Functional(inputs, x, name=name)
 
     # Load weights.
-    if (weights == "imagenet") and (weights_name in WEIGHTS_HASHES):
+    if (weights == "imagenet") and (weights_name is not None and weights_name in WEIGHTS_HASHES):
         if include_top:
             file_name = f"{weights_name}_weights_tf_dim_ordering_tf_kernels.h5"
             file_hash = WEIGHTS_HASHES[weights_name][0]
@@ -210,9 +214,9 @@ def ResNet(
 
 def residual_block_v1(
     x: TensorLike,
-    filters: TensorLike,
-    kernel_size: TensorLike = 3,
-    stride: TensorLike = 1,
+    filters: int,
+    kernel_size: int | Sequence[int] = 3,
+    stride: int = 1,
     conv_shortcut: bool = True,
     name: str | None = None,
 ) -> TensorLike:
@@ -261,9 +265,9 @@ def residual_block_v1(
 
 def stack_residual_blocks_v1(
     x: TensorLike,
-    filters: TensorLike,
-    blocks: TensorLike,
-    stride1: TensorLike = 2,
+    filters: int,
+    blocks: int,
+    stride1: int = 2,
     name: str | None = None,
 ) -> TensorLike:
     """A set of stacked residual blocks.
@@ -286,9 +290,9 @@ def stack_residual_blocks_v1(
 
 def residual_block_v2(
     x: TensorLike,
-    filters: TensorLike,
-    kernel_size: TensorLike = 3,
-    stride: TensorLike = 1,
+    filters: int,
+    kernel_size: int | Sequence[int] = 3,
+    stride: int = 1,
     conv_shortcut: bool = False,
     name: str | None = None,
 ) -> TensorLike:
@@ -341,9 +345,9 @@ def residual_block_v2(
 
 def stack_residual_blocks_v2(
     x: TensorLike,
-    filters: TensorLike,
-    blocks: TensorLike,
-    stride1: TensorLike = 2,
+    filters: int,
+    blocks: int,
+    stride1: int = 2,
     name: str | None = None,
 ) -> TensorLike:
     """A set of stacked residual blocks.
@@ -369,12 +373,12 @@ def ResNet50(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "resnet50",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ResNet50 architecture.
 
     Args:
@@ -425,12 +429,12 @@ def ResNet101(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "resnet101",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ResNet101 architecture.
 
     Args:
@@ -481,12 +485,12 @@ def ResNet152(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "resnet152",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ResNet152 architecture.
 
     Args:
@@ -546,7 +550,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return imagenet_utils.preprocess_input(x, data_format=data_format, mode="caffe")
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for ResNet.
 
     Args:

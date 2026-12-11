@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zero_keras import layers, random
+from zero_keras import layers, ops, random
 
 
 def test_activity_regularization_l1_l2() -> None:
@@ -10,7 +10,7 @@ def test_activity_regularization_l1_l2() -> None:
     layer = layers.ActivityRegularization(l1=0.1, l2=0.2)
     x = random.uniform((2, 5), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 5)
+    assert ops.shape(out) == (2, 5)
 
 
 def test_gaussian_dropout() -> None:
@@ -18,7 +18,7 @@ def test_gaussian_dropout() -> None:
     layer = layers.GaussianDropout(rate=0.2)
     x = random.uniform((2, 5), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 5)
+    assert ops.shape(out) == (2, 5)
 
 
 def test_gaussian_noise() -> None:
@@ -26,22 +26,22 @@ def test_gaussian_noise() -> None:
     layer = layers.GaussianNoise(stddev=0.1)
     x = random.uniform((2, 5), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 5)
+    assert ops.shape(out) == (2, 5)
 
 
 def test_spatial_dropout_not_training() -> None:
     """Test ``spatial_dropout_not_training`` behavior and edge cases in ``test_regularization_extra``."""
     layer1d = layers.SpatialDropout1D(rate=0.2)
     x1d = random.uniform((2, 10, 3), dtype="float32")
-    assert layer1d(x1d, training=False).shape == (2, 10, 3)
+    assert ops.shape(layer1d(x1d, training=False)) == (2, 10, 3)
 
     layer2d = layers.SpatialDropout2D(rate=0.2)
     x2d = random.uniform((2, 10, 10, 3), dtype="float32")
-    assert layer2d(x2d, training=False).shape == (2, 10, 10, 3)
+    assert ops.shape(layer2d(x2d, training=False)) == (2, 10, 10, 3)
 
     layer3d = layers.SpatialDropout3D(rate=0.2)
     x3d = random.uniform((2, 10, 10, 10, 3), dtype="float32")
-    assert layer3d(x3d, training=False).shape == (2, 10, 10, 10, 3)
+    assert ops.shape(layer3d(x3d, training=False)) == (2, 10, 10, 10, 3)
 
 
 def test_spatial_dropout_training() -> None:

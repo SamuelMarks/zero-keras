@@ -4,22 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
-from typing import Union
+from typing import TypeVar, Union
 
-from zero_keras.saving.registry import register_classes
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import ConfigDict, ConfigValue, TensorLike
 
+_SchedSelfT = TypeVar("_SchedSelfT", bound="LearningRateSchedule")
 
-def _step_to_float(step: int | float) -> float:
-    """Convert a step scalar into a Python float.
+
+def _step_to_float(step: int | float | TensorLike) -> float:
+    """Convert a step scalar or tensor into a Python float.
 
     Args:
-        step: Integer or float representing training step.
+        step: Integer, float, or scalar tensor representing training step.
 
     Returns:
         float: Evaluated step value.
     """
-    return float(step)
+    return as_eager_tensor(step).item()
 
 
 class LearningRateSchedule:
@@ -46,14 +48,14 @@ class LearningRateSchedule:
         return 0.0
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> LearningRateSchedule:
+    def from_config(cls: type[_SchedSelfT], config: ConfigDict) -> _SchedSelfT:
         """Instantiate a learning rate schedule from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            LearningRateSchedule: Reconstructed schedule instance.
+            _SchedSelfT: Reconstructed schedule instance.
         """
         return cls(**config)
 
@@ -466,18 +468,15 @@ class PolynomialDecay(LearningRateSchedule):
         }
 
 
-register_classes(
-    "schedules",
-    {
-        "CosineDecay": CosineDecay,
-        "CosineDecayRestarts": CosineDecayRestarts,
-        "ExponentialDecay": ExponentialDecay,
-        "InverseTimeDecay": InverseTimeDecay,
-        "LearningRateSchedule": LearningRateSchedule,
-        "PiecewiseConstantDecay": PiecewiseConstantDecay,
-        "PolynomialDecay": PolynomialDecay,
-    },
-)
+_SCHEDULE_REGISTRY: dict[str, type[LearningRateSchedule]] = {
+    "CosineDecay": CosineDecay,
+    "CosineDecayRestarts": CosineDecayRestarts,
+    "ExponentialDecay": ExponentialDecay,
+    "InverseTimeDecay": InverseTimeDecay,
+    "LearningRateSchedule": LearningRateSchedule,
+    "PiecewiseConstantDecay": PiecewiseConstantDecay,
+    "PolynomialDecay": PolynomialDecay,
+}
 
 ScheduleIdentifier = Union[LearningRateSchedule, str, ConfigDict, float, None]
 

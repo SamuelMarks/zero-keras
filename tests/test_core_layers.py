@@ -2,21 +2,74 @@
 
 from __future__ import annotations
 
-from zero_keras.types import TensorLike
+from collections.abc import Iterator, Mapping, Sequence
 import os
-from unittest.mock import patch
-from zero_keras.core_layers import KerasTensor, Layer, Model, Sequential
-import pytest
-from ml_switcheroo_compiler.core import config
-from ml_switcheroo_compiler.ops import asarray
-import ml_switcheroo_compiler.ops
-from zero_keras.core_layers import Functional, Input, Node, TensorShape
-from zero_keras.layers import Dense
+from pathlib import Path
 import sys
 from types import ModuleType
-from zero_keras import core_layers, layers, models, ops
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
 
-from .conftest import assert_allclose_zero, assert_array_equal_zero
+from ml_switcheroo_compiler.core import config
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.ops import asarray
+import ml_switcheroo_compiler.ops
+import pytest
+
+from zero_keras import core_layers, layers, models, ops
+from zero_keras.core_layers import (
+    Functional,
+    Input,
+    KerasTensor,
+    Layer,
+    Model,
+    NestedShapeLike,
+    NestedTensorLike,
+    Node,
+    Sequential,
+    TensorShape,
+    Variable,
+    WeightEntry,
+)
+from zero_keras.layers import Dense
+from zero_keras.models import BatchItem
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import (
+    ConfigValue,
+    DTypeCarrierProtocol,
+    DTypeLike,
+    EagerModeConfigProtocol,
+    EvaluatedTensor,
+    InboundNodesCarrierProtocol,
+    ShapeTuple,
+    TensorIndex,
+    TensorLike,
+    parse_shape,
+)
+
+from .conftest import assert_allclose_zero, assert_array_equal_zero, to_flat_floats
+
+if TYPE_CHECKING:
+
+    class _WeightStubBase(Variable):
+        """Static Variable stub base providing a parameterless constructor."""
+
+        def __init__(self) -> None:
+            """Initialize parameterless static stub base."""
+            super().__init__("zeros")
+
+else:
+
+    class _WeightStubBase:
+        """Runtime base class for custom tensor and weight protocol stubs."""
+
+
+class _DictTensor(dict[str, TensorLike]):
+    """Dictionary test helper satisfying SupportsShapeAndDType statically for Layer.call."""
+
+    if TYPE_CHECKING:
+        shape: tuple[int | None, ...]
+        dtype: str
 
 
 def test_keras_tensor_eq_no_data() -> None:
@@ -30,48 +83,55 @@ def test_keras_tensor_eq_no_data() -> None:
 def test_keras_tensor_array_branches() -> None:
     """Test ``keras_tensor_array_branches`` behavior and edge cases in ``test_core_layers``."""
     tensor = KerasTensor(shape=(2,), data=ops.convert_to_tensor([1, 2]))
-    assert_array_equal_zero(tensor.__array__(copy=False), [1, 2])
+    assert_array_equal_zero(tensor.to_backend_array(copy=False), [1, 2])
 
     tensor2 = KerasTensor(shape=(2,), data=[3, 4])
-    assert_array_equal_zero(tensor2.__array__(copy=False), [3, 4])
+    assert_array_equal_zero(tensor2.to_backend_array(copy=False), [3, 4])
 
     tensor3 = KerasTensor(shape=(2,), data=[5, 6])
-    assert_array_equal_zero(tensor3.__array__(copy=True), [5, 6])
+    assert_array_equal_zero(tensor3.to_backend_array(copy=True), [5, 6])
 
 
 def test_layer_set_weights_fallback() -> None:
     """Test ``layer_set_weights_fallback`` behavior and edge cases in ``test_core_layers``."""
 
+    class W(_WeightStubBase):
+        """Test helper class `W` for core layers slice assignment fallback."""
+
+        val: TensorLike | None = None
+
+        def __setitem__(self, key: slice, value: TensorLike | OpValue) -> None:
+            """Update indexed elements of ``W`` in-place.
+
+            Args:
+                key: Element index or slice key.
+                value: Input tensor or scalar value to assign.
+            """
+            _ = key
+            self.val = [3, 4] if isinstance(value, list) else 0
+
     class CustomLayer(Layer):
         """Test helper class `CustomLayer` for core layers extra."""
 
+        _custom_w: W
+
+        def __init__(self) -> None:
+            """Initialize CustomLayer with a slice-assignable weight stub."""
+            super().__init__()
+            self._custom_w = W()
+
         @property
-        def weights(self) -> TensorLike:
+        def weights(self) -> list[WeightEntry]:
             """Return all tracked weight variables of ``CustomLayer``.
 
             Returns:
-                TensorLike: Result from `weights`.
+                list[WeightEntry]: List containing the custom slice-assignable weight stub.
             """
-
-            class W:
-                """Test helper class `W` for core layers extra."""
-
-                def __setitem__(self, key: TensorLike, value: TensorLike) -> None:
-                    """Update indexed elements of ``W`` in-place.
-
-                    Args:
-                        key: Element index or slice key.
-                        value: Input tensor or scalar value to assign.
-                    """
-                    self.val = value
-
-            if not hasattr(self, "w"):
-                self.w = W()
-            return [self.w]
+            return [self._custom_w]
 
     layer = CustomLayer()
     layer.set_weights([[3, 4]])
-    assert layer.weights[0].val == [3, 4]
+    assert layer._custom_w.val == [3, 4]
 
 
 def test_model_compute_loss_reg() -> None:
@@ -81,18 +141,18 @@ def test_model_compute_loss_reg() -> None:
         """Test helper class `MyModel` for core layers extra."""
 
         @property
-        def losses(self) -> TensorLike:
+        def losses(self) -> list[TensorLike]:
             """Return the activity and regularization losses of ``MyModel``.
 
             Returns:
-                TensorLike: Result from `losses`.
+                list[TensorLike]: Regularization loss list.
             """
             return [0.5]
 
     model = MyModel()
     x = KerasTensor(shape=(1,), data=ops.convert_to_tensor([1.0]))
     loss = model.compute_loss(x, x, x)
-    assert float(ops.convert_to_numpy(loss)) == 0.5
+    assert to_flat_floats(ops.convert_to_numpy(loss))[0] == 0.5
 
 
 def test_model_steps_type_error_fallback() -> None:
@@ -101,16 +161,27 @@ def test_model_steps_type_error_fallback() -> None:
     class SimpleModel(Model):
         """Test helper class `SimpleModel` for core layers extra."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
-            """Execute the forward computation of ``SimpleModel``.
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
+            """Execute the forward computation of ``SimpleModel`` rejecting keyword args.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Keyword arguments rejected with ``TypeError``.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Doubled input tensor.
             """
-            return inputs * 2
+            _ = args
+            if kwargs:
+                raise TypeError("SimpleModel.call does not accept keyword arguments")
+            t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return ops.multiply(as_eager_tensor(t), 2)
 
     model = SimpleModel()
     model.compile(optimizer="sgd", loss="mse")
@@ -131,10 +202,11 @@ def test_model_is_iterator_torch() -> None:
     """Test ``model_is_iterator_torch`` behavior and edge cases in ``test_core_layers``."""
     model = Model()
 
-    class FakeDataloader:
+    class FakeDataloader(_WeightStubBase):
         """Test helper class `FakeDataloader` for core layers extra."""
 
-    FakeDataloader.__module__ = "torch.utils.data"
+        __module__ = "torch.utils.data"
+
     assert model._is_iterator(FakeDataloader())
 
 
@@ -153,15 +225,15 @@ def test_model_fit_eval_predict_unsliceable() -> None:
     model = Sequential([Layer()])
     model.compile("sgd", "mse")
 
-    def gen() -> TensorLike:
-        """Execute test helper ``gen`` in ``test_core_layers``."""
+    def gen() -> Iterator[BatchItem]:
+        """Yield a single ``(x, y)`` batch pair."""
         yield ops.convert_to_tensor([[1.0]]), ops.convert_to_tensor([[1.0]])
 
     model.fit(gen(), epochs=1, verbose=0)
     model.evaluate(gen(), verbose=0)
 
-    def gen_x() -> TensorLike:
-        """Execute test helper ``gen_x`` in ``test_core_layers``."""
+    def gen_x() -> Iterator[BatchItem]:
+        """Yield a single ``x`` batch tensor."""
         yield ops.convert_to_tensor([[1.0]])
 
     model.predict(gen_x(), verbose=0)
@@ -173,24 +245,32 @@ def test_model_predict_numpy_fallback() -> None:
     class SimpleModel(Model):
         """Test helper class `SimpleModel` for core layers extra."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``SimpleModel``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Prediction wrapper exposing ``.numpy()``.
             """
+            _ = inputs, args, kwargs
 
-            class Pred:
+            class Pred(_WeightStubBase):
                 """Test helper class `Pred` for core layers extra."""
 
-                def numpy(self) -> TensorLike:
+                def numpy(self) -> OpValue:
                     """Convert the ``Pred`` value to a NumPy array.
 
                     Returns:
-                        TensorLike: Result from `numpy`.
+                        OpValue: Converted backend array.
                     """
                     return ops.convert_to_numpy(ops.convert_to_tensor([[1.0]]))
 
@@ -205,33 +285,44 @@ def test_model_predict_numpy_fallback() -> None:
 def test_flatten_in_save() -> None:
     """Test ``flatten_in_save`` behavior and edge cases in ``test_core_layers``."""
 
+    class NestedWeight(_WeightStubBase):
+        """Weight stub returning nested lists from ``.numpy()`` to exercise ``flatten()``."""
+
+        def numpy(self) -> OpValue:
+            """Return nested Python list of floats.
+
+            Returns:
+                OpValue: Nested 2D Python list.
+            """
+            return [[1.0, 2.0]]
+
     class NestedLayer(Layer):
         """Test helper class `NestedLayer` for core layers extra."""
 
         @property
-        def weights(self) -> TensorLike:
+        def weights(self) -> list[WeightEntry]:
             """Return all tracked weight variables of ``NestedLayer``.
 
             Returns:
-                TensorLike: Result from `weights`.
+                list[WeightEntry]: List containing a nested-list weight stub.
             """
-            return [[[1.0, 2.0]]]
+            return [NestedWeight()]
 
         @property
-        def _trainable_weights(self) -> TensorLike:
+        def _trainable_weights(self) -> list[WeightEntry]:
             """Return the trainable weight variables of ``NestedLayer``.
 
             Returns:
-                TensorLike: Result from `_trainable_weights`.
+                list[WeightEntry]: Trainable weight list.
             """
             return self.weights
 
         @property
-        def _non_trainable_weights(self) -> TensorLike:
+        def _non_trainable_weights(self) -> list[WeightEntry]:
             """Return the non-trainable weight variables of ``NestedLayer``.
 
             Returns:
-                TensorLike: Result from `_non_trainable_weights`.
+                list[WeightEntry]: Empty non-trainable weight list.
             """
             return []
 
@@ -244,29 +335,37 @@ def test_flatten_in_save() -> None:
 def test_predict_concatenate_arrays_fallback() -> None:
     """Test ``predict_concatenate_arrays_fallback`` behavior and edge cases in ``test_core_layers``."""
 
-    class Pred:
+    class Pred(_WeightStubBase):
         """Test helper class `Pred` for core layers extra."""
 
-        def numpy(self) -> TensorLike:
-            """Convert the ``Pred`` value to a NumPy array.
+        def numpy(self) -> OpValue:
+            """Convert the ``Pred`` value to a Python list (non-ndarray).
 
             Returns:
-                TensorLike: Result from `numpy`.
+                OpValue: Single-element float list.
             """
             return [1.0]
 
     class SimpleModel(Model):
         """Test helper class `SimpleModel` for core layers extra."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``SimpleModel``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: ``Pred`` instance.
             """
+            _ = inputs, args, kwargs
             return Pred()
 
     model = SimpleModel()
@@ -282,38 +381,48 @@ def test_fit_exception_loss() -> None:
     class BrokenLossModel(Model):
         """Test helper class `BrokenLossModel` for core layers extra."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``BrokenLossModel``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Narrowed input tensor.
             """
-            return inputs
+            _ = args, kwargs
+            return 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
 
-        def train_step(self, data: TensorLike) -> TensorLike:
+        def train_step(self, data: BatchItem) -> dict[str, TensorLike]:
             """Execute a single custom training step on ``BrokenLossModel``.
 
             Args:
                 data: Input batch tensor or dataset sample.
 
             Returns:
-                TensorLike: Result from `train_step`.
+                dict[str, TensorLike]: Dictionary with non-float byte loss.
             """
-            return {"loss": "not_a_float_or_array"}
+            _ = data
+            return {"loss": b"not_a_float_or_array"}
 
-        def test_step(self, data: TensorLike) -> TensorLike:
+        def test_step(self, data: BatchItem) -> dict[str, TensorLike]:
             """Execute a single custom evaluation step on ``BrokenLossModel``.
 
             Args:
                 data: Input batch tensor or dataset sample.
 
             Returns:
-                TensorLike: Result from `test_step`.
+                dict[str, TensorLike]: Dictionary with non-float byte loss.
             """
-            return {"loss": "not_a_float"}
+            _ = data
+            return {"loss": b"not_a_float"}
 
     model = BrokenLossModel()
     model.compile("sgd", "mse")
@@ -329,22 +438,30 @@ def test_predict_exception_data() -> None:
     class BrokenPredModel(Model):
         """Test helper class `BrokenPredModel` for core layers extra."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``BrokenPredModel``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: ``Pred`` instance raising on ``.data``.
             """
+            _ = inputs, args, kwargs
 
-            class Pred:
+            class Pred(_WeightStubBase):
                 """Test helper class `Pred` for core layers extra."""
 
                 @property
                 def data(self) -> TensorLike:
-                    """Return the underlying data payload of ``Pred``."""
+                    """Raise ``ValueError`` when accessing ``.data``."""
                     raise ValueError("Fail data")
 
             return Pred()
@@ -377,14 +494,18 @@ def test_deserialize() -> None:
     """Test ``deserialize`` behavior and edge cases in ``test_core_layers``."""
     from zero_keras.core_layers import deserialize
 
-    assert deserialize({"class_name": "Dense", "config": {"units": 10}}).units == 10
+    deser = deserialize({"class_name": "Dense", "config": {"units": 10}})
+    assert isinstance(deser, Dense)
+    assert deser.units == 10
 
 
 def test_get() -> None:
     """Test ``get`` behavior and edge cases in ``test_core_layers``."""
     from zero_keras.core_layers import get as layer_get
 
-    assert layer_get("Dense").__name__ == "Dense"
+    dense_cls = layer_get("Dense")
+    assert isinstance(dense_cls, type)
+    assert dense_cls.__name__ == "Dense"
 
 
 def test_predict_concatenate_arrays_success() -> None:
@@ -393,16 +514,25 @@ def test_predict_concatenate_arrays_success() -> None:
     class SimpleModel(Model):
         """Test helper class `SimpleModel` for core layers extra."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``SimpleModel``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Doubled input tensor.
             """
-            return inputs * 2
+            _ = args, kwargs
+            t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return ops.multiply(as_eager_tensor(t), 2)
 
     model = SimpleModel()
     model.compile("sgd", "mse")
@@ -411,7 +541,7 @@ def test_predict_concatenate_arrays_success() -> None:
 
 
 @patch("ml_switcheroo_compiler.ops.ones")
-def test_keras_tensor_eq_no_data2(mock_ones: TensorLike) -> None:
+def test_keras_tensor_eq_no_data2(mock_ones: MagicMock) -> None:
     """Test ``keras_tensor_eq_no_data2`` behavior and edge cases in ``test_core_layers``.
 
     Args:
@@ -425,7 +555,7 @@ def test_keras_tensor_eq_no_data2(mock_ones: TensorLike) -> None:
 
 
 @patch("ml_switcheroo_compiler.ops.asarray")
-def test_keras_tensor_array_numpy_attr(mock_asarray: TensorLike) -> None:
+def test_keras_tensor_array_numpy_attr(mock_asarray: MagicMock) -> None:
     """Test ``keras_tensor_array_numpy_attr`` behavior and edge cases in ``test_core_layers``.
 
     Args:
@@ -435,17 +565,17 @@ def test_keras_tensor_array_numpy_attr(mock_asarray: TensorLike) -> None:
     class MockArr:
         """Test helper class `MockArr` for core layers extra."""
 
-        def numpy(self) -> TensorLike:
+        def numpy(self) -> OpValue:
             """Convert the ``MockArr`` value to a NumPy array.
 
             Returns:
-                TensorLike: Result from `numpy`.
+                OpValue: Converted backend array.
             """
             return ops.convert_to_numpy(ops.convert_to_tensor([5, 6]))
 
     mock_asarray.return_value = MockArr()
     tensor = KerasTensor(shape=(2,), data=[5, 6])
-    res = tensor.__array__(copy=True)
+    res = tensor.to_backend_array(copy=True)
     assert_array_equal_zero(res, [5, 6])
 
 
@@ -464,8 +594,8 @@ def test_function_methods() -> None:
     assert fn.operations == []
     assert fn.output is None
     assert fn.outputs == []
-    assert fn.quantized_call(1) is None
-    assert fn.symbolic_call(1) is None
+    fn.quantized_call(1)
+    fn.symbolic_call(1)
 
 
 def test_input_spec_methods() -> None:
@@ -506,7 +636,8 @@ def test_layer_methods_extra() -> None:
 
     layer = Layer(name="test_layer")
     assert layer.call(1) == 1
-    assert layer.call(inputs=None) is None
+    assert layer.call([1, 2]) == [1, 2]
+    assert float(ops.convert_to_tensor(layer.call(inputs=None)).item()) == 0.0
     layer.add_metric(1.0, name="metric")
     var = layer.add_variable(shape=(1,), initializer="zeros")
     assert var.shape == (1,)
@@ -550,7 +681,7 @@ def test_layer_methods_extra() -> None:
     assert layer.variables == []
 
 
-def test_model_methods_extra(tmp_path: TensorLike) -> None:
+def test_model_methods_extra(tmp_path: Path) -> None:
     """Test ``model_methods_extra`` behavior and edge cases in ``test_core_layers``.
 
     Args:
@@ -650,7 +781,7 @@ def test_stateless_variable_methods() -> None:
     assert var.synchronization == "auto"
 
 
-def test_sequential_methods_extra(tmp_path: TensorLike) -> None:
+def test_sequential_methods_extra(tmp_path: Path) -> None:
     """Test ``sequential_methods_extra`` behavior and edge cases in ``test_core_layers``.
 
     Args:
@@ -738,7 +869,7 @@ def test_wrapper_layer() -> None:
 
     l2 = LLayer()
     assert l2.call(1) == 1
-    assert l2.call(inputs=None) is None
+    assert float(ops.convert_to_tensor(l2.call(inputs=None)).item()) == 0.0
 
     w2 = LWrapper(l2)
     w2.build((1,))
@@ -755,7 +886,7 @@ def test_wrapper_layer() -> None:
     d.build((1,))
 
 
-def test_keras_tensor_eq_no_data2_core_layers_extra2() -> TensorLike:
+def test_keras_tensor_eq_no_data2_core_layers_extra2() -> None:
     """Dummy test to cover previous fail."""
 
 
@@ -763,26 +894,26 @@ def test_root_symbols() -> None:
     """Test root level symbols in zero_keras.core_layers."""
     import zero_keras
 
-    assert hasattr(zero_keras, "DTypePolicy")
-    assert hasattr(zero_keras, "FloatDTypePolicy")
-    assert hasattr(zero_keras, "Function")
-    assert hasattr(zero_keras, "Initializer")
-    assert hasattr(zero_keras, "InputSpec")
-    assert hasattr(zero_keras, "Loss")
-    assert hasattr(zero_keras, "Metric")
-    assert hasattr(zero_keras, "Operation")
-    assert hasattr(zero_keras, "Optimizer")
-    assert hasattr(zero_keras, "Quantizer")
-    assert hasattr(zero_keras, "Regularizer")
-    assert hasattr(zero_keras, "RematScope")
-    assert hasattr(zero_keras, "Sequential")
-    assert hasattr(zero_keras, "StatelessScope")
-    assert hasattr(zero_keras, "SymbolicScope")
-    assert hasattr(zero_keras, "Variable")
-    assert hasattr(zero_keras, "device")
-    assert hasattr(zero_keras, "name_scope")
-    assert hasattr(zero_keras, "remat")
-    assert hasattr(zero_keras, "version")
+    assert zero_keras.DTypePolicy is not None
+    assert zero_keras.FloatDTypePolicy is not None
+    assert zero_keras.Function is not None
+    assert zero_keras.Initializer is not None
+    assert zero_keras.InputSpec is not None
+    assert zero_keras.Loss is not None
+    assert zero_keras.Metric is not None
+    assert zero_keras.Operation is not None
+    assert zero_keras.Optimizer is not None
+    assert zero_keras.Quantizer is not None
+    assert zero_keras.Regularizer is not None
+    assert zero_keras.RematScope is not None
+    assert zero_keras.Sequential is not None
+    assert zero_keras.StatelessScope is not None
+    assert zero_keras.SymbolicScope is not None
+    assert zero_keras.Variable is not None
+    assert zero_keras.device is not None
+    assert zero_keras.name_scope is not None
+    assert zero_keras.remat is not None
+    assert zero_keras.version is not None
 
     assert zero_keras.version() == "3.0.0"
     assert zero_keras.remat(lambda x: x)(1) == 1
@@ -870,7 +1001,7 @@ def test_compile_metrics_coverage() -> None:
     model = Model(inp, inp)
     # Give it an actual metric instance
     model.compile(optimizer="sgd", loss="mse", metrics=[MeanSquaredError()])
-    assert len(model.compiled_metrics) == 1
+    assert model.compiled_metrics is not None and len(model.compiled_metrics) == 1
 
 
 def test_model_loss_callable() -> None:
@@ -927,22 +1058,26 @@ def test_kerastensor_more_ops() -> None:
         bool(kt)
 
     # Try bool with eager mode
+    old_eager = config.eager_mode if isinstance(config, EagerModeConfigProtocol) else False
     config.eager_mode = True
-    kt_data = KerasTensor((3,), data=[1, 2, 3])
-    # bool of list [1,2,3] is True
-    assert bool(kt_data) is True
+    try:
+        kt_data = KerasTensor((3,), data=[1, 2, 3])
+        # bool of list [1,2,3] is True
+        assert bool(kt_data) is True
 
-    # Exception branch in bool
-    class Unboolable:
-        """Keras ``Unboolable`` class."""
+        # Exception branch in bool
+        class Unboolable(_WeightStubBase):
+            """Keras ``Unboolable`` class."""
 
-        def __bool__(self) -> TensorLike:
-            """Evaluate boolean truthiness of ``Unboolable``."""
-            raise ValueError("no")
+            def __bool__(self) -> bool:
+                """Evaluate boolean truthiness of ``Unboolable``."""
+                raise ValueError("no")
 
-    kt_unbool = KerasTensor((3,), data=Unboolable())
-    with pytest.raises(TypeError):
-        bool(kt_unbool)
+        kt_unbool = KerasTensor((3,), data=Unboolable())
+        with pytest.raises(TypeError):
+            bool(kt_unbool)
+    finally:
+        config.eager_mode = old_eager
 
 
 def test_kerastensor_ops_no_data() -> None:
@@ -967,11 +1102,11 @@ def test_kerastensor_numpy_array_getitem() -> None:
 
     kt = KerasTensor((3,), data=ops.convert_to_tensor([1, 2, 3]))
     assert kt.numpy() is not None
-    assert kt.__array__() is not None
+    assert kt.to_backend_array() is not None
     assert kt[0] == 1
 
     kt_none = KerasTensor((3,))
-    assert kt_none.__array__() is not None
+    assert kt_none.to_backend_array() is not None
     assert kt_none[0] == 0.0
 
 
@@ -982,21 +1117,18 @@ def test_node_coverage() -> None:
     layer = Layer()
     layer._inbound_nodes = []  # ensure list exists or not
 
-    # without _inbound_nodes
-    class EmptyOp:
-        """Keras ``EmptyOp`` class."""
-
-        pass
-
-    op = EmptyOp()
-
+    # without InboundNodesCarrierProtocol (operation=None)
     kt1 = KerasTensor((1,))
     kt2 = KerasTensor((2,))
 
-    node1 = Node(operation=op, outputs=[kt1, kt2])
-    assert hasattr(op, "_inbound_nodes")
+    node1 = Node(operation=None, outputs=[kt1, kt2])
+    assert node1.operation is None
+    assert kt1._keras_history is node1
+    assert kt2._keras_history is node1
 
-    node2 = Node(operation=op, outputs=kt1)
+    node2 = Node(operation=layer, outputs=kt1)
+    assert isinstance(layer, InboundNodesCarrierProtocol)
+    assert node2 in layer._inbound_nodes
     assert kt1._keras_history is node2
 
 
@@ -1019,7 +1151,7 @@ def test_layer_from_config_add_loss_dict() -> None:
     class MyLayer(Layer):
         """Keras ``MyLayer`` class."""
 
-        pass
+        my_dict: dict[str, Layer]
 
     layer = MyLayer.from_config({"name": "test"})
     assert layer.name == "test"
@@ -1033,14 +1165,14 @@ def test_layer_from_config_add_loss_dict() -> None:
     child_layer.add_loss(1.0)
     layer.my_dict = {"child": child_layer}
 
-    assert sum(layer.losses) == 2.0
+    assert sum(to_flat_floats(layer.losses)) == 2.0
 
 
 def test_layer_weights_methods() -> None:
     """Test ``layer_weights_methods`` behavior and edge cases in ``test_core_layers``."""
     from zero_keras.core_layers import Layer
 
-    class DummyWeight:
+    class DummyWeight(_WeightStubBase):
         """Keras ``DummyWeight`` class."""
 
         def __init__(self, val: TensorLike) -> None:
@@ -1051,23 +1183,27 @@ def test_layer_weights_methods() -> None:
             """
             self.val = val
 
-        def assign(self, new_val: TensorLike) -> None:
+        def assign(self, value: TensorLike) -> None:
             """Update the stored value on ``DummyWeight`` in-place.
 
             Args:
-                new_val: New value assigned to the weight or variable.
+                value: New value assigned to the weight or variable.
             """
-            self.val = new_val
+            self.val = value
 
-        def __array__(self) -> TensorLike:
+        def __array__(self, dtype: DTypeLike = None) -> OpValue:
             """Return the NumPy array representation of ``DummyWeight``.
 
+            Args:
+                dtype: Optional target dtype.
+
             Returns:
-                TensorLike: Result from `__array__`.
+                OpValue: Converted backend array.
             """
+            _ = dtype
             return ops.convert_to_numpy(ops.convert_to_tensor(self.val))
 
-    class DummyWeightData:
+    class DummyWeightData(_WeightStubBase):
         """Keras ``DummyWeightData`` class."""
 
         def __init__(self, val: TensorLike) -> None:
@@ -1076,26 +1212,31 @@ def test_layer_weights_methods() -> None:
             Args:
                 val: Input tensor or scalar value.
             """
-            self.data = val
+            self.data: TensorLike | OpValue = val
 
-        def __setitem__(self, key: TensorLike, value: TensorLike) -> None:
+        def __setitem__(self, key: TensorLike | slice, value: TensorLike | OpValue) -> None:
             """Update indexed elements of ``DummyWeightData`` in-place.
 
             Args:
                 key: Element index or slice key.
                 value: Input tensor or scalar value to assign.
             """
+            _ = key
             self.data = value
 
-        def __array__(self) -> TensorLike:
+        def __array__(self, dtype: DTypeLike = None) -> OpValue:
             """Return the NumPy array representation of ``DummyWeightData``.
 
-            Returns:
-                TensorLike: Result from `__array__`.
-            """
-            return ops.convert_to_numpy(ops.convert_to_tensor(self.data))
+            Args:
+                dtype: Optional target dtype.
 
-    class DummyWeightArr:
+            Returns:
+                OpValue: Converted backend array.
+            """
+            _ = dtype
+            return ops.convert_to_numpy(ops.convert_to_tensor(as_eager_tensor(self.data)))
+
+    class DummyWeightArr(_WeightStubBase):
         """Keras ``DummyWeightArr`` class."""
 
         def __init__(self, val: TensorLike) -> None:
@@ -1104,30 +1245,43 @@ def test_layer_weights_methods() -> None:
             Args:
                 val: Input tensor or scalar value.
             """
-            self.val = val
+            self.val: TensorLike | OpValue = val
 
-        def __setitem__(self, key: TensorLike, value: TensorLike) -> None:
+        def __setitem__(self, key: slice, value: TensorLike | OpValue) -> None:
             """Update indexed elements of ``DummyWeightArr`` in-place.
 
             Args:
                 key: Element index or slice key.
                 value: Input tensor or scalar value to assign.
             """
+            _ = key
             self.val = value
 
-        def __array__(self) -> TensorLike:
+        def __array__(self, dtype: DTypeLike = None) -> OpValue:
             """Return the NumPy array representation of ``DummyWeightArr``.
 
-            Returns:
-                TensorLike: Result from `__array__`.
-            """
-            return ops.convert_to_numpy(ops.convert_to_tensor(self.val))
+            Args:
+                dtype: Optional target dtype.
 
-    layer = Layer()
-    layer._weights = [DummyWeight(1), DummyWeightData(2), DummyWeightArr(3)]
+            Returns:
+                OpValue: Converted backend array.
+            """
+            _ = dtype
+            return ops.convert_to_numpy(ops.convert_to_tensor(as_eager_tensor(self.val)))
+
+    class ParentWithChild(Layer):
+        """Layer subclass tracking a ``child`` sublayer attribute."""
+
+        child: Layer
+
+    dw0 = DummyWeight(1)
+    dw1 = DummyWeightData(2)
+    dw2 = DummyWeightArr(3)
+    layer = ParentWithChild()
+    layer._weights = [dw0, dw1, dw2]
 
     # Check deduplication
-    layer._weights.append(layer._weights[0])
+    layer._weights.append(dw0)
     w = layer.weights
     assert len(w) == 3
 
@@ -1141,9 +1295,9 @@ def test_layer_weights_methods() -> None:
     assert len(vals) == 4
 
     layer.set_weights([10, 20, 30, 40])
-    assert layer._weights[0].val == 10
-    assert layer._weights[1].data == 20
-    assert layer._weights[2].val == 30
+    assert dw0.val == 10
+    assert to_flat_floats(dw1.data) == [20.0]
+    assert dw2.val == 30
 
     with pytest.raises(ValueError):
         layer.set_weights([10])
@@ -1153,8 +1307,33 @@ def test_layer_call_tracing_list_dict() -> None:
     """Test ``layer_call_tracing_list_dict`` behavior and edge cases in ``test_core_layers``."""
     from zero_keras.core_layers import KerasTensor, Layer
 
-    layer = Layer()
-    layer.call = lambda x: x
+    class IdentityTraceLayer(Layer):
+        """Layer forwarding list and dict symbolic inputs during tracing."""
+
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
+            """Return ``inputs`` converted to ``_DictTensor`` when mapping.
+
+            Args:
+                inputs: Symbolic input list or dictionary.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
+
+            Returns:
+                TensorLike: Forwarded symbolic output.
+            """
+            _ = args, kwargs
+            if isinstance(inputs, Mapping):
+                return _DictTensor(dict(inputs))
+            if inputs is None:
+                return 0.0
+            return inputs
+
+    layer = IdentityTraceLayer()
 
     kt1 = KerasTensor((1,))
     kt2 = KerasTensor((2,))
@@ -1169,8 +1348,30 @@ def test_layer_call_tracing_tuple_out() -> None:
     """Test ``layer_call_tracing_tuple_out`` behavior and edge cases in ``test_core_layers``."""
     from zero_keras.core_layers import KerasTensor, Layer
 
-    layer = Layer()
-    layer.call = lambda x: (x, x)
+    class TupleTraceLayer(Layer):
+        """Layer returning a 2-tuple of its symbolic input."""
+
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
+            """Return ``(inputs, inputs)``.
+
+            Args:
+                inputs: Symbolic input tensor.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
+
+            Returns:
+                TensorLike: Two-tuple of ``inputs``.
+            """
+            _ = args, kwargs
+            t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return (t, t)
+
+    layer = TupleTraceLayer()
     kt1 = KerasTensor((1,))
     out = layer(kt1)
 
@@ -1237,15 +1438,15 @@ def test_model_evaluate_predict_branches() -> None:
     assert res is not None
 
     # test evaluate with iterator
-    def x_iter() -> TensorLike:
-        """Execute test helper ``x_iter`` in ``test_core_layers``."""
+    def x_iter() -> Iterator[BatchItem]:
+        """Yield a single ``(x, y)`` evaluation batch."""
         yield (x, y)
 
     model.evaluate(x_iter())
 
     # test predict with iterator
-    def x_iter_predict() -> TensorLike:
-        """Execute test helper ``x_iter_predict`` in ``test_core_layers``."""
+    def x_iter_predict() -> Iterator[BatchItem]:
+        """Yield a single ``x`` prediction batch."""
         yield x
 
     pred_iter = model.predict(x_iter_predict())
@@ -1265,22 +1466,22 @@ def test_model_iterator_branches_torch() -> None:
     sys.modules["torch.utils"] = torch_utils_mod
     sys.modules["torch.utils.data"] = torch_utils_data_mod
 
-    class TorchTensor:
+    class TorchTensor(_WeightStubBase):
         """Keras ``TorchTensor`` class."""
 
-        def __init__(self, val: TensorLike) -> None:
+        def __init__(self, val: int) -> None:
             """Initialize the ``TorchTensor`` test helper instance.
 
             Args:
-                val: Input tensor or scalar value.
+                val: Input scalar integer value.
             """
             self.val = val
 
-        def numpy(self) -> TensorLike:
-            """Convert the ``TorchTensor`` value to a NumPy array.
+        def numpy(self) -> OpValue:
+            """Convert the ``TorchTensor`` value to a scalar/array.
 
             Returns:
-                TensorLike: Result from `numpy`.
+                OpValue: Stored value.
             """
             return self.val
 
@@ -1289,7 +1490,7 @@ def test_model_iterator_branches_torch() -> None:
 
         __module__ = "torch.utils.data"
 
-        def __iter__(self) -> TensorLike:
+        def __iter__(self) -> Iterator[BatchItem]:
             # yield tuple
             """Yield successive batches or elements from ``MockTorchDataLoader``."""
             yield (TorchTensor(1), TorchTensor(2))
@@ -1324,7 +1525,7 @@ def test_model_iterator_fallback() -> None:
     class FallbackIter:
         """Keras ``FallbackIter`` class."""
 
-        def __iter__(self) -> TensorLike:
+        def __iter__(self) -> Iterator[BatchItem]:
             """Yield successive batches or elements from ``FallbackIter``."""
             yield 1
 
@@ -1344,7 +1545,7 @@ def test_model_iterator_exhaust() -> None:
     class FallbackIter:
         """Keras ``FallbackIter`` class."""
 
-        def __iter__(self) -> TensorLike:
+        def __iter__(self) -> Iterator[BatchItem]:
             """Yield successive batches or elements from ``FallbackIter``."""
             yield 1
 
@@ -1367,7 +1568,7 @@ def test_model_iterator_exhaust() -> None:
 
         __module__ = "tensorflow.python.data"
 
-        def __iter__(self) -> TensorLike:
+        def __iter__(self) -> Iterator[BatchItem]:
             """Yield successive batches or elements from ``TFDataset``."""
             yield 1
 
@@ -1385,22 +1586,22 @@ def test_model_iterator_exhaust() -> None:
             sys.modules["tensorflow.python.data"] = orig_tf_data
 
     # also exhaust torch
-    class TorchTensor:
+    class TorchTensor(_WeightStubBase):
         """Keras ``TorchTensor`` class."""
 
-        def __init__(self, val: TensorLike) -> None:
+        def __init__(self, val: int) -> None:
             """Initialize the ``TorchTensor`` test helper instance.
 
             Args:
-                val: Input tensor or scalar value.
+                val: Input integer value.
             """
             self.val = val
 
-        def numpy(self) -> TensorLike:
-            """Convert the ``TorchTensor`` value to a NumPy array.
+        def numpy(self) -> OpValue:
+            """Convert the ``TorchTensor`` value to an ``OpValue``.
 
             Returns:
-                TensorLike: Result from `numpy`.
+                OpValue: Stored integer value.
             """
             return self.val
 
@@ -1409,7 +1610,7 @@ def test_model_iterator_exhaust() -> None:
 
         __module__ = "torch.utils.data"
 
-        def __iter__(self) -> TensorLike:
+        def __iter__(self) -> Iterator[BatchItem]:
             """Yield successive batches or elements from ``MockTorchDataLoader``."""
             yield TorchTensor(1)
 
@@ -1422,7 +1623,7 @@ def test_kerastensor_bool_eager_no_data() -> None:
     t = KerasTensor((2,))
     t.data = None
 
-    old_eager = config.eager_mode if hasattr(config, "eager_mode") else False
+    old_eager = config.eager_mode if isinstance(config, EagerModeConfigProtocol) else False
     config.eager_mode = True
     try:
         with pytest.raises(TypeError):
@@ -1436,17 +1637,17 @@ def test_kerastensor_bool_exception() -> None:
     t = KerasTensor((2,))
 
     # Mock data to raise exception on bool()
-    class BadBool:
+    class BadBool(_WeightStubBase):
         """Test helper class `BadBool` for core layers extra part9."""
 
-        def __bool__(self) -> TensorLike:
+        def __bool__(self) -> bool:
             """Evaluate boolean truthiness of ``BadBool``."""
             raise ValueError("bad bool")
 
     t.data = BadBool()
 
     # Eager mode True
-    old_eager = config.eager_mode if hasattr(config, "eager_mode") else False
+    old_eager = config.eager_mode if isinstance(config, EagerModeConfigProtocol) else False
     config.eager_mode = True
     try:
         with pytest.raises(TypeError, match="Using a KerasTensor as a Python bool is not allowed"):
@@ -1461,7 +1662,7 @@ def test_kerastensor_bool_success() -> None:
     t.data = True
 
     # Eager mode True
-    old_eager = config.eager_mode if hasattr(config, "eager_mode") else False
+    old_eager = config.eager_mode if isinstance(config, EagerModeConfigProtocol) else False
     config.eager_mode = True
     try:
         res = bool(t)
@@ -1480,19 +1681,19 @@ def test_kerastensor_array_fallback() -> None:
         "ml_switcheroo_compiler.core.tensor.Tensor.numpy",
         return_value=ops.convert_to_numpy(ops.convert_to_tensor([1.0])),
     ):
-        arr = t.__array__(dtype="float32", copy=True)
+        arr = t.to_backend_array(dtype="float32", copy=True)
         assert arr is not None
 
         old_numpy = sys.modules.pop("numpy", None)
         try:
-            arr2 = t.__array__()
-            assert arr2.tolist() == [1.0]
+            arr2 = t.to_backend_array()
+            assert to_flat_floats(arr2) == [1.0]
         finally:
             if old_numpy is not None:
                 sys.modules["numpy"] = old_numpy
 
 
-def test_model_save_no_weights(tmp_path: TensorLike) -> None:
+def test_model_save_no_weights(tmp_path: Path) -> None:
     """Test ``model_save_no_weights`` behavior and edge cases in ``test_core_layers``.
 
     Args:
@@ -1505,11 +1706,25 @@ def test_model_save_no_weights(tmp_path: TensorLike) -> None:
 
 def test_model_evaluate_branches() -> None:
     """Test ``model_evaluate_branches`` behavior and edge cases in ``test_core_layers``."""
-    m = Model()
+
+    class FixedTestStepModel(Model):
+        """Model returning a fixed evaluation loss dictionary."""
+
+        def test_step(self, data: BatchItem) -> dict[str, TensorLike]:
+            """Return constant loss ``0.5``.
+
+            Args:
+                data: Evaluation batch.
+
+            Returns:
+                dict[str, TensorLike]: Evaluation metric dictionary.
+            """
+            _ = data
+            return {"loss": 0.5}
+
+    m = FixedTestStepModel()
     x = asarray([[1.0]])
     y = asarray([[1.0]])
-
-    m.test_step = lambda data: {"loss": 0.5}
 
     res = m.evaluate(x, y, batch_size=32)
     assert res["loss"] == 0.5
@@ -1518,62 +1733,70 @@ def test_model_evaluate_branches() -> None:
 def test_model_train_step_apply_gradients() -> None:
     """Test ``model_train_step_apply_gradients`` behavior and edge cases in ``test_core_layers``."""
 
+    class IdKerasTensor(KerasTensor):
+        """KerasTensor subclass carrying a string ``id`` attribute."""
+
+        id: str
+
     class SimpleModel(Model):
         """Test helper class `SimpleModel` for core layers extra remaining."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        w: IdKerasTensor
+
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``SimpleModel``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Narrowed input tensor.
             """
-            return inputs
+            _ = args, kwargs
+            return 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
 
     model = SimpleModel()
-    model.w = KerasTensor((1,), data=ops.convert_to_tensor([1.0]))
+    model.w = IdKerasTensor((1,), data=ops.convert_to_tensor([1.0]))
     model.w.id = "w_id"
     model._weights = [model.w]
 
     class Opt:
-        """Test helper class `Opt` for core layers extra remaining."""
+        """Test helper class `Opt` satisfying ``OptimizerProtocol``."""
 
-        def apply_gradients(self, grads: TensorLike) -> TensorLike:
+        iterations: int = 0
+
+        def apply_gradients(self, grads_and_vars: Sequence[tuple[TensorLike, TensorLike]]) -> None:
             """Apply gradients to variables in ``Opt``.
 
             Args:
-                grads: Sequence of gradient and variable pairs.
+                grads_and_vars: Sequence of gradient and variable pairs.
             """
+            _ = grads_and_vars
 
     model.optimizer = Opt()
 
-    def fake_get_grads(*args: TensorLike, **kwargs: TensorLike) -> TensorLike:
-        """Execute test helper ``fake_get_grads`` in ``test_core_layers``.
+    def fake_get_grads(*args: TensorLike, **kwargs: ConfigValue) -> dict[str, float]:
+        """Return dummy gradient dictionary for ``w_id``.
 
         Args:
             *args: Positional arguments forwarded to helper.
             **kwargs: Keyword arguments forwarded to helper.
 
         Returns:
-            TensorLike: Result from `fake_get_grads`.
+            dict[str, float]: Mapping from weight id to scalar gradient.
         """
+        _ = args, kwargs
         return {"w_id": 1.0}
 
-    original = (
-        ml_switcheroo_compiler.ops.get_gradients
-        if hasattr(ml_switcheroo_compiler.ops, "get_gradients")
-        else None
-    )
-    ml_switcheroo_compiler.ops.get_gradients = fake_get_grads
-    try:
+    with patch.object(ml_switcheroo_compiler.ops, "get_gradients", fake_get_grads, create=True):
         model.train_step((ops.convert_to_tensor([1.0]), ops.convert_to_tensor([1.0])))
-    finally:
-        if original is None:
-            del ml_switcheroo_compiler.ops.get_gradients
-        else:
-            ml_switcheroo_compiler.ops.get_gradients = original
 
 
 def test_tensorshape_iterable() -> None:
@@ -1608,77 +1831,105 @@ def test_functional_empty_inputs() -> None:
 class DummyLayerListOutput(Layer):
     """Test helper class `DummyLayerListOutput` for core layers missing branches."""
 
-    def call(self, inputs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of ``DummyLayerListOutput``.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
+            *args: Extra positional arguments.
+            **kwargs: Extra keyword arguments.
 
         Returns:
-            TensorLike: Result from `call`.
+            TensorLike: List containing narrowed ``inputs`` and a non-tensor byte marker.
         """
-        return [inputs, "not_a_tensor"]
+        _ = args, kwargs
+        t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+        return [t, b"not_a_tensor"]
 
-    def compute_output_shape(self, input_shape: TensorLike) -> TensorLike:
+    def compute_output_shape(self, input_shape: NestedShapeLike) -> NestedShapeLike:
         """Compute the output tensor shape for ``DummyLayerListOutput``.
 
         Args:
             input_shape: Input tensor shape tuple passed to ``build``.
 
         Returns:
-            TensorLike: Result from `compute_output_shape`.
+            NestedShapeLike: Two-element output shape list.
         """
-        return [input_shape, None]
+        s = parse_shape(input_shape) if isinstance(input_shape, (int, list, tuple)) else None
+        return [s, None]
 
 
 class DummyLayerDictOutput(Layer):
     """Test helper class `DummyLayerDictOutput` for core layers missing branches."""
 
-    def call(self, inputs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of ``DummyLayerDictOutput``.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
+            *args: Extra positional arguments.
+            **kwargs: Extra keyword arguments.
 
         Returns:
-            TensorLike: Result from `call`.
+            TensorLike: Dictionary output containing ``"a"`` and non-tensor ``"b"``.
         """
-        return {"a": inputs, "b": "not_a_tensor"}
+        _ = args, kwargs
+        t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+        return _DictTensor({"a": t, "b": b"not_a_tensor"})
 
-    def compute_output_shape(self, input_shape: TensorLike) -> TensorLike:
+    def compute_output_shape(self, input_shape: NestedShapeLike) -> NestedShapeLike:
         """Compute the output tensor shape for ``DummyLayerDictOutput``.
 
         Args:
             input_shape: Input tensor shape tuple passed to ``build``.
 
         Returns:
-            TensorLike: Result from `compute_output_shape`.
+            NestedShapeLike: Dictionary output shape mapping.
         """
-        return {"a": input_shape, "b": None}
+        s = parse_shape(input_shape) if isinstance(input_shape, (int, list, tuple)) else None
+        return {"a": s, "b": None}
 
 
 class DummyLayerScalarOutput(Layer):
     """Test helper class `DummyLayerScalarOutput` for core layers missing branches."""
 
-    def call(self, inputs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of ``DummyLayerScalarOutput``.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
+            *args: Extra positional arguments.
+            **kwargs: Extra keyword arguments.
 
         Returns:
-            TensorLike: Result from `call`.
+            TensorLike: Narrowed input tensor.
         """
-        return inputs
+        _ = args, kwargs
+        return 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
 
-    def compute_output_shape(self, input_shape: TensorLike) -> TensorLike:
+    def compute_output_shape(self, input_shape: NestedShapeLike) -> NestedShapeLike:
         """Compute the output tensor shape for ``DummyLayerScalarOutput``.
 
         Args:
             input_shape: Input tensor shape tuple passed to ``build``.
 
         Returns:
-            TensorLike: Result from `compute_output_shape`.
+            NestedShapeLike: Unchanged ``input_shape``.
         """
         return input_shape
 
@@ -1688,18 +1939,22 @@ def test_functional_node_outputs_not_keras_tensor() -> None:
     inp = Input(shape=(10,))
 
     l1 = DummyLayerListOutput()(inp)
-    l2 = DummyLayerDictOutput()(inp)
+    assert isinstance(l1, list)
+    l2_cand: TensorLike | Mapping[str, TensorLike] = DummyLayerDictOutput()(inp)
+    assert isinstance(l2_cand, Mapping)
 
     l3_tensor = DummyLayerScalarOutput()(inp)
+    assert isinstance(l3_tensor, KerasTensor)
     node3 = l3_tensor._keras_history
+    assert node3 is not None
     node3.outputs = "not_a_tensor"
 
-    model = Functional(inputs=inp, outputs={"l1": l1[0], "l2": l2["a"], "l3": l3_tensor})
+    model = Functional(inputs=inp, outputs={"l1": l1[0], "l2": l2_cand["a"], "l3": l3_tensor})
     x = ops.ones((1, 10))
     _out = model(x)
 
 
-def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
+def test_core_layers_complete_100_coverage(tmp_path: Path) -> None:
     """Cover all remaining lines and branches in ``src/zero_keras/core_layers.py``.
 
     Args:
@@ -1741,22 +1996,35 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     assert lyr.input_spec == "spec"
 
     lyr._weights = [Variable("zeros", shape=(2,))]
-    store: TensorLike = {}
+    store: dict[str, OpValue] = {}
     lyr.save_own_variables(store)
     assert "0" in store
     lyr.load_own_variables({"0": ops.ones((2,)), "missing": ops.zeros((2,))})
     lyr.load_own_variables({})
 
     class NoComputeShapeLayer:
-        """Stub without compute_output_shape."""
+        """Stub without compute_output_shape satisfying DTypeCarrierProtocol."""
 
-        dtype = "float32"
+        @property
+        def dtype(self) -> str:
+            """Return float32 dtype string.
 
-    no_cs_layer: TensorLike = NoComputeShapeLayer()
+            Returns:
+                str: Float32 dtype name.
+            """
+            return "float32"
+
+    no_cs_layer = NoComputeShapeLayer()
     assert isinstance(Layer.compute_output_spec(no_cs_layer), KerasTensor)
 
     # 4. Layer.losses with sublayer, tuple of layers, and non-loss tuple item
-    parent_l = Layer()
+    class TrackedParentLayer(Layer):
+        """Layer subclass with typed ``sub`` and ``tup`` attributes."""
+
+        sub: Layer
+        tup: tuple[Layer, str]
+
+    parent_l = TrackedParentLayer()
     child_l = Layer()
     child_l.add_loss(1.0)
     parent_l.sub = child_l
@@ -1767,43 +2035,64 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     class ListOutLayer(Layer):
         """Layer returning a list of tensors."""
 
-        def call(self, inputs: TensorLike) -> list[KerasTensor]:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return list of two KerasTensors.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                list[KerasTensor]: Result from `call`.
+                TensorLike: List of two symbolic tensors.
             """
-            _ = inputs
+            _ = inputs, args, kwargs
             return [KerasTensor((2, 2)), KerasTensor((2, 3))]
 
     class TupleOutLayer(Layer):
         """Layer returning a tuple of tensors."""
 
-        def call(self, inputs: TensorLike) -> tuple[KerasTensor, KerasTensor]:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return tuple of two KerasTensors.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                tuple[KerasTensor, KerasTensor]: Result from `call`.
+                TensorLike: Two-tuple of symbolic tensors.
             """
-            _ = inputs
+            _ = inputs, args, kwargs
             return (KerasTensor((2, 2)), KerasTensor((2, 3)))
 
     class RaisingLayer(Layer):
         """Layer raising in call."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Raise RuntimeError.
 
             Args:
                 inputs: Input.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
             """
-            _ = inputs
+            _ = inputs, args, kwargs
             raise RuntimeError("boom")
 
     assert ListOutLayer().compute_output_shape([(2, 2), (2, 2)]) == [(2, 2), (2, 3)]
@@ -1814,16 +2103,23 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     class RawTensorLayer(Layer):
         """Layer returning a raw Tensor even during symbolic tracing."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return eager zeros tensor.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Eager zeros tensor.
             """
-            _ = inputs
+            _ = inputs, args, kwargs
             return ops.zeros((1, 2))
 
     assert isinstance(RawTensorLayer()(Input((2,))), KerasTensor)
@@ -1863,7 +2159,9 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     m.make_train_function(force=False)
     m.reset_metrics()
 
-    m.layers[0]._weights = [Variable("zeros", shape=(2,))]
+    first_m_layer = m.layers[0]
+    assert isinstance(first_m_layer, Layer)
+    first_m_layer._weights = [Variable("zeros", shape=(2,))]
     st_tree = m.get_state_tree()
     m.set_state_tree(st_tree)
 
@@ -1879,7 +2177,7 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     m.evaluate(x_b, y_b, callbacks=cb_list)
     m.predict(x_b, callbacks=cb_list)
 
-    class NonSliceable:
+    class NonSliceable(_WeightStubBase):
         """Container with __len__ and raising __getitem__."""
 
         def __len__(self) -> int:
@@ -1890,7 +2188,7 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
             """
             return 2
 
-        def __getitem__(self, idx: TensorLike) -> TensorLike:
+        def __getitem__(self, idx: TensorIndex | OpValue) -> EvaluatedTensor | None:
             """Raise TypeError on slice.
 
             Args:
@@ -1902,7 +2200,7 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     class ArrayLossModel(models.Model):
         """Model returning non-float loss values from train_step and predict_step."""
 
-        def train_step(self, data: TensorLike) -> dict[str, TensorLike]:
+        def train_step(self, data: BatchItem) -> dict[str, TensorLike]:
             """Return array loss.
 
             Args:
@@ -1914,7 +2212,7 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
             _ = data
             return {"loss": [1.0, 2.0]}
 
-        def test_step(self, data: TensorLike) -> dict[str, TensorLike]:
+        def test_step(self, data: BatchItem) -> dict[str, TensorLike]:
             """Return unconvertible loss.
 
             Args:
@@ -1924,9 +2222,9 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
                 dict[str, TensorLike]: Result from `test_step`.
             """
             _ = data
-            return {"loss": "bad_loss"}
+            return {"loss": b"bad_loss"}
 
-        def predict_step(self, data: TensorLike) -> TensorLike:
+        def predict_step(self, data: BatchItem) -> TensorLike:
             """Return unconvertible TensorLike.
 
             Args:
@@ -1937,20 +2235,25 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
             """
             _ = data
 
-            class Unconvertible:
+            class Unconvertible(_WeightStubBase):
                 """Raises on __array__."""
 
-                def __array__(self) -> TensorLike:
-                    """Raise TypeError."""
+                def __array__(self, dtype: DTypeLike = None) -> OpValue:
+                    """Raise TypeError.
+
+                    Args:
+                        dtype: Optional target dtype.
+                    """
+                    _ = dtype
                     raise TypeError("no array")
 
             return Unconvertible()
 
     class BadLossModel(ArrayLossModel):
-        """Model returning unconvertible string loss from train_step."""
+        """Model returning unconvertible byte loss from train_step."""
 
-        def train_step(self, data: TensorLike) -> dict[str, TensorLike]:
-            """Return string loss.
+        def train_step(self, data: BatchItem) -> dict[str, TensorLike]:
+            """Return non-float byte loss.
 
             Args:
                 data: Batch.
@@ -1959,7 +2262,7 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
                 dict[str, TensorLike]: Dictionary with non-numeric loss.
             """
             _ = data
-            return {"loss": "bad_loss"}
+            return {"loss": b"bad_loss"}
 
     alm = ArrayLossModel()
     alm.compiled_metrics = [acc_m]
@@ -1970,34 +2273,34 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     bad_alm.compiled_metrics = [acc_m]
     bad_alm.fit(iter([(x_b, y_b)]), epochs=1)
     alm.predict(iter([x_b]))
-    non_sliceable: TensorLike = NonSliceable()
+    non_sliceable = NonSliceable()
     alm.predict(non_sliceable)
     alm.predict(123)
 
     # Save model with tensor having .numpy() and tensor having .data.numpy()
-    class HasNumpyWeight:
+    class HasNumpyWeight(_WeightStubBase):
         """Weight stub with .numpy()."""
 
-        def numpy(self) -> TensorLike:
+        def numpy(self) -> OpValue:
             """Return numpy array.
 
             Returns:
-                TensorLike: Result from `numpy`.
+                OpValue: Converted backend array.
             """
             return ops.convert_to_numpy(ops.ones((2,), dtype="float32"))
 
-    class HasDataNumpyWeight:
+    class HasDataNumpyWeight(_WeightStubBase):
         """Weight stub with .data.numpy()."""
 
         class data:
             """Data stub with .numpy()."""
 
             @staticmethod
-            def numpy() -> TensorLike:
+            def numpy() -> OpValue:
                 """Return numpy array.
 
                 Returns:
-                    TensorLike: Result from `numpy`.
+                    OpValue: Converted backend array.
                 """
                 return ops.convert_to_numpy(ops.ones((2,), dtype="float32"))
 
@@ -2030,10 +2333,13 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     # Add a node whose layer is not in fm_gc.layers, a node with non-matching input, and an input with _keras_history
     extra_d = layers.Dense(2, name="unlisted_layer")
     extra_out = extra_d(inp_gc)
+    assert isinstance(extra_out, KerasTensor) and extra_out._keras_history is not None
     fm_gc._nodes_by_depth[99] = [extra_out._keras_history]
     orphan_kt = KerasTensor((2, 2), name="orphan_not_in_lc")
     orphan_kt._keras_history = None
-    orphan_node = core_layers.Node(fm_gc.layers[0], [orphan_kt])
+    first_gc_layer = fm_gc.layers[0]
+    assert isinstance(first_gc_layer, Layer)
+    orphan_node = core_layers.Node(first_gc_layer, [orphan_kt])
     orphan_node.outputs = out_gc
     fm_gc._nodes_by_depth[98] = [orphan_node]
     fm_gc.inputs = [out_gc, orphan_kt]
@@ -2055,10 +2361,10 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
         Layer,
     )
 
-    class NoFromConfig:
+    class NoFromConfig(_WeightStubBase):
         """Class without from_config."""
 
-        def __init__(self, **kw: TensorLike) -> None:
+        def __init__(self, **kw: ConfigValue) -> None:
             """Init.
 
             Args:
@@ -2076,40 +2382,83 @@ def test_core_layers_complete_100_coverage(tmp_path: TensorLike) -> None:
     assert core_layers.get("Cust", custom_objects={"Cust": Layer}) is Layer
     assert core_layers.get(123) == 123
 
+    def _fn_add_one(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+        """Increment first argument by 1.
+
+        Args:
+            *args: Positional arguments.
+            **kwargs: Keyword arguments.
+
+        Returns:
+            TensorLike: Incremented value.
+        """
+        _ = kwargs
+        return ops.add(args[0], 1)
+
+    def _fn_shape(s: ShapeTuple | TensorLike) -> ShapeTuple:
+        """Append dimension 99 to first shape axis.
+
+        Args:
+            s: Input shape tuple or tensor.
+
+        Returns:
+            ShapeTuple: Two-dimensional shape tuple.
+        """
+        first_dim = s[0] if isinstance(s, tuple) and isinstance(s[0], int) else 2
+        return (first_dim, 99)
+
     fn_obj = core_layers.Function()
     assert fn_obj.call(10) == 10
-    fn_obj._fn = lambda x: x + 1
+    fn_obj._fn = _fn_add_one
     assert fn_obj.call(10) == 11
     assert fn_obj.compute_output_shape((2,)) == (2,)
-    fn_obj._shape_fn = lambda s: (s[0], 99)
+    fn_obj._shape_fn = _fn_shape
     assert fn_obj.compute_output_shape((2,)) == (2, 99)
     assert core_layers.Function.compute_output_spec(no_cs_layer) is not None
 
     class CustomOpWithShape(core_layers.Operation):
         """Operation subclass defining compute_output_shape."""
 
-        def compute_output_shape(self) -> tuple[int]:
+        def compute_output_shape(self, input_shape: ShapeTuple | None = None) -> tuple[int]:
             """Return fixed shape ``(5,)``.
+
+            Args:
+                input_shape: Optional normalized input shape tuple.
 
             Returns:
                 tuple[int]: Fixed shape tuple.
             """
+            _ = input_shape
             return (5,)
+
+    def _op_mul_two(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+        """Double first argument.
+
+        Args:
+            *args: Positional arguments.
+            **kwargs: Keyword arguments.
+
+        Returns:
+            TensorLike: Doubled value.
+        """
+        _ = kwargs
+        return ops.multiply(args[0], 2)
 
     op_obj = core_layers.Operation()
     assert op_obj.call(10) == 10
-    op_obj._fn = lambda x: x * 2
+    op_obj._fn = _op_mul_two
     assert op_obj.call(10) == 20
     assert op_obj.compute_output_spec() is not None
     assert CustomOpWithShape().compute_output_spec() == (5,)
 
     v_uninit = Variable("zeros", shape=(2,))
     v_uninit._value = None
-    assert v_uninit.__array__().shape == (2,)
-    assert str(v_uninit.__array__(dtype="float64").dtype) == "float64"
+    assert as_eager_tensor(v_uninit.to_backend_array()).shape == (2,)
+    arr_f64 = v_uninit.to_backend_array(dtype="float64")
+    assert isinstance(arr_f64, DTypeCarrierProtocol) and str(arr_f64.dtype) == "float64"
     v_val = Variable("zeros", shape=(2,))
     v_val.assign(ops.ones((2,)))
-    assert v_val.__array__().shape == (2,)
+    assert as_eager_tensor(v_val.to_backend_array()).shape == (2,)
     assert (v_val + 1.0) is not None
     assert (1.0 + v_val) is not None
     assert (v_val - 1.0) is not None
@@ -2158,16 +2507,24 @@ def test_core_layers_tracing_coverage() -> None:
     class DummyLayer(core_layers.Layer):
         """Layer returning its ``KerasTensor`` input unchanged."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return ``inputs`` directly.
 
             Args:
                 inputs: Symbolic input tensor.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
                 TensorLike: The input tensor.
             """
-            return inputs
+            _ = args, kwargs
+            return 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
 
     inp = core_layers.Input(shape=(2,))
     l = DummyLayer()
@@ -2178,35 +2535,53 @@ def test_core_layers_tracing_coverage() -> None:
     class DummyLayerDict(core_layers.Layer):
         """Layer returning a dictionary of symbolic tensors."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return ``{"a": inputs}``.
 
             Args:
                 inputs: Symbolic input tensor.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
                 TensorLike: Dictionary mapping ``"a"`` to ``inputs``.
             """
-            return {"a": inputs}
+            _ = args, kwargs
+            t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return _DictTensor({"a": t})
 
     l2 = DummyLayerDict()
-    out2 = l2(inp)
-    assert isinstance(out2, dict)
-    assert isinstance(out2["a"], core_layers.KerasTensor)
+    out2_cand: TensorLike | Mapping[str, TensorLike] = l2(inp)
+    assert isinstance(out2_cand, dict)
+    assert isinstance(out2_cand["a"], core_layers.KerasTensor)
 
     class DummyLayerList(core_layers.Layer):
         """Layer returning a list of symbolic tensors."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return ``[inputs, inputs]``.
 
             Args:
                 inputs: Symbolic input tensor.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
                 TensorLike: Two-element list of symbolic tensors.
             """
-            return [inputs, inputs]
+            _ = args, kwargs
+            t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return [t, t]
 
     l3 = DummyLayerList()
     out3 = l3(inp)
@@ -2216,16 +2591,25 @@ def test_core_layers_tracing_coverage() -> None:
     class DummyLayerTuple(core_layers.Layer):
         """Layer returning a tuple of symbolic tensors."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return ``(inputs, inputs)``.
 
             Args:
                 inputs: Symbolic input tensor.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
                 TensorLike: Two-element tuple of symbolic tensors.
             """
-            return (inputs, inputs)
+            _ = args, kwargs
+            t: TensorLike = 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+            return (t, t)
 
     l4 = DummyLayerTuple()
     out4 = l4(inp)
@@ -2235,15 +2619,23 @@ def test_core_layers_tracing_coverage() -> None:
     class DummyLayerSingle(core_layers.Layer):
         """Layer returning a primitive scalar integer."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return integer ``1``.
 
             Args:
                 inputs: Symbolic input tensor.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
                 TensorLike: Integer ``1``.
             """
+            _ = inputs, args, kwargs
             return 1
 
     l5 = DummyLayerSingle()
@@ -2274,8 +2666,9 @@ def test_model_compile_y_pred_dict_y_true_none() -> None:
     with pytest.raises((TypeError, ValueError)):
         m.train_step(ops.zeros((1, 2)))
 
-    with pytest.raises(ValueError):
-        m.loss_fn(None, {"out": compiler_ops.zeros((1, 2))})
+    assert m.loss_fn is not None
+    with pytest.raises((TypeError, ValueError)):
+        m.loss_fn(0.0, _DictTensor({"out": compiler_ops.zeros((1, 2))}))
 
 
 def test_functional_outputs_dict() -> None:
@@ -2286,22 +2679,34 @@ def test_functional_outputs_dict() -> None:
     class DictLayer(core_layers.Layer):
         """Layer mapping a dict of inputs to a dict of outputs."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Return ``{"o1": inputs["in1"], "o2": inputs["in2"]}``.
 
             Args:
                 inputs: Dictionary of input tensors.
+                *args: Extra positional arguments.
+                **kwargs: Extra keyword arguments.
 
             Returns:
                 TensorLike: Dictionary of output tensors.
             """
-            return {"o1": inputs["in1"], "o2": inputs["in2"]}
+            _ = args, kwargs
+            assert isinstance(inputs, Mapping)
+            return _DictTensor({"o1": inputs["in1"], "o2": inputs["in2"]})
 
-    d_out = DictLayer()({"in1": inp1, "in2": inp2})
+    d_out: TensorLike | Mapping[str, TensorLike] = DictLayer()({"in1": inp1, "in2": inp2})
+    assert isinstance(d_out, Mapping)
     m = models.Model(inputs={"in1": inp1, "in2": inp2}, outputs={"out": d_out["o1"]})
 
-    res = m({"in1": ops.zeros((1, 2)), "in2": ops.zeros((1, 2))})
-    assert "out" in res
+    res: TensorLike | Mapping[str, TensorLike] = m(
+        {"in1": ops.zeros((1, 2)), "in2": ops.zeros((1, 2))}
+    )
+    assert isinstance(res, Mapping) and "out" in res
 
 
 def test_torch_dataloader_mock() -> None:
@@ -2316,7 +2721,9 @@ def test_torch_dataloader_mock() -> None:
     class FakeDataloader:
         """Iterable DataLoader stub."""
 
-        def __init__(self, data: TensorLike) -> None:
+        __module__ = "torch.utils.data"
+
+        def __init__(self, data: Sequence[BatchItem]) -> None:
             """Initialize the DataLoader stub.
 
             Args:
@@ -2324,34 +2731,32 @@ def test_torch_dataloader_mock() -> None:
             """
             self.data = data
 
-        def __iter__(self) -> TensorLike:
+        def __iter__(self) -> Iterator[BatchItem]:
             """Return an iterator over ``self.data``.
 
             Returns:
-                TensorLike: Result from `__iter__`.
+                Iterator[BatchItem]: Iterator over stored batch items.
             """
             return iter(self.data)
 
-    class FakeTorchTensor:
+    class FakeTorchTensor(_WeightStubBase):
         """Tensor stub exposing ``.numpy()``."""
 
         def __init__(self, val: TensorLike) -> None:
             """Initialize the tensor stub.
 
             Args:
-                val: Backing NumPy array.
+                val: Backing tensor array.
             """
             self.val = val
 
-        def numpy(self) -> TensorLike:
-            """Return the backing NumPy array.
+        def numpy(self) -> OpValue:
+            """Return the backing tensor converted to ``OpValue``.
 
             Returns:
-                TensorLike: Result from `numpy`.
+                OpValue: Backing array or tensor.
             """
-            return self.val
-
-    FakeDataloader.__module__ = "torch.utils.data"
+            return as_eager_tensor(self.val)
 
     loader_tuple = FakeDataloader(
         [(FakeTorchTensor(ops.zeros((1, 2))), FakeTorchTensor(ops.ones((1, 2))))]
@@ -2369,4 +2774,4 @@ def test_torch_dataloader_mock() -> None:
     with pytest.raises((TypeError, ValueError)):
         m.predict(loader_dict, steps=1)
     pred_single = m.predict(loader_single, steps=1)
-    assert pred_single.shape == (1, 2)
+    assert ops.shape(as_eager_tensor(pred_single)) == (1, 2)

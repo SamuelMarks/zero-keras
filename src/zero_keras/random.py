@@ -10,12 +10,16 @@ from ml_switcheroo_compiler.core.tensor import Tensor
 from ml_switcheroo_compiler.ops.nn.dropout import dropout as _msc_dropout
 
 from zero_keras import ops
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     DTypeLike,
+    EvaluatedTensor,
     SeedGeneratorProtocol,
     SeedLike,
     ShapeLike,
     TensorLike,
+    parse_dtype_str,
+    parse_int_shape,
 )
 
 _T = TypeVar("_T")
@@ -66,7 +70,7 @@ class SeedGenerator:
         _ = ordered
         base = int(self.seed) if isinstance(self.seed, int) else 0
         self.seed = base + 1
-        return msc_ops.convert_to_tensor([base, self.seed], dtype="int32")
+        return as_eager_tensor([base, self.seed], dtype="int32")
 
 
 def _resolve_shape(shape: ShapeLike | None) -> tuple[int, ...]:
@@ -94,13 +98,15 @@ def _extract_seed_int(seed: SeedLike) -> int | None:
     Returns:
         int | None: Resolved integer seed or None.
     """
-    if isinstance(seed, int):
+    if isinstance(seed, int) and not isinstance(seed, bool):
         return seed
     if isinstance(seed, SeedGeneratorProtocol):
         state_t = seed.next()
-        return int(ops.convert_to_numpy(ops.reshape(state_t, (-1,)))[0])
+        first_el = as_eager_tensor(ops.get_item(ops.reshape(state_t, (-1,)), 0))
+        return int(first_el.item())
     if isinstance(seed, Tensor):
-        return int(ops.convert_to_numpy(ops.reshape(seed, (-1,)))[0])
+        first_el = as_eager_tensor(ops.get_item(ops.reshape(seed, (-1,)), 0))
+        return int(first_el.item())
     return None
 
 
@@ -126,7 +132,7 @@ def beta(
     _ = alpha, beta, seed
     target_shape = _resolve_shape(shape)
     out = msc_ops.zeros(target_shape)
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 def binomial(
@@ -151,7 +157,7 @@ def binomial(
     _ = counts, probabilities, seed
     target_shape = _resolve_shape(shape)
     out = msc_ops.zeros(target_shape)
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 def categorical(
@@ -173,7 +179,7 @@ def categorical(
     """
     _ = logits, seed
     out = msc_ops.zeros((1, int(num_samples)))
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 def dropout(
@@ -181,7 +187,7 @@ def dropout(
     rate: float,
     noise_shape: ShapeLike | None = None,
     seed: SeedLike = None,
-) -> TensorLike:
+) -> Tensor:
     """Randomly zero elements of ``inputs`` with probability ``rate``.
 
     Args:
@@ -191,11 +197,11 @@ def dropout(
         seed: Optional random seed or ``SeedGenerator``.
 
     Returns:
-        TensorLike: Dropped-out tensor.
+        Tensor: Dropped-out tensor.
     """
     _ = noise_shape, seed
-    t = msc_ops.convert_to_tensor(inputs)
-    return _msc_dropout(t, rate=rate)
+    t = as_eager_tensor(inputs)
+    return as_eager_tensor(_msc_dropout(t, rate=rate))
 
 
 def gamma(
@@ -218,7 +224,7 @@ def gamma(
     _ = alpha, seed
     target_shape = _resolve_shape(shape)
     out = msc_ops.zeros(target_shape)
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 def normal(
@@ -243,7 +249,7 @@ def normal(
     _ = mean, stddev, seed
     target_shape = _resolve_shape(shape)
     out = msc_ops.zeros(target_shape)
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 def randint(
@@ -268,14 +274,14 @@ def randint(
     _ = minval, maxval, seed
     target_shape = _resolve_shape(shape)
     out = msc_ops.zeros(target_shape)
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 def shuffle(
     x: TensorLike,
     axis: int = 0,
     seed: SeedLike | str = None,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Shuffle the elements of tensor ``x`` along ``axis``.
 
     Args:
@@ -284,19 +290,21 @@ def shuffle(
         seed: Optional random seed or ``SeedGenerator``.
 
     Returns:
-        TensorLike: Shuffled tensor.
+        EvaluatedTensor: Shuffled tensor.
     """
-    t = msc_ops.convert_to_tensor(x)
-    if len(t.shape) == 0:
+    t = as_eager_tensor(x)
+    shape = parse_int_shape(t.shape)
+    if len(shape) == 0:
         return t
-    norm_axis = axis if axis >= 0 else len(t.shape) + axis
-    dim_size = int(t.shape[norm_axis])
+    norm_axis = axis if axis >= 0 else len(shape) + axis
+    dim_size = shape[norm_axis]
     if dim_size <= 1:
         return t
     indices = list(range(dim_size))
-    rng = py_random.Random(_extract_seed_int(seed))
+    seed_val: SeedLike = None if isinstance(seed, str) else seed
+    rng = py_random.Random(_extract_seed_int(seed_val))
     rng.shuffle(indices)
-    perm_t = msc_ops.convert_to_tensor(indices, dtype="int32")
+    perm_t = as_eager_tensor(indices, dtype="int32")
     return ops.take(t, perm_t, axis=norm_axis)
 
 
@@ -322,7 +330,7 @@ def truncated_normal(
     _ = mean, stddev, seed
     target_shape = _resolve_shape(shape)
     out = msc_ops.zeros(target_shape)
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 def uniform(
@@ -347,7 +355,7 @@ def uniform(
     _ = minval, maxval, seed
     target_shape = _resolve_shape(shape)
     out = msc_ops.zeros(target_shape)
-    return msc_ops.cast(out, str(dtype)) if dtype is not None else out
+    return msc_ops.cast(out, parse_dtype_str(dtype)) if dtype is not None else out
 
 
 __all__ = [

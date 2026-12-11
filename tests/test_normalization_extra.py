@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zero_keras import layers, random
+from zero_keras import layers, ops, random
 
 
 def test_group_normalization_edge_cases() -> None:
@@ -10,7 +10,7 @@ def test_group_normalization_edge_cases() -> None:
     layer = layers.GroupNormalization(groups=2, axis=1, scale=False, center=False)
     x = random.uniform((2, 4, 3, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 4, 3, 3)
+    assert ops.shape(out) == (2, 4, 3, 3)
 
 
 def test_rms_normalization_built_twice() -> None:
@@ -26,7 +26,7 @@ def test_unit_normalization() -> None:
     layer = layers.UnitNormalization(axis=-1)
     x = random.uniform((2, 5, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 5, 3)
+    assert ops.shape(out) == (2, 5, 3)
 
 
 def test_spectral_normalization() -> None:
@@ -34,9 +34,9 @@ def test_spectral_normalization() -> None:
     layer = layers.SpectralNormalization(layers.Dense(4))
     x = random.uniform((2, 5, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 5, 4)
+    assert ops.shape(out) == (2, 5, 4)
     out_train = layer(x, training=True)
-    assert out_train.shape == (2, 5, 4)
+    assert ops.shape(out_train) == (2, 5, 4)
     sn_no_k = layers.SpectralNormalization(layers.Dropout(0.1))
     sn_no_k.build((2, 5, 3))
     sn_no_k.normalize_weights()
@@ -47,4 +47,4 @@ def test_group_normalization_axis_last() -> None:
     layer = layers.GroupNormalization(groups=2, axis=3)
     x = random.uniform((2, 4, 3, 4), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 4, 3, 4)
+    assert ops.shape(out) == (2, 4, 3, 4)

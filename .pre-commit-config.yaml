@@ -3,21 +3,21 @@ repos:
   hooks:
   - id: ruff-format
     name: Ruff Format
-    entry: ruff format .
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; ruff format .'
     language: system
     types:
     - python
     pass_filenames: false
   - id: ruff-check
     name: Ruff Check (Fix)
-    entry: ruff check --fix .
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; ruff check --fix .'
     language: system
     types:
     - python
     pass_filenames: false
   - id: check-imports
     name: Check Disallowed 3rd-party Imports
-    entry: python3 scripts/check_imports.py
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; python3 scripts/check_imports.py'
     language: system
     types:
     - python
@@ -25,54 +25,61 @@ repos:
     pass_filenames: false
   - id: check-docstrings
     name: Check 100% Docstrings (AST & Args)
-    entry: python3 scripts/check_docstrings.py
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; python3 scripts/check_docstrings.py'
     language: system
     types:
     - python
     pass_filenames: false
   - id: interrogate
     name: Interrogate Docstring Coverage (100%)
-    entry: interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests'
     language: system
     types:
     - python
     pass_filenames: false
   - id: lint-typing
     name: Check Strict Typing Rules (No Any/object/cast/getattr)
-    entry: python3 scripts/lint_typing.py
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; python3 scripts/lint_typing.py'
     language: system
     types:
     - python
     pass_filenames: false
   - id: mypy
     name: Mypy Strict Type Check
-    entry: mypy src tests scripts
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; mypy src tests scripts'
     language: system
     types:
     - python
     pass_filenames: false
   - id: check-compliance
-    name: Check Snapshot API Compliance (ml-ecosystem-snapshots v0.0.5)
-    entry: python3 scripts/check_compliance.py
+    name: Check Snapshot API Compliance (ml-ecosystem-snapshots v0.0.9)
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; python3 scripts/check_compliance.py'
     language: system
     files: ^(TODO_PLAN\.md|SEMANTIC_PLAN\.md|scripts/check_compliance\.py|src/.*\.py)$
     pass_filenames: false
   - id: pytest-coverage
     name: Pytest 100% Line & Branch Coverage
-    entry: pytest --cov=src/zero_keras --cov=scripts --cov-branch --cov-fail-under=100 --cov-report=json
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; pytest --cov=src/zero_keras --cov=scripts --cov-branch --cov-fail-under=100 --cov-report=json'
+    language: system
+    types:
+    - python
+    pass_filenames: false
+  - id: check-function-coverage
+    name: Check 100% AST Function Coverage
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; python3 scripts/check_function_coverage.py coverage.json src/zero_keras scripts'
     language: system
     types:
     - python
     pass_filenames: false
   - id: update-badges
     name: Update Coverage Shields
-    entry: python3 scripts/update_badges.py
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; python3 scripts/update_badges.py'
     language: system
     types:
     - python
     pass_filenames: false
   - id: build
     name: Build Package
-    entry: python3 -m build
+    entry: bash -c 'export PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH"; if command -v uv >/dev/null 2>&1; then uv build; else python3 -m build; fi'
     language: system
     pass_filenames: false

@@ -24,16 +24,6 @@ jobs:
       with:
         python-version: '3.12'
 
-    - name: Download Snapshot Release Assets (v0.0.5)
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        mkdir -p ~/.cache/ml_ecosystem_snapshots/snapshots
-        gh release download v0.0.5 --repo SamuelMarks/ml-ecosystem-snapshots --pattern "*.json" --dir ~/.cache/ml_ecosystem_snapshots/snapshots --clobber
-        if [ -f ~/.cache/ml_ecosystem_snapshots/snapshots/concept_map.json ]; then
-          mv ~/.cache/ml_ecosystem_snapshots/snapshots/concept_map.json ~/.cache/ml_ecosystem_snapshots/concept_map.json
-        fi
-
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip
@@ -65,6 +55,7 @@ jobs:
     - name: Test & Coverage (100% Line, Branch, Function)
       run: |
         pytest --cov=src/zero_keras --cov=scripts --cov-branch --cov-fail-under=100 --cov-report=xml --cov-report=json
+        python scripts/check_function_coverage.py coverage.json src/zero_keras scripts
 
     - name: Update Badges
       run: |

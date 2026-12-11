@@ -1,14 +1,23 @@
 """Inception-ResNet-v2 architecture for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
+from collections.abc import Sequence
 
-from zero_keras import backend
-
-from zero_keras import layers
+from zero_keras import backend, layers, ops
 from zero_keras.applications import imagenet_utils
+from zero_keras.core_layers import NestedTensorLike
+from zero_keras.dtype_policies import DTypePolicy
 from zero_keras.layers import Layer
 from zero_keras.models import Functional
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import (
+    ActivationSpec,
+    ConfigDict,
+    ConfigValue,
+    ShapeCarrierProtocol,
+    TensorLike,
+    parse_int_shape,
+)
 from zero_keras.utils import file_utils, generic_utils, operation_utils
 
 BASE_WEIGHT_URL = (
@@ -20,12 +29,12 @@ def InceptionResNetV2(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classes: int = 1000,
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = "inception_resnet_v2",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the Inception-ResNet v2 architecture.
 
     Reference:
@@ -116,6 +125,7 @@ def InceptionResNetV2(
         weights=weights,
     )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -196,6 +206,7 @@ def InceptionResNetV2(
 
     # Ensure that the model takes into account
     # any potential predecessors of `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -231,11 +242,11 @@ def InceptionResNetV2(
 
 def conv2d_bn(
     x: TensorLike,
-    filters: TensorLike,
-    kernel_size: TensorLike,
-    strides: TensorLike = 1,
-    padding: str | TensorLike = "same",
-    activation: str | TensorLike | None = "relu",
+    filters: int,
+    kernel_size: int | Sequence[int],
+    strides: int | Sequence[int] = 1,
+    padding: str = "same",
+    activation: ActivationSpec = "relu",
     use_bias: bool = False,
     name: str | None = None,
 ) -> TensorLike:
@@ -276,7 +287,11 @@ def conv2d_bn(
 class CustomScaleLayer(Layer):
     """Residual scaling layer that computes ``inputs[0] + inputs[1] * scale``."""
 
-    def __init__(self, scale: float, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        scale: float,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the CustomScaleLayer.
 
         Args:
@@ -286,34 +301,47 @@ class CustomScaleLayer(Layer):
         super().__init__(**kwargs)
         self.scale = scale
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return the serializable configuration of the CustomScaleLayer.
 
         Returns:
-            TensorLike: Configuration dictionary containing ``scale``.
+            ConfigDict: Configuration dictionary containing ``scale``.
         """
         config = super().get_config()
         config.update({"scale": self.scale})
         return config
 
-    def call(self, inputs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Add ``inputs[0]`` and ``inputs[1]`` scaled by ``self.scale``.
 
         Args:
             inputs: Sequence of two tensors ``(shortcut, residual)``.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Scaled residual sum tensor.
         """
-        return inputs[0] + inputs[1] * self.scale
+        _ = args, kwargs
+        pair = (
+            list(inputs)
+            if isinstance(inputs, (list, tuple))
+            else [as_eager_tensor(0.0), as_eager_tensor(0.0)]
+        )
+        return ops.add(pair[0], ops.multiply(pair[1], self.scale))
 
 
 def inception_resnet_block(
     x: TensorLike,
-    scale: TensorLike,
-    block_type: TensorLike,
-    block_idx: TensorLike,
-    activation: str | TensorLike | None = "relu",
+    scale: float,
+    block_type: str,
+    block_idx: int,
+    activation: ActivationSpec = "relu",
 ) -> TensorLike:
     """Adds an Inception-ResNet block.
 
@@ -368,9 +396,12 @@ def inception_resnet_block(
     block_name = f"{block_type}_{block_idx}"
     channel_axis = 1 if backend.image_data_format() == "channels_first" else 3
     mixed = layers.Concatenate(axis=channel_axis, name=f"{block_name}_mixed")(branches)
+    x_channels = (
+        parse_int_shape(x.shape)[channel_axis] if isinstance(x, ShapeCarrierProtocol) else 1
+    )
     up = conv2d_bn(
         mixed,
-        x.shape[channel_axis],
+        x_channels,
         1,
         activation=None,
         use_bias=True,
@@ -396,7 +427,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return imagenet_utils.preprocess_input(x, data_format=data_format, mode="tf")
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for InceptionResNetV2.
 
     Args:

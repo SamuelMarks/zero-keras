@@ -2,18 +2,212 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol, runtime_checkable
+
+import ml_switcheroo_compiler.ops as msc_ops
+from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.ops.configs import ConvConfig
+
 from zero_keras import ops
-from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer
+from zero_keras.activations import ActivationCallable, _to_tensor, _wrap, linear
+from zero_keras.activations import get as get_activation
+from zero_keras.core_layers import (
+    DTypePolicy,
+    KerasTensor,
+    Layer,
+    NestedShapeLike,
+    NestedTensorLike,
+    Variable,
+)
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     ActivationSpec,
+    ConfigValue,
+    ConstraintSpec,
     DataFormatSpec,
+    DTypeLike,
+    EvaluatedTensor,
     InitializerSpec,
+    RegularizerSpec,
+    ShapeLike,
     ShapeTuple,
+    SupportsShapeAndDType,
+    SupportsUnderlyingTensor,
     TensorLike,
+    parse_dtype_str,
+    parse_int_shape,
+    parse_shape,
 )
+
+
+def _as_eval_tensor(inputs: NestedTensorLike | ConfigValue) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike | ConfigValue`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor or configuration value passed to an RNN layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return _to_tensor(
+        inputs
+        if isinstance(
+            inputs,
+            (
+                Tensor,
+                KerasTensor,
+                Variable,
+                SupportsShapeAndDType,
+                SupportsUnderlyingTensor,
+                int,
+                float,
+                bool,
+                complex,
+                bytes,
+            ),
+        )
+        else ([_as_eval_tensor(x) for x in inputs] if isinstance(inputs, (list, tuple)) else None)
+    )
+
+
+def _wrap_optional(x: TensorLike | ConfigValue) -> EvaluatedTensor:
+    """Wrap an optional tensor or backend operation result into an ``EvaluatedTensor``.
+
+    Args:
+        x: Output value from a recurrent operation.
+
+    Returns:
+        EvaluatedTensor: Wrapped ``KerasTensor`` or eager ``Tensor``.
+    """
+    return _wrap(
+        x
+        if isinstance(
+            x,
+            (
+                Tensor,
+                KerasTensor,
+                Variable,
+                SupportsShapeAndDType,
+                int,
+                float,
+                bool,
+                complex,
+                bytes,
+            ),
+        )
+        else 0.0
+    )
+
+
+def _parse_nested_shape(input_shape: NestedShapeLike) -> ShapeTuple:
+    """Normalize ``NestedShapeLike`` into a flat ``ShapeTuple``.
+
+    Args:
+        input_shape: Input shape specification passed to ``build``.
+
+    Returns:
+        ShapeTuple: Normalized tuple of ``int | None`` dimensions.
+    """
+    return (
+        (input_shape,)
+        if isinstance(input_shape, int) and not isinstance(input_shape, bool)
+        else (
+            tuple(
+                d if isinstance(d, int) and not isinstance(d, bool) else None for d in input_shape
+            )
+            if isinstance(input_shape, Sequence) and not isinstance(input_shape, (str, bytes))
+            else ()
+        )
+    )
+
+
+def _resolve_activation(spec: ActivationSpec) -> ActivationCallable | None:
+    """Resolve an ``ActivationSpec`` into a callable activation function.
+
+    Args:
+        spec: Activation identifier string, callable, or ``None``.
+
+    Returns:
+        ActivationCallable | None: Resolved callable activation.
+    """
+    resolved = get_activation(spec)
+    return resolved if callable(resolved) else linear
+
+
+def _run_conv_general_dilated(
+    lhs: EvaluatedTensor,
+    rhs: EvaluatedTensor,
+    config: ConvConfig,
+) -> EvaluatedTensor:
+    """Execute general dilated convolution eagerly with ``ConvConfig`` or symbolically.
+
+    Args:
+        lhs: Input activation tensor.
+        rhs: Filter kernel tensor.
+        config: Convolution dimension numbers, stride, dilation, and padding configuration.
+
+    Returns:
+        EvaluatedTensor: Convolved eager ``Tensor`` or symbolic ``KerasTensor``.
+    """
+    return (
+        ops.conv_general_dilated(lhs, rhs)
+        if isinstance(lhs, KerasTensor) or isinstance(rhs, KerasTensor)
+        else as_eager_tensor(
+            msc_ops.conv_general_dilated(as_eager_tensor(lhs), as_eager_tensor(rhs), config)
+        )
+    )
+
+
+def _invoke_cell_factory(
+    ctor: Callable[..., Layer],
+    args: Sequence[Layer | TensorLike | ConfigValue],
+    kwargs: Mapping[str, ConfigValue | TensorLike | DTypePolicy],
+) -> Layer:
+    """Instantiate an RNN cell class dynamically with ``args`` and ``kwargs``.
+
+    Args:
+        ctor: Cell class constructor callable.
+        args: Positional constructor arguments.
+        kwargs: Keyword constructor arguments.
+
+    Returns:
+        Layer: Instantiated RNN cell layer.
+    """
+    return ctor(*args, **kwargs)
+
+
+def _invoke_rnn_factory(
+    ctor: Callable[..., Layer],
+    args: Sequence[Layer | TensorLike | ConfigValue],
+    kwargs: Mapping[str, ConfigValue | TensorLike | DTypePolicy],
+) -> Layer:
+    """Instantiate an ``RNN`` or sequence ``Layer`` subclass dynamically with ``args`` and ``kwargs``.
+
+    Args:
+        ctor: RNN or sequence layer class constructor callable.
+        args: Positional constructor arguments.
+        kwargs: Keyword constructor arguments.
+
+    Returns:
+        Layer: Instantiated backward sequence layer.
+    """
+    return ctor(*args, **kwargs)
+
+
+@runtime_checkable
+class _HasReturnFlagsProtocol(Protocol):
+    """Protocol for sequence layers exposing ``return_sequences`` and ``return_state``."""
+
+    return_sequences: bool
+    return_state: bool
+
+
+@runtime_checkable
+class _HasGoBackwardsProtocol(Protocol):
+    """Protocol for sequence layers exposing a mutable ``go_backwards`` flag."""
+
+    go_backwards: bool
 
 
 @runtime_checkable
@@ -219,7 +413,7 @@ class RNN(Layer):
         unroll: bool = False,
         zero_output_for_mask: bool = False,
         time_major: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the base RNN layer.
 
@@ -243,9 +437,9 @@ class RNN(Layer):
         self.stateful = bool(stateful)
         self.unroll = bool(unroll)
         self.time_major = bool(time_major)
-        self.states: TensorLike | None = None
+        self.states: tuple[EvaluatedTensor, ...] | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Build the underlying RNN cell for ``input_shape``.
 
         Args:
@@ -253,7 +447,10 @@ class RNN(Layer):
         """
         if self.built:
             return
-        step_input_shape = (input_shape[0],) + tuple(input_shape[2:])
+        parsed = _parse_nested_shape(input_shape)
+        step_input_shape: ShapeTuple = (
+            (parsed[0],) + tuple(parsed[2:]) if len(parsed) >= 2 else parsed
+        )
         self.cell.build(step_input_shape)
         self.built = True
 
@@ -265,21 +462,26 @@ class RNN(Layer):
         """
         if self.states is not None:
             if states is None:
-                from ml_switcheroo_compiler.ops import zeros
-
-                self.states = tuple(zeros(s.shape, dtype=s.dtype) for s in self.states)
+                self.states = tuple(
+                    ops.zeros(parse_int_shape(s.shape), dtype=s.dtype) for s in self.states
+                )
             else:
-                self.states = states
+                self.states = (
+                    tuple(_as_eval_tensor(s) for s in states)
+                    if isinstance(states, (tuple, list))
+                    else (_as_eval_tensor(states),)
+                )
         else:
             self.states = None
 
     def call(
         self,
-        inputs: TensorLike,
-        initial_state: TensorLike | None = None,
-        mask: TensorLike | None = None,
-        training: bool | None = None,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        initial_state: TensorLike | ConfigValue = None,
+        mask: TensorLike | ConfigValue = None,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Execute the recurrent cell across all timesteps of ``inputs``.
 
@@ -288,76 +490,109 @@ class RNN(Layer):
             initial_state: Optional initial state tensor(s).
             mask: Optional boolean timestep mask.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments forwarded to the cell.
 
         Returns:
             TensorLike: Final output or full sequence, optionally accompanied by final state(s).
         """
-        inputs = _to_tensor(inputs)
+        _ = mask, args
+        inputs_t = _as_eval_tensor(inputs)
 
         if initial_state is None:
             if self.stateful and self.states is not None:
-                initial_state = self.states
+                init_states = self.states
             else:
-                batch_size = inputs.shape[1] if self.time_major else inputs.shape[0]
+                in_dims = parse_shape(inputs_t.shape)
+                raw_bs = (
+                    (in_dims[1] if len(in_dims) > 1 else None)
+                    if self.time_major
+                    else (in_dims[0] if len(in_dims) > 0 else None)
+                )
+                batch_size: int = raw_bs if raw_bs is not None else 1
                 if isinstance(self.cell, _HasStateSizeProtocol):
                     state_size = self.cell.state_size
-                    if isinstance(state_size, int):
-                        initial_state = (ops.zeros((batch_size, state_size), dtype=inputs.dtype),)
+                    if isinstance(state_size, int) and not isinstance(state_size, bool):
+                        init_states = (ops.zeros((batch_size, state_size), dtype=inputs_t.dtype),)
                     else:
 
-                        def _get_shape(s: TensorLike) -> ShapeTuple:
-                            """Compute the state shape for a state size descriptor.
+                        def _get_shape(
+                            s: int | ShapeTuple | TensorLike,
+                        ) -> tuple[int, ...]:
+                            """Compute the concrete state shape for a state size descriptor.
 
                             Args:
                                 s: Integer state size or spatial shape tuple.
 
                             Returns:
-                                ShapeTuple: Full batch + state shape tuple.
+                                tuple[int, ...]: Full batch + state shape tuple.
                             """
                             return (
-                                (batch_size,) + tuple(s)
+                                (batch_size,)
+                                + tuple(int(d) if isinstance(d, int) else 1 for d in s)
                                 if isinstance(s, (tuple, list))
-                                else (batch_size, s)
+                                else (batch_size, int(s) if isinstance(s, int) else 1)
                             )
 
-                        initial_state = tuple(
-                            ops.zeros(_get_shape(s), dtype=inputs.dtype) for s in state_size
+                        seq_ss: Sequence[int | ShapeTuple | TensorLike] = (
+                            state_size if isinstance(state_size, (tuple, list)) else (state_size,)
+                        )
+                        init_states = tuple(
+                            ops.zeros(_get_shape(s), dtype=inputs_t.dtype) for s in seq_ss
                         )
                 else:
                     cell_units = self.cell.units if isinstance(self.cell, _HasUnitsProtocol) else 1
-                    initial_state = (ops.zeros((batch_size, cell_units), dtype=inputs.dtype),)
+                    init_states = (ops.zeros((batch_size, cell_units), dtype=inputs_t.dtype),)
                 if self.stateful:
-                    self.states = initial_state
+                    self.states = init_states
+        else:
+            init_states = (
+                tuple(_as_eval_tensor(s) for s in initial_state)
+                if isinstance(initial_state, (tuple, list))
+                else (_as_eval_tensor(initial_state),)
+            )
 
-        if not isinstance(initial_state, (tuple, list)):
-            initial_state = (initial_state,)
-
-        def cell_fn(inputs: TensorLike, state: TensorLike) -> TensorLike:
+        def cell_fn(step_inputs: TensorLike, state: TensorLike) -> TensorLike:
             """Invoke ``self.cell`` on a single timestep slice.
 
             Args:
-                inputs: Single-timestep input tensor.
+                step_inputs: Single-timestep input tensor.
                 state: Current cell state tensor(s).
 
             Returns:
                 TensorLike: Tuple of ``(step_output, next_state)``.
             """
-            out, new_state = self.cell(inputs, state, training=training, **kwargs)
-            if not isinstance(new_state, (tuple, list)):
-                new_state = (new_state,)
-            return out, new_state
+            cell_res = self.cell(step_inputs, state, training=training, **kwargs)
+            res_seq: Sequence[TensorLike] = (
+                cell_res if isinstance(cell_res, (tuple, list)) else (cell_res, ())
+            )
+            out_step: TensorLike = res_seq[0] if len(res_seq) > 0 else as_eager_tensor(0.0)
+            raw_ns: TensorLike = res_seq[1] if len(res_seq) > 1 else ()
+            new_state_tuple: tuple[TensorLike, ...] = (
+                tuple(raw_ns) if isinstance(raw_ns, (tuple, list)) else (raw_ns,)
+            )
+            return out_step, new_state_tuple
 
-        outputs, final_state = ops.rnn(
-            inputs,
-            initial_state,
+        rnn_res = ops.rnn(
+            inputs_t,
+            init_states,
             cell_fn,
             time_major=self.time_major,
             go_backwards=self.go_backwards,
         )
+        rnn_seq: Sequence[TensorLike] = (
+            rnn_res if isinstance(rnn_res, (tuple, list)) else (rnn_res, ())
+        )
+        outputs = _as_eval_tensor(rnn_seq[0] if len(rnn_seq) > 0 else 0.0)
+        raw_final: TensorLike = rnn_seq[1] if len(rnn_seq) > 1 else ()
+        final_state: tuple[EvaluatedTensor, ...] = (
+            tuple(_as_eval_tensor(s) for s in raw_final)
+            if isinstance(raw_final, (tuple, list))
+            else (_as_eval_tensor(raw_final),)
+        )
 
         if not self.return_sequences:
-            outputs = outputs[-1] if self.time_major else outputs[:, -1, :]
+            outputs = _as_eval_tensor(outputs[-1] if self.time_major else outputs[:, -1, :])
 
         if self.return_state:
             if len(final_state) == 1:
@@ -445,16 +680,16 @@ class SimpleRNNCell(Layer):
         kernel_initializer: InitializerSpec = "glorot_uniform",
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the SimpleRNNCell.
 
@@ -489,19 +724,17 @@ class SimpleRNNCell(Layer):
         )
         super().__init__(**kwargs)
         self.units = int(units)
-        from zero_keras import activations
-
-        self.activation = activations.get(activation)
+        self.activation = _resolve_activation(activation)
         self.use_bias = bool(use_bias)
         self.state_size = self.units
         self.kernel_initializer = kernel_initializer
         self.recurrent_initializer = recurrent_initializer
         self.bias_initializer = bias_initializer
-        self.kernel: TensorLike | None = None
-        self.recurrent_kernel: TensorLike | None = None
-        self.bias: TensorLike | None = None
+        self.kernel: EvaluatedTensor | None = None
+        self.recurrent_kernel: EvaluatedTensor | None = None
+        self.bias: EvaluatedTensor | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel``, ``recurrent_kernel``, and optional ``bias`` weights.
 
         Args:
@@ -509,7 +742,8 @@ class SimpleRNNCell(Layer):
         """
         if self.built:
             return
-        input_dim = input_shape[-1]
+        parsed = _parse_nested_shape(input_shape)
+        input_dim = parsed[-1] if len(parsed) > 0 else None
         if self.kernel is None:
             self.kernel = self.add_weight(
                 shape=(input_dim, self.units),
@@ -530,10 +764,11 @@ class SimpleRNNCell(Layer):
 
     def call(
         self,
-        inputs: TensorLike,
-        states: TensorLike,
-        training: bool | None = None,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        states: Sequence[TensorLike] | TensorLike | ConfigValue = (),
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> tuple[TensorLike, TensorLike]:
         """Compute one timestep of SimpleRNN: ``h_t = activation(x_t W + h_{t-1} U + b)``.
 
@@ -541,27 +776,31 @@ class SimpleRNNCell(Layer):
             inputs: Single-timestep input tensor of shape ``(batch, features)``.
             states: Previous hidden state tensor or sequence ``[h_{t-1}]``.
             training: Whether the cell is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             tuple[TensorLike, TensorLike]: Output tensor and new hidden state tensor.
         """
+        _ = training, args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
         if not self.built:
-            self.build(inputs.shape)
+            self.build(parse_shape(inputs_t.shape))
 
         prev_output = (
-            _to_tensor(states[0]) if isinstance(states, (tuple, list)) else _to_tensor(states)
+            _as_eval_tensor(states[0] if len(states) > 0 else 0.0)
+            if isinstance(states, (tuple, list))
+            else _as_eval_tensor(states)
         )
 
-        h = ops.dot(inputs, _to_tensor(self.kernel))
+        h = ops.dot(inputs_t, _to_tensor(self.kernel))
         h = ops.add(h, ops.dot(prev_output, _to_tensor(self.recurrent_kernel)))
         if self.use_bias:
             h = ops.add(h, _to_tensor(self.bias))
 
-        if self.activation is not None:
-            h = self.activation(h)
+        h_out: TensorLike = self.activation(h) if self.activation is not None else h
 
-        return _wrap(h), _wrap(h)
+        return _wrap(h_out), _wrap(h_out)
 
 
 class SimpleRNN(RNN):
@@ -671,13 +910,13 @@ class SimpleRNN(RNN):
         kernel_initializer: InitializerSpec = "glorot_uniform",
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        activity_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        activity_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         return_sequences: bool = False,
@@ -686,7 +925,7 @@ class SimpleRNN(RNN):
         stateful: bool = False,
         unroll: bool = False,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the SimpleRNN layer.
 
@@ -729,6 +968,9 @@ class SimpleRNN(RNN):
             recurrent_dropout,
             seed,
         )
+        kw_copy = dict(kwargs)
+        z_mask = bool(kw_copy.pop("zero_output_for_mask", False))
+        t_major = bool(kw_copy.pop("time_major", False))
         cell = SimpleRNNCell(units, activation=activation, use_bias=use_bias)
         super().__init__(
             cell,
@@ -737,7 +979,9 @@ class SimpleRNN(RNN):
             go_backwards=go_backwards,
             stateful=stateful,
             unroll=unroll,
-            **kwargs,
+            zero_output_for_mask=z_mask,
+            time_major=t_major,
+            **kw_copy,
         )
         self.units = int(units)
 
@@ -827,17 +1071,17 @@ class GRUCell(Layer):
         kernel_initializer: InitializerSpec = "glorot_uniform",
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         reset_after: bool = True,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GRUCell.
 
@@ -877,18 +1121,16 @@ class GRUCell(Layer):
         )
         super().__init__(**kwargs)
         self.units = int(units)
-        from zero_keras import activations
-
-        self.activation = activations.get(activation)
-        self.recurrent_activation = activations.get(recurrent_activation)
+        self.activation = _resolve_activation(activation)
+        self.recurrent_activation = _resolve_activation(recurrent_activation)
         self.use_bias = bool(use_bias)
         self.reset_after = bool(reset_after)
         self.state_size = self.units
-        self.kernel: TensorLike | None = None
-        self.recurrent_kernel: TensorLike | None = None
-        self.bias: TensorLike | None = None
+        self.kernel: EvaluatedTensor | None = None
+        self.recurrent_kernel: EvaluatedTensor | None = None
+        self.bias: EvaluatedTensor | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel``, ``recurrent_kernel``, and optional ``bias`` weights for GRUCell.
 
         Args:
@@ -896,7 +1138,8 @@ class GRUCell(Layer):
         """
         if self.built:
             return
-        input_dim = input_shape[-1]
+        parsed = _parse_nested_shape(input_shape)
+        input_dim = parsed[-1] if len(parsed) > 0 else None
         if self.kernel is None:
             self.kernel = self.add_weight(
                 shape=(input_dim, self.units * 3),
@@ -922,10 +1165,11 @@ class GRUCell(Layer):
 
     def call(
         self,
-        inputs: TensorLike,
-        states: TensorLike,
-        training: bool | None = None,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        states: Sequence[TensorLike] | TensorLike | ConfigValue = (),
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> tuple[TensorLike, TensorLike]:
         """Compute one timestep of Gated Recurrent Unit (GRU).
 
@@ -933,28 +1177,45 @@ class GRUCell(Layer):
             inputs: Single-timestep input tensor of shape ``(batch, features)``.
             states: Previous hidden state tensor or sequence ``[h_{t-1}]``.
             training: Whether the cell is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             tuple[TensorLike, TensorLike]: Output tensor and new hidden state tensor.
         """
+        _ = training, args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        in_dims = parse_shape(inputs_t.shape)
         if not self.built:
-            self.build(inputs.shape)
-        state = states[0] if isinstance(states, (tuple, list)) else states
-        state = (
-            _to_tensor(state)
-            if state is not None
-            else ops.zeros((inputs.shape[0] if inputs.shape else 1, self.units), dtype=self.dtype)
+            self.build(in_dims)
+        raw_state = (
+            (states[0] if len(states) > 0 else None)
+            if isinstance(states, (tuple, list))
+            else states
+        )
+        batch_dim = (in_dims[0] if len(in_dims) > 0 else None) or 1
+        state_t = (
+            _as_eval_tensor(raw_state)
+            if raw_state is not None
+            else ops.zeros((batch_dim, self.units), dtype=self.dtype)
         )
 
-        out, new_state = ops.gru_cell(
-            inputs,
-            state,
+        gru_bias_args: tuple[EvaluatedTensor, ...] = (
+            (_to_tensor(self.bias),) if self.bias is not None else ()
+        )
+        gru_res = ops.gru_cell(
+            inputs_t,
+            state_t,
             _to_tensor(self.kernel),
             _to_tensor(self.recurrent_kernel),
-            _to_tensor(self.bias) if self.bias is not None else None,
+            *gru_bias_args,
         )
-        return _wrap(out), _wrap(new_state)
+        res_seq: Sequence[TensorLike] = (
+            gru_res if isinstance(gru_res, (tuple, list)) else (gru_res, gru_res)
+        )
+        out = res_seq[0] if len(res_seq) > 0 else 0.0
+        new_state = res_seq[1] if len(res_seq) > 1 else out
+        return _wrap_optional(out), _wrap_optional(new_state)
 
 
 class GRU(RNN):
@@ -1107,13 +1368,13 @@ class GRU(RNN):
         kernel_initializer: InitializerSpec = "glorot_uniform",
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        activity_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        activity_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         seed: int | None = None,
@@ -1124,7 +1385,7 @@ class GRU(RNN):
         unroll: bool = False,
         reset_after: bool = True,
         use_cudnn: str | bool = "auto",
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GRU layer.
 
@@ -1171,6 +1432,9 @@ class GRU(RNN):
             seed,
             use_cudnn,
         )
+        kw_copy = dict(kwargs)
+        z_mask = bool(kw_copy.pop("zero_output_for_mask", False))
+        t_major = bool(kw_copy.pop("time_major", False))
         cell = GRUCell(
             units,
             activation=activation,
@@ -1185,7 +1449,9 @@ class GRU(RNN):
             go_backwards=go_backwards,
             stateful=stateful,
             unroll=unroll,
-            **kwargs,
+            zero_output_for_mask=z_mask,
+            time_major=t_major,
+            **kw_copy,
         )
         self.units = int(units)
 
@@ -1278,16 +1544,16 @@ class LSTMCell(Layer):
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
         unit_forget_bias: bool = True,
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the LSTMCell.
 
@@ -1327,18 +1593,16 @@ class LSTMCell(Layer):
         )
         super().__init__(**kwargs)
         self.units = int(units)
-        from zero_keras import activations
-
-        self.activation = activations.get(activation)
-        self.recurrent_activation = activations.get(recurrent_activation)
+        self.activation = _resolve_activation(activation)
+        self.recurrent_activation = _resolve_activation(recurrent_activation)
         self.use_bias = bool(use_bias)
         self.unit_forget_bias = bool(unit_forget_bias)
         self.state_size = (self.units, self.units)
-        self.kernel: TensorLike | None = None
-        self.recurrent_kernel: TensorLike | None = None
-        self.bias: TensorLike | None = None
+        self.kernel: EvaluatedTensor | None = None
+        self.recurrent_kernel: EvaluatedTensor | None = None
+        self.bias: EvaluatedTensor | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel``, ``recurrent_kernel``, and optional ``bias`` weights for LSTMCell.
 
         Args:
@@ -1346,7 +1610,8 @@ class LSTMCell(Layer):
         """
         if self.built:
             return
-        input_dim = input_shape[-1]
+        parsed = _parse_nested_shape(input_shape)
+        input_dim = parsed[-1] if len(parsed) > 0 else None
         if self.kernel is None:
             self.kernel = self.add_weight(
                 shape=(input_dim, self.units * 4),
@@ -1361,7 +1626,7 @@ class LSTMCell(Layer):
             )
         if self.use_bias and self.bias is None:
 
-            def bias_init(shape: ShapeTuple, dtype: str | None = None) -> TensorLike:
+            def bias_init(shape: ShapeLike, dtype: DTypeLike = None) -> Tensor:
                 """Initialize the LSTM bias with ones on the forget-gate slice when ``unit_forget_bias=True``.
 
                 Args:
@@ -1369,24 +1634,26 @@ class LSTMCell(Layer):
                     dtype: Optional data type string.
 
                 Returns:
-                    TensorLike: Initialized bias tensor.
+                    Tensor: Initialized bias tensor.
                 """
-                b = ops.zeros(shape, dtype=dtype)
+                dtype_str = parse_dtype_str(dtype)
+                b = ops.zeros(parse_int_shape(parse_shape(shape)), dtype=dtype_str)
                 if self.unit_forget_bias:
                     b = ops.dynamic_update_slice(
-                        b, ops.ones((self.units,), dtype=dtype), (self.units,)
+                        b, ops.ones((self.units,), dtype=dtype_str), (self.units,)
                     )
-                return b
+                return as_eager_tensor(b)
 
             self.bias = self.add_weight(shape=(self.units * 4,), initializer=bias_init, name="bias")
         self.built = True
 
     def call(
         self,
-        inputs: TensorLike,
-        states: Sequence[TensorLike],
-        training: bool | None = None,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        states: Sequence[TensorLike] | TensorLike | ConfigValue = (),
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> tuple[TensorLike, list[TensorLike]]:
         """Compute one timestep of Long Short-Term Memory (LSTM).
 
@@ -1394,24 +1661,44 @@ class LSTMCell(Layer):
             inputs: Single-timestep input tensor of shape ``(batch, features)``.
             states: Pair of previous hidden and carry state tensors ``[h_{t-1}, c_{t-1}]``.
             training: Whether the cell is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             tuple[TensorLike, list[TensorLike]]: Output tensor and new ``[h_t, c_t]`` state list.
         """
+        _ = training, args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
         if not self.built:
-            self.build(inputs.shape)
+            self.build(parse_shape(inputs_t.shape))
 
-        h, c = _to_tensor(states[0]), _to_tensor(states[1])
+        state_seq: Sequence[TensorLike | ConfigValue] = (
+            states if isinstance(states, (tuple, list)) else (states, states)
+        )
+        h = _as_eval_tensor(state_seq[0] if len(state_seq) > 0 else 0.0)
+        c = _as_eval_tensor(state_seq[1] if len(state_seq) > 1 else h)
 
-        out, new_state = ops.lstm_cell(
-            inputs,
+        lstm_bias_args: tuple[EvaluatedTensor, ...] = (
+            (_to_tensor(self.bias),) if self.bias is not None else ()
+        )
+        lstm_res = ops.lstm_cell(
+            inputs_t,
             (h, c),
             _to_tensor(self.kernel),
             _to_tensor(self.recurrent_kernel),
-            _to_tensor(self.bias) if self.bias is not None else None,
+            *lstm_bias_args,
         )
-        return _wrap(out), [_wrap(s) for s in new_state]
+        res_seq: Sequence[TensorLike] = (
+            lstm_res if isinstance(lstm_res, (tuple, list)) else (lstm_res, (h, c))
+        )
+        out = res_seq[0] if len(res_seq) > 0 else 0.0
+        raw_ns = res_seq[1] if len(res_seq) > 1 else ()
+        if isinstance(raw_ns, (tuple, list)):
+            new_state_list: list[TensorLike] = [_wrap_optional(s) for s in raw_ns]
+        else:
+            ns_t = _as_eval_tensor(raw_ns)
+            new_state_list = [_wrap(ns_t[0]), _wrap(ns_t[1])]
+        return _wrap_optional(out), new_state_list
 
 
 class LSTM(RNN):
@@ -1558,13 +1845,13 @@ class LSTM(RNN):
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
         unit_forget_bias: bool = True,
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        activity_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        activity_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         seed: int | None = None,
@@ -1574,7 +1861,7 @@ class LSTM(RNN):
         stateful: bool = False,
         unroll: bool = False,
         use_cudnn: str | bool = "auto",
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the LSTM layer.
 
@@ -1621,6 +1908,9 @@ class LSTM(RNN):
             seed,
             use_cudnn,
         )
+        kw_copy = dict(kwargs)
+        z_mask = bool(kw_copy.pop("zero_output_for_mask", False))
+        t_major = bool(kw_copy.pop("time_major", False))
         cell = LSTMCell(
             units,
             activation=activation,
@@ -1635,7 +1925,9 @@ class LSTM(RNN):
             go_backwards=go_backwards,
             stateful=stateful,
             unroll=unroll,
-            **kwargs,
+            zero_output_for_mask=z_mask,
+            time_major=t_major,
+            **kw_copy,
         )
         self.units = int(units)
 
@@ -1718,21 +2010,22 @@ class Bidirectional(Layer):
 
     def __init__(
         self,
-        layer: RNN,
+        layer: Layer,
         merge_mode: str | None = "concat",
         weights: Sequence[TensorLike] | TensorLike | None = None,
-        backward_layer: RNN | None = None,
-        **kwargs: TensorLike,
+        backward_layer: Layer | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Bidirectional RNN wrapper.
 
         Args:
-            layer: Forward ``RNN`` layer instance.
+            layer: Forward ``RNN`` or sequence ``Layer`` instance.
             merge_mode: Mode for combining forward and backward outputs (``"concat"``, ``"sum"``, ``"mul"``, ``"ave"``, or ``None``).
             weights: Optional initial weights.
-            backward_layer: Optional explicit backward ``RNN`` layer instance.
+            backward_layer: Optional explicit backward ``RNN`` or sequence ``Layer`` instance.
             **kwargs: Base layer keyword arguments.
         """
+        _ = weights
         super().__init__(**kwargs)
         self.forward_layer = layer
         if backward_layer is None:
@@ -1743,25 +2036,35 @@ class Bidirectional(Layer):
                 config.setdefault("stateful", layer.stateful)
                 config.setdefault("unroll", layer.unroll)
                 config.setdefault("time_major", layer.time_major)
-            args: tuple[TensorLike, ...] = layer.args if isinstance(layer, _HasArgsProtocol) else ()
-            if isinstance(layer, _HasCellProtocol) and isinstance(layer.cell, _HasUnitsProtocol):
-                if type(layer) is RNN:
+            ctor_args: list[Layer | TensorLike | ConfigValue] = (
+                list(layer.args) if isinstance(layer, _HasArgsProtocol) else []
+            )
+            if isinstance(layer, RNN) and type(layer) is RNN:
+                if isinstance(layer.cell, Layer) and isinstance(layer.cell, _HasUnitsProtocol):
                     cell_cfg = dict(layer.cell._kwargs)
-                    cloned_cell = type(layer.cell)(layer.cell.units, **cell_cfg)
-                    args = (cloned_cell,)
-                else:
-                    args = (layer.cell.units,)
+                    cloned_cell = _invoke_cell_factory(
+                        type(layer.cell), (layer.cell.units,), cell_cfg
+                    )
+                    ctor_args = [cloned_cell]
+            elif isinstance(layer, _HasCellProtocol) and isinstance(layer.cell, _HasUnitsProtocol):
+                ctor_args = [layer.cell.units]
             if isinstance(layer, _HasUnitsProtocol):
-                args = (layer.units,)
-            self.backward_layer = type(layer)(*args, **config)
+                ctor_args = [layer.units]
+            self.backward_layer = _invoke_rnn_factory(type(layer), ctor_args, config)
         else:
             self.backward_layer = backward_layer
-        self.backward_layer.go_backwards = True
+        if isinstance(self.backward_layer, _HasGoBackwardsProtocol):
+            self.backward_layer.go_backwards = True
         self.merge_mode = merge_mode
+        if not isinstance(layer, _HasReturnFlagsProtocol):
+            raise AttributeError(
+                f"Layer {type(layer).__name__} passed to Bidirectional must define "
+                "'return_sequences' and 'return_state'."
+            )
         self.return_sequences = layer.return_sequences
         self.return_state = layer.return_state
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Build both forward and backward RNN layers.
 
         Args:
@@ -1775,11 +2078,12 @@ class Bidirectional(Layer):
 
     def call(
         self,
-        inputs: TensorLike,
-        initial_state: TensorLike | None = None,
-        training: bool | None = None,
-        mask: TensorLike | None = None,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        initial_state: TensorLike | ConfigValue = None,
+        training: bool | ConfigValue | TensorLike | None = None,
+        mask: TensorLike | ConfigValue = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Run forward and backward RNN layers on ``inputs`` and merge their outputs.
 
@@ -1788,15 +2092,17 @@ class Bidirectional(Layer):
             initial_state: Optional combined list of forward and backward initial state tensors.
             training: Whether the layer is executing in training mode.
             mask: Optional boolean timestep mask.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments forwarded to the RNN layers.
 
         Returns:
             TensorLike: Merged bidirectional output tensor, optionally with final forward and backward states.
         """
-        if initial_state is not None:
+        _ = args
+        if isinstance(initial_state, (list, tuple)):
             half = len(initial_state) // 2
-            forward_state = initial_state[:half]
-            backward_state = initial_state[half:]
+            forward_state: TensorLike | ConfigValue = list(initial_state[:half])
+            backward_state: TensorLike | ConfigValue = list(initial_state[half:])
         else:
             forward_state = None
             backward_state = None
@@ -1808,33 +2114,53 @@ class Bidirectional(Layer):
             inputs, initial_state=backward_state, training=training, mask=mask, **kwargs
         )
 
+        state_f: list[TensorLike] = []
+        state_b: list[TensorLike] = []
         if self.return_state:
-            out_f, *state_f = y_forward
-            out_b, *state_b = y_backward
+            f_seq: Sequence[TensorLike] = (
+                y_forward if isinstance(y_forward, (list, tuple)) else (y_forward,)
+            )
+            b_seq: Sequence[TensorLike] = (
+                y_backward if isinstance(y_backward, (list, tuple)) else (y_backward,)
+            )
+            out_f = _as_eval_tensor(f_seq[0] if len(f_seq) > 0 else 0.0)
+            state_f = list(f_seq[1:])
+            out_b = _as_eval_tensor(b_seq[0] if len(b_seq) > 0 else 0.0)
+            state_b = list(b_seq[1:])
         else:
-            out_f = y_forward
-            out_b = y_backward
+            out_f = _as_eval_tensor(y_forward)
+            out_b = _as_eval_tensor(y_backward)
 
         if self.return_sequences:
             out_b = ops.reverse(out_b, dims=(1,))
 
         if self.merge_mode == "concat":
-            outputs = ops.concatenate([out_f, out_b], axis=-1)
+            outputs: TensorLike = ops.concatenate([out_f, out_b], axis=-1)
         elif self.merge_mode == "sum":
             outputs = ops.add(out_f, out_b)
         elif self.merge_mode == "ave":
-            outputs = ops.mean(ops.stack([out_f, out_b]), axis=0)
+            outputs = ops.average(ops.stack([out_f, out_b]), axis=0)
         elif self.merge_mode == "mul":
             outputs = ops.multiply(out_f, out_b)
+        elif self.merge_mode is None:
+            outputs = [_wrap(out_f), _wrap(out_b)]
         else:
             outputs = out_f
 
         if self.return_state:
+            if isinstance(outputs, list):
+                return (
+                    *outputs,
+                    *[_wrap(s) for s in state_f],
+                    *[_wrap(s) for s in state_b],
+                )
             return (
                 _wrap(outputs),
                 *[_wrap(s) for s in state_f],
                 *[_wrap(s) for s in state_b],
             )
+        if isinstance(outputs, list):
+            return outputs
         return _wrap(outputs)
 
 
@@ -1866,7 +2192,11 @@ class StackedRNNCells(Layer):
     get_initial_state: TensorLike | None = None
     output_size: int = 0
 
-    def __init__(self, cells: Sequence[Layer], **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        cells: Sequence[Layer],
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the StackedRNNCells wrapper.
 
         Args:
@@ -1877,26 +2207,37 @@ class StackedRNNCells(Layer):
         self.cells = list(cells)
 
     @property
-    def state_size(self) -> tuple[int, ...]:
+    def state_size(self) -> tuple[int | ShapeTuple, ...]:
         """Return the flattened tuple of state sizes across all stacked cells.
 
         Returns:
-            tuple[int, ...]: Flattened state size tuple.
+            tuple[int | ShapeTuple, ...]: Flattened state size tuple.
         """
-        sizes = []
+        sizes: list[int | ShapeTuple] = []
         for c in self.cells:
-            if isinstance(c.state_size, (list, tuple)):
-                sizes.extend(c.state_size)
+            c_ss = (
+                c.state_size
+                if isinstance(c, _HasStateSizeProtocol)
+                else (c.units if isinstance(c, _HasUnitsProtocol) else 1)
+            )
+            if isinstance(c_ss, (list, tuple)):
+                for item in c_ss:
+                    sizes.append(
+                        _parse_nested_shape(item)
+                        if isinstance(item, (list, tuple))
+                        else (int(item) if isinstance(item, int) else 1)
+                    )
             else:
-                sizes.append(c.state_size)
+                sizes.append(int(c_ss) if isinstance(c_ss, int) else 1)
         return tuple(sizes)
 
     def call(
         self,
-        inputs: TensorLike,
-        states: Sequence[TensorLike],
-        training: bool | None = None,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        states: Sequence[TensorLike] | TensorLike | ConfigValue = (),
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> tuple[TensorLike, tuple[TensorLike, ...]]:
         """Execute each stacked cell in sequence for a single timestep.
 
@@ -1904,26 +2245,42 @@ class StackedRNNCells(Layer):
             inputs: Single-timestep input tensor.
             states: Flattened sequence of previous cell states.
             training: Whether the cells are executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments forwarded to each cell.
 
         Returns:
             tuple[TensorLike, tuple[TensorLike, ...]]: Final cell output and flattened next-state tuple.
         """
-        new_states = []
+        _ = args
+        states_seq: Sequence[TensorLike] = [
+            _as_eval_tensor(s) for s in (states if isinstance(states, (list, tuple)) else (states,))
+        ]
+        cur_in: NestedTensorLike = inputs
+        new_states: list[TensorLike] = []
         state_idx = 0
         for cell in self.cells:
-            if isinstance(cell.state_size, (list, tuple)):
-                state = states[state_idx : state_idx + len(cell.state_size)]
-                state_idx += len(cell.state_size)
+            c_ss = (
+                cell.state_size
+                if isinstance(cell, _HasStateSizeProtocol)
+                else (cell.units if isinstance(cell, _HasUnitsProtocol) else 1)
+            )
+            if isinstance(c_ss, (list, tuple)):
+                state_slice = list(states_seq[state_idx : state_idx + len(c_ss)])
+                state_idx += len(c_ss)
             else:
-                state = states[state_idx : state_idx + 1]
+                state_slice = list(states_seq[state_idx : state_idx + 1])
                 state_idx += 1
-            inputs, new_state = cell(inputs, state, training=training, **kwargs)
+            cell_res = cell(cur_in, state_slice, training=training, **kwargs)
+            res_seq: Sequence[TensorLike] = (
+                cell_res if isinstance(cell_res, (list, tuple)) else (cell_res, ())
+            )
+            cur_in = res_seq[0] if len(res_seq) > 0 else cur_in
+            new_state: TensorLike = res_seq[1] if len(res_seq) > 1 else ()
             if isinstance(new_state, (list, tuple)):
                 new_states.extend(new_state)
             else:
                 new_states.append(new_state)
-        return _wrap(inputs), tuple(_wrap(s) for s in new_states)
+        return _wrap(_as_eval_tensor(cur_in)), tuple(_wrap(s) for s in new_states)
 
 
 class ConvLSTM1D(RNN):
@@ -2080,13 +2437,13 @@ class ConvLSTM1D(RNN):
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
         unit_forget_bias: bool = True,
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        activity_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        activity_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         seed: int | None = None,
@@ -2096,7 +2453,7 @@ class ConvLSTM1D(RNN):
         stateful: bool = False,
         *,
         unroll: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ConvLSTM1D layer.
 
@@ -2159,13 +2516,20 @@ class ConvLSTM1D(RNN):
             dropout=dropout,
             recurrent_dropout=recurrent_dropout,
         )
+        _ = data_format
+        kw_copy = dict(kwargs)
+        z_mask = bool(kw_copy.pop("zero_output_for_mask", False))
+        t_major = bool(kw_copy.pop("time_major", False))
         super().__init__(
             cell,
             return_sequences=return_sequences,
             return_state=return_state,
             go_backwards=go_backwards,
             stateful=stateful,
-            **kwargs,
+            unroll=unroll,
+            zero_output_for_mask=z_mask,
+            time_major=t_major,
+            **kw_copy,
         )
 
 
@@ -2323,13 +2687,13 @@ class ConvLSTM2D(RNN):
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
         unit_forget_bias: bool = True,
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        activity_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        activity_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         seed: int | None = None,
@@ -2339,7 +2703,7 @@ class ConvLSTM2D(RNN):
         stateful: bool = False,
         *,
         unroll: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ConvLSTM2D layer.
 
@@ -2402,13 +2766,20 @@ class ConvLSTM2D(RNN):
             dropout=dropout,
             recurrent_dropout=recurrent_dropout,
         )
+        _ = data_format
+        kw_copy = dict(kwargs)
+        z_mask = bool(kw_copy.pop("zero_output_for_mask", False))
+        t_major = bool(kw_copy.pop("time_major", False))
         super().__init__(
             cell,
             return_sequences=return_sequences,
             return_state=return_state,
             go_backwards=go_backwards,
             stateful=stateful,
-            **kwargs,
+            unroll=unroll,
+            zero_output_for_mask=z_mask,
+            time_major=t_major,
+            **kw_copy,
         )
 
 
@@ -2565,13 +2936,13 @@ class ConvLSTM3D(RNN):
         recurrent_initializer: InitializerSpec = "orthogonal",
         bias_initializer: InitializerSpec = "zeros",
         unit_forget_bias: bool = True,
-        kernel_regularizer: TensorLike | None = None,
-        recurrent_regularizer: TensorLike | None = None,
-        bias_regularizer: TensorLike | None = None,
-        activity_regularizer: TensorLike | None = None,
-        kernel_constraint: TensorLike | None = None,
-        recurrent_constraint: TensorLike | None = None,
-        bias_constraint: TensorLike | None = None,
+        kernel_regularizer: RegularizerSpec | TensorLike = None,
+        recurrent_regularizer: RegularizerSpec | TensorLike = None,
+        bias_regularizer: RegularizerSpec | TensorLike = None,
+        activity_regularizer: RegularizerSpec | TensorLike = None,
+        kernel_constraint: ConstraintSpec | TensorLike = None,
+        recurrent_constraint: ConstraintSpec | TensorLike = None,
+        bias_constraint: ConstraintSpec | TensorLike = None,
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
         seed: int | None = None,
@@ -2581,7 +2952,7 @@ class ConvLSTM3D(RNN):
         stateful: bool = False,
         *,
         unroll: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ConvLSTM3D layer.
 
@@ -2644,13 +3015,20 @@ class ConvLSTM3D(RNN):
             dropout=dropout,
             recurrent_dropout=recurrent_dropout,
         )
+        _ = data_format
+        kw_copy = dict(kwargs)
+        z_mask = bool(kw_copy.pop("zero_output_for_mask", False))
+        t_major = bool(kw_copy.pop("time_major", False))
         super().__init__(
             cell,
             return_sequences=return_sequences,
             return_state=return_state,
             go_backwards=go_backwards,
             stateful=stateful,
-            **kwargs,
+            unroll=unroll,
+            zero_output_for_mask=z_mask,
+            time_major=t_major,
+            **kw_copy,
         )
 
 
@@ -2673,7 +3051,7 @@ class ConvLSTMCell(Layer):
         bias_initializer: InitializerSpec = "zeros",
         dropout: float = 0.0,
         recurrent_dropout: float = 0.0,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the ConvLSTMCell.
 
@@ -2717,16 +3095,14 @@ class ConvLSTMCell(Layer):
             self.dilation_rate = tuple(int(d) for d in dilation_rate)
         self.use_bias = bool(use_bias)
 
-        from zero_keras import activations
+        self.activation = _resolve_activation(activation)
+        self.recurrent_activation = _resolve_activation(recurrent_activation)
+        self.state_size: tuple[ShapeTuple, ShapeTuple] | None = None
+        self.kernel: EvaluatedTensor | None = None
+        self.recurrent_kernel: EvaluatedTensor | None = None
+        self.bias: EvaluatedTensor | None = None
 
-        self.activation = activations.get(activation)
-        self.recurrent_activation = activations.get(recurrent_activation)
-        self.state_size: TensorLike | None = None
-        self.kernel: TensorLike | None = None
-        self.recurrent_kernel: TensorLike | None = None
-        self.bias: TensorLike | None = None
-
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel``, ``recurrent_kernel``, and optional ``bias`` weights for ConvLSTMCell.
 
         Args:
@@ -2734,10 +3110,11 @@ class ConvLSTMCell(Layer):
         """
         if self.built:
             return
-        in_channels = input_shape[-1]
+        parsed = _parse_nested_shape(input_shape)
+        in_channels = parsed[-1] if len(parsed) > 0 else None
 
-        kernel_shape = self.kernel_size + (in_channels, self.filters * 4)
-        recurrent_kernel_shape = self.kernel_size + (self.filters, self.filters * 4)
+        kernel_shape: ShapeTuple = self.kernel_size + (in_channels, self.filters * 4)
+        recurrent_kernel_shape: ShapeTuple = self.kernel_size + (self.filters, self.filters * 4)
 
         self.kernel = self.add_weight(
             shape=kernel_shape, initializer=self.kernel_initializer, name="kernel"
@@ -2756,9 +3133,9 @@ class ConvLSTMCell(Layer):
         else:
             self.bias = None
 
-        out_spatial = []
-        for d, k, s, p, d_r in zip(
-            input_shape[1:-1],
+        out_spatial: list[int | None] = []
+        for d, k, s, _p, d_r in zip(
+            parsed[1:-1],
             self.kernel_size,
             self.strides,
             (self.padding,) * self.rank if isinstance(self.padding, str) else self.padding,
@@ -2772,18 +3149,17 @@ class ConvLSTMCell(Layer):
                 out_spatial.append((d + s - 1) // s)
             else:
                 out_spatial.append((d - eff_k) // s + 1)
-        self.state_size = (
-            tuple(out_spatial) + (self.filters,),
-            tuple(out_spatial) + (self.filters,),
-        )
+        state_shape: ShapeTuple = tuple(out_spatial) + (self.filters,)
+        self.state_size = (state_shape, state_shape)
         self.built = True
 
     def call(
         self,
-        inputs: TensorLike,
-        states: Sequence[TensorLike],
-        training: bool | None = None,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        states: Sequence[TensorLike] | TensorLike | ConfigValue = (),
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> tuple[TensorLike, tuple[TensorLike, TensorLike]]:
         """Compute one timestep of Convolutional LSTM.
 
@@ -2791,20 +3167,21 @@ class ConvLSTMCell(Layer):
             inputs: Single-timestep spatial input tensor.
             states: Pair of previous hidden and carry spatial state tensors ``[h_{t-1}, c_{t-1}]``.
             training: Whether the cell is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             tuple[TensorLike, tuple[TensorLike, TensorLike]]: Output tensor and ``(h_t, c_t)`` state tuple.
         """
-        h_tm1, c_tm1 = states
+        _ = args, kwargs
+        state_seq: Sequence[TensorLike | ConfigValue] = (
+            states if isinstance(states, (tuple, list)) else (states, states)
+        )
+        h_tm1 = _as_eval_tensor(state_seq[0] if len(state_seq) > 0 else 0.0)
+        c_tm1 = _as_eval_tensor(state_seq[1] if len(state_seq) > 1 else h_tm1)
+        inputs_t = _as_eval_tensor(inputs)
 
-        inputs = _to_tensor(inputs)
-        h_tm1 = _to_tensor(h_tm1)
-        c_tm1 = _to_tensor(c_tm1)
-
-        from ml_switcheroo_compiler.ops.configs import ConvConfig
-
-        dim_nums = (
+        dim_nums: tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]] = (
             ((0, 3, 1, 2), (3, 2, 0, 1), (0, 3, 1, 2))
             if self.rank == 2
             else ((0, 4, 1, 2, 3), (4, 3, 0, 1, 2), (0, 4, 1, 2, 3))
@@ -2826,18 +3203,14 @@ class ConvLSTMCell(Layer):
             dimension_numbers=dim_nums,
         )
 
-        from zero_keras import ops
-
-        conv_general_dilated = ops.conv_general_dilated
-
-        inputs_dropped = inputs
-        if training and self.dropout > 0.0:
-            inputs_dropped = ops.dropout(inputs, rate=self.dropout)
+        inputs_dropped = inputs_t
+        if bool(training) and self.dropout > 0.0:
+            inputs_dropped = ops.dropout(inputs_t, rate=self.dropout)
         h_tm1_dropped = h_tm1
-        if training and self.recurrent_dropout > 0.0:
+        if bool(training) and self.recurrent_dropout > 0.0:
             h_tm1_dropped = ops.dropout(h_tm1, rate=self.recurrent_dropout)
-        z = conv_general_dilated(inputs_dropped, _to_tensor(self.kernel), config_obj)
-        z_recurrent = conv_general_dilated(
+        z = _run_conv_general_dilated(inputs_dropped, _to_tensor(self.kernel), config_obj)
+        z_recurrent = _run_conv_general_dilated(
             h_tm1_dropped, _to_tensor(self.recurrent_kernel), recurrent_config_obj
         )
 
@@ -2845,14 +3218,21 @@ class ConvLSTMCell(Layer):
         if self.use_bias:
             z = ops.add(z, _to_tensor(self.bias))
 
-        z0, z1, z2, z3 = ops.split(z, 4, axis=-1)
+        splits = ops.split(z, 4, axis=-1)
+        split_seq: Sequence[TensorLike] = (
+            splits if isinstance(splits, (list, tuple)) else (splits, splits, splits, splits)
+        )
+        z0, z1, z2, z3 = split_seq[0], split_seq[1], split_seq[2], split_seq[3]
 
-        i = self.recurrent_activation(z0)
-        f = self.recurrent_activation(z1)
-        c_p = self.activation(z2)
-        o = self.recurrent_activation(z3)
+        rec_act = self.recurrent_activation
+        act = self.activation
+        i = _as_eval_tensor(rec_act(z0)) if rec_act is not None else _as_eval_tensor(z0)
+        f = _as_eval_tensor(rec_act(z1)) if rec_act is not None else _as_eval_tensor(z1)
+        c_p = _as_eval_tensor(act(z2)) if act is not None else _as_eval_tensor(z2)
+        o = _as_eval_tensor(rec_act(z3)) if rec_act is not None else _as_eval_tensor(z3)
 
         c = ops.add(ops.multiply(f, c_tm1), ops.multiply(i, c_p))
-        h = ops.multiply(o, self.activation(c))
+        act_c = _as_eval_tensor(act(c)) if act is not None else c
+        h = ops.multiply(o, act_c)
 
         return _wrap(h), (_wrap(h), _wrap(c))

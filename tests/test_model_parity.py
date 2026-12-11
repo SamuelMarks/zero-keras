@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from zero_keras import core_layers
+from zero_keras.ops.core import as_eager_tensor
 
 from .utils import assert_allclose_keras_zero, set_seed
 
@@ -33,4 +34,4 @@ def test_model_Sequential_parity() -> None:
     z_seq.add(core_layers.Layer())
 
     x = np.random.rand(2, 5).astype(np.float32)
-    assert_allclose_keras_zero(k_seq(x), z_seq(x))
+    assert_allclose_keras_zero(k_seq(x), z_seq(as_eager_tensor(x)))

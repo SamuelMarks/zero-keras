@@ -1,13 +1,34 @@
 """ConvNeXt architectures (Tiny, Small, Base, Large, XLarge) for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
 
-from zero_keras import backend, initializers, layers, ops, random
+from collections.abc import Callable, Mapping, Sequence
+from typing import TypedDict
+
+from zero_keras import backend, layers, ops, random
 from zero_keras.applications import imagenet_utils
+from zero_keras.core_layers import DTypePolicy, NestedShapeLike, NestedTensorLike
 from zero_keras.layers import Layer
 from zero_keras.models import Functional, Sequential
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import (
+    ActivationSpec,
+    ConfigDict,
+    ConfigValue,
+    EvaluatedTensor,
+    TensorLike,
+    parse_int_shape,
+)
 from zero_keras.utils import file_utils, generic_utils, operation_utils
+
+
+class ModelConfig(TypedDict):
+    """Architecture stage configuration for a ConvNeXt variant."""
+
+    depths: list[int]
+    projection_dims: list[int]
+    default_size: int
+
 
 BASE_WEIGHTS_PATH = "https://storage.googleapis.com/tensorflow/keras-applications/convnext/"
 
@@ -35,7 +56,7 @@ WEIGHTS_HASHES = {
 }
 
 
-MODEL_CONFIGS = {
+MODEL_CONFIGS: dict[str, ModelConfig] = {
     "tiny": {
         "depths": [3, 3, 9, 3],
         "projection_dims": [96, 192, 384, 768],
@@ -150,7 +171,9 @@ class StochasticDepth(Layer):
       Tensor either with the residual path dropped or kept.
     """
 
-    def __init__(self, drop_path_rate: float, **kwargs: TensorLike) -> None:
+    def __init__(
+        self, drop_path_rate: float, **kwargs: ConfigValue | TensorLike | DTypePolicy
+    ) -> None:
         """Initialize the StochasticDepth layer.
 
         Args:
@@ -160,29 +183,41 @@ class StochasticDepth(Layer):
         super().__init__(**kwargs)
         self.drop_path_rate = float(drop_path_rate)
 
-    def call(self, x: TensorLike, training: bool | None = None) -> TensorLike:
-        """Apply stochastic depth drop-path to ``x`` during training.
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: ConfigValue | TensorLike = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
+        """Apply stochastic depth drop-path to ``inputs`` during training.
 
         Args:
-            x: Input residual tensor.
+            inputs: Input residual tensor.
             training: Whether the layer is running in training mode.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Output tensor with drop-path applied when ``training=True``.
         """
+        _ = args, kwargs
+        assert not isinstance(inputs, Mapping) and inputs is not None
+        x: TensorLike = inputs
         if training:
             keep_prob = 1.0 - self.drop_path_rate
-            shape = (ops.shape(x)[0],) + (1,) * (len(ops.shape(x)) - 1)
+            x_shape = parse_int_shape(ops.shape(x))
+            shape = (x_shape[0],) + (1,) * (len(x_shape) - 1)
             random_tensor = ops.add(keep_prob, random.uniform(shape, 0.0, 1.0))
             random_tensor = ops.floor(random_tensor)
             return ops.multiply(ops.divide(x, keep_prob), random_tensor)
         return x
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return the serializable configuration of the StochasticDepth layer.
 
         Returns:
-            TensorLike: Configuration dictionary containing ``drop_path_rate``.
+            ConfigDict: Configuration dictionary containing ``drop_path_rate``.
         """
         config = super().get_config()
         config.update({"drop_path_rate": self.drop_path_rate})
@@ -204,7 +239,14 @@ class LayerScale(Layer):
         Tensor multiplied to the scale.
     """
 
-    def __init__(self, init_values: float, projection_dim: int, **kwargs: TensorLike) -> None:
+    gamma: EvaluatedTensor
+
+    def __init__(
+        self,
+        init_values: float,
+        projection_dim: int,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the LayerScale layer.
 
         Args:
@@ -216,34 +258,47 @@ class LayerScale(Layer):
         self.init_values = init_values
         self.projection_dim = projection_dim
 
-    def build(self, _: TensorLike) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create the learnable ``gamma`` scale weight vector.
 
         Args:
-            _: Input shape tuple (unused).
+            input_shape: Input shape tuple (unused).
         """
+        _ = input_shape
+        init_val = self.init_values
         self.gamma = self.add_weight(
             shape=(self.projection_dim,),
-            initializer=initializers.Constant(self.init_values),
+            initializer=lambda s, dt: as_eager_tensor(
+                ops.full(parse_int_shape(s), init_val, dtype=dt or "float32")
+            ),
             trainable=True,
         )
 
-    def call(self, x: TensorLike) -> TensorLike:
-        """Multiply ``x`` channel-wise by the learnable scale ``self.gamma``.
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
+        """Multiply ``inputs`` channel-wise by the learnable scale ``self.gamma``.
 
         Args:
-            x: Input feature tensor.
+            inputs: Input feature tensor.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Scaled feature tensor.
         """
-        return ops.multiply(x, self.gamma)
+        _ = args, kwargs
+        assert not isinstance(inputs, Mapping) and inputs is not None
+        return ops.multiply(inputs, self.gamma)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return the serializable configuration of the LayerScale layer.
 
         Returns:
-            TensorLike: Configuration dictionary containing ``init_values`` and ``projection_dim``.
+            ConfigDict: Configuration dictionary containing ``init_values`` and ``projection_dim``.
         """
         config = super().get_config()
         config.update(
@@ -260,7 +315,7 @@ def ConvNeXtBlock(
     drop_path_rate: float = 0.0,
     layer_scale_init_value: float | None = 1e-6,
     name: str | None = None,
-) -> TensorLike:
+) -> Callable[[TensorLike], TensorLike]:
     """ConvNeXt block.
 
     References:
@@ -316,17 +371,18 @@ def ConvNeXtBlock(
                 projection_dim,
                 name=f"{name}_layer_scale",
             )(x)
+        layer: Layer
         if drop_path_rate:
             layer = StochasticDepth(drop_path_rate, name=f"{name}_stochastic_depth")
         else:
             layer = layers.Activation("linear", name=f"{name}_identity")
 
-        return inputs + layer(x)
+        return ops.add(inputs, layer(x))
 
     return apply
 
 
-def PreStem(name: str | None = None) -> TensorLike:
+def PreStem(name: str | None = None) -> Callable[[TensorLike], TensorLike]:
     """Normalizes inputs with ImageNet-1k mean and std.
 
     Args:
@@ -363,9 +419,9 @@ def PreStem(name: str | None = None) -> TensorLike:
 
 def Head(
     num_classes: int = 1000,
-    classifier_activation: str | TensorLike | None = None,
+    classifier_activation: ActivationSpec = None,
     name: str | None = None,
-) -> TensorLike:
+) -> Callable[[TensorLike], TensorLike]:
     """Implementation of classification head of ConvNeXt.
 
     Args:
@@ -401,8 +457,8 @@ def Head(
 
 
 def ConvNeXt(
-    depths: TensorLike,
-    projection_dims: TensorLike,
+    depths: Sequence[int],
+    projection_dims: Sequence[int],
     drop_path_rate: float = 0.0,
     layer_scale_init_value: float = 1e-6,
     default_size: int = 224,
@@ -411,12 +467,12 @@ def ConvNeXt(
     include_top: bool = True,
     weights: str | None = None,
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     weights_name: str | None = None,
-) -> TensorLike:
+) -> Functional:
     """Instantiates ConvNeXt architecture given specific configuration.
 
     Args:
@@ -495,6 +551,7 @@ def ConvNeXt(
         weights=weights,
     )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -503,6 +560,8 @@ def ConvNeXt(
         else:
             img_input = input_tensor
 
+    inputs: TensorLike
+    x: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(img_input)[0]
         x = img_input
@@ -599,13 +658,14 @@ def ConvNeXt(
 
     # Validate weights before requesting them from the API
     if weights == "imagenet":
-        expected_config = MODEL_CONFIGS[weights_name.split("convnext_")[-1]]
+        weights_key = weights_name if weights_name is not None else ""
+        expected_config = MODEL_CONFIGS[weights_key.split("convnext_")[-1]]
         if (
-            depths != expected_config["depths"]
-            or projection_dims != expected_config["projection_dims"]
+            list(depths) != expected_config["depths"]
+            or list(projection_dims) != expected_config["projection_dims"]
         ):
             raise ValueError(
-                f"Architecture configuration does not match {weights_name} "
+                f"Architecture configuration does not match {weights_key} "
                 f"variant. When using pre-trained weights, the model "
                 f"architecture must match the pre-trained configuration "
                 f"exactly. Expected depths: {expected_config['depths']}, "
@@ -613,22 +673,23 @@ def ConvNeXt(
                 f"{expected_config['projection_dims']}, got: {projection_dims}."
             )
 
-        if weights_name not in name:
+        if weights_key not in name:
             raise ValueError(
                 f'Model name "{name}" does not match weights variant '
-                f'"{weights_name}". When using imagenet weights, model name '
+                f'"{weights_key}". When using imagenet weights, model name '
                 f'must contain the weights variant (e.g., "convnext_'
-                f'{weights_name.split("convnext_")[-1]}").'
+                f'{weights_key.split("convnext_")[-1]}").'
             )
 
     # Load weights.
     if weights == "imagenet":
+        weights_key = weights_name if weights_name is not None else ""
         if include_top:
             file_suffix = ".h5"
-            file_hash = WEIGHTS_HASHES[weights_name][0]
+            file_hash = WEIGHTS_HASHES[weights_key][0]
         else:
             file_suffix = "_notop.h5"
-            file_hash = WEIGHTS_HASHES[weights_name][1]
+            file_hash = WEIGHTS_HASHES[weights_key][1]
         file_name = name + file_suffix
         weights_path = generic_utils.get_file(
             file_name,
@@ -651,12 +712,12 @@ def ConvNeXtTiny(
     include_preprocessing: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "convnext_tiny",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ConvNeXtTiny architecture.
 
     Args:
@@ -697,12 +758,12 @@ def ConvNeXtSmall(
     include_preprocessing: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "convnext_small",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ConvNeXtSmall architecture.
 
     Args:
@@ -743,12 +804,12 @@ def ConvNeXtBase(
     include_preprocessing: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "convnext_base",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ConvNeXtBase architecture.
 
     Args:
@@ -789,12 +850,12 @@ def ConvNeXtLarge(
     include_preprocessing: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "convnext_large",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ConvNeXtLarge architecture.
 
     Args:
@@ -835,12 +896,12 @@ def ConvNeXtXLarge(
     include_preprocessing: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str = "convnext_xlarge",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the ConvNeXtXLarge architecture.
 
     Args:
@@ -890,7 +951,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return x
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for ConvNeXt.
 
     Args:
@@ -898,6 +959,6 @@ def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
         top: Number of top predictions to return per sample.
 
     Returns:
-        TensorLike: List of lists of ``(class_id, class_name, score)`` tuples.
+        list[list[tuple[str, str, float]]]: List of lists of ``(class_id, class_name, score)`` tuples.
     """
     return imagenet_utils.decode_predictions(preds, top=top)

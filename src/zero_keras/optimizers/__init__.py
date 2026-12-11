@@ -2,19 +2,101 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TypedDict, TypeVar, Union
+
+from ml_switcheroo_compiler.core.dtype import DType
+
+from zero_keras import ops
+from zero_keras.activations import _to_tensor
 from zero_keras.core_layers import Variable
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     ConfigDict,
+    ConfigValue,
     DTypeLike,
+    EvaluatedTensor,
+    InitializerSpec,
+    LearningRateScheduleProtocol,
+    LearningRateSpec,
+    NameCarrierProtocol,
+    OptimizerBuildProtocol,
+    OptimizerProtocol,
     ShapeTuple,
-    SupportsCall,
+    SupportsAssign,
     TensorLike,
+    VariableCarrierProtocol,
+    parse_int_shape,
+    parse_shape,
 )
 
-from zero_keras.activations import _to_tensor
+_OptSelfT = TypeVar("_OptSelfT", bound="Optimizer")
+_OptMapSelfT = TypeVar("_OptMapSelfT", bound="OptimizerMap")
+_OptKwarg = Union[ConfigValue, LearningRateScheduleProtocol, TensorLike]
+GradVarPair = tuple[Union[TensorLike, None], TensorLike]
 
-"""Keras optimizers."""
+
+def _var_shape(var: TensorLike) -> ShapeTuple:
+    """Extract a normalized ``ShapeTuple`` from a variable or tensor.
+
+    Args:
+        var: Target variable or tensor.
+
+    Returns:
+        ShapeTuple: Normalized shape tuple of ``int | None`` dimensions.
+    """
+    return parse_shape(as_eager_tensor(var).shape)
+
+
+def _var_dtype(var: TensorLike) -> DType:
+    """Extract the concrete compiler ``DType`` of a variable or tensor.
+
+    Args:
+        var: Target variable or tensor.
+
+    Returns:
+        DType: Concrete compiler data type.
+    """
+    return as_eager_tensor(var).dtype
+
+
+def _assign_if_mutable(var: TensorLike, value: TensorLike) -> None:
+    """Assign ``value`` to ``var`` in-place when ``var`` implements ``SupportsAssign``.
+
+    Args:
+        var: Target variable or tensor.
+        value: Replacement tensor value.
+    """
+    if isinstance(var, SupportsAssign):
+        var.assign(value)
+
+
+def _opt_float(val: _OptKwarg) -> float | None:
+    """Parse an optional floating-point hyperparameter from optimizer keyword arguments.
+
+    Args:
+        val: Raw hyperparameter value or ``None``.
+
+    Returns:
+        float | None: Parsed float value or ``None``.
+    """
+    if isinstance(val, (int, float)):
+        return float(val)
+    return None
+
+
+def _opt_int(val: _OptKwarg) -> int | None:
+    """Parse an optional integer hyperparameter from optimizer keyword arguments.
+
+    Args:
+        val: Raw hyperparameter value or ``None``.
+
+    Returns:
+        int | None: Parsed integer value or ``None``.
+    """
+    if isinstance(val, int):
+        return int(val)
+    return None
 
 
 class Optimizer:
@@ -71,6 +153,51 @@ class Optimizer:
 
     """
 
+    _kwargs: dict[str, _OptKwarg]
+    _config: ConfigDict
+    _iterations: int
+    _learning_rate: LearningRateSpec
+    weight_decay: float | None
+    clipnorm: float | None
+    clipvalue: float | None
+    global_clipnorm: float | None
+    use_ema: bool
+    ema_momentum: float
+    ema_overwrite_frequency: int | None
+    _exclude_from_weight_decay: set[TensorLike]
+    _exclude_from_weight_decay_names: set[str]
+    _ema_vars: list[Variable]
+    variables: list[Variable] = []
+    built: bool
+
+    def __init__(self, **kwargs: _OptKwarg) -> None:
+        """Initialize the base Optimizer instance.
+
+        Args:
+            **kwargs: Optimizer configuration keyword arguments.
+        """
+        self._kwargs = dict(kwargs)
+        self._config = {}
+        self._iterations = 0
+        lr_raw = kwargs.get("learning_rate")
+        if isinstance(lr_raw, (int, float, LearningRateScheduleProtocol)):
+            self._learning_rate = lr_raw
+        else:
+            self._learning_rate = 0.001
+        self.weight_decay = _opt_float(kwargs.get("weight_decay"))
+        self.clipnorm = _opt_float(kwargs.get("clipnorm"))
+        self.clipvalue = _opt_float(kwargs.get("clipvalue"))
+        self.global_clipnorm = _opt_float(kwargs.get("global_clipnorm"))
+        self.use_ema = bool(kwargs.get("use_ema", False))
+        raw_ema_mom = _opt_float(kwargs.get("ema_momentum"))
+        self.ema_momentum = raw_ema_mom if raw_ema_mom is not None else 0.99
+        self.ema_overwrite_frequency = _opt_int(kwargs.get("ema_overwrite_frequency"))
+        self._exclude_from_weight_decay = set()
+        self._exclude_from_weight_decay_names = set()
+        self._ema_vars = []
+        self.variables = []
+        self.built = False
+
     def add_optimizer_variables(self, variables: Sequence[TensorLike]) -> None:
         """Initialize optimizer state variables for the given model variables.
 
@@ -79,7 +206,9 @@ class Optimizer:
         """
         _ = variables
 
-    def add_variable_from_reference(self, reference_variable: TensorLike, name: str = "") -> None:
+    def add_variable_from_reference(
+        self, reference_variable: TensorLike | None, name: str = ""
+    ) -> None:
         """Create an optimizer state variable matching the shape and dtype of ``reference_variable``.
 
         Args:
@@ -98,7 +227,7 @@ class Optimizer:
         """
         _ = grads, variables
 
-    def assign(self, variable: TensorLike, value: TensorLike) -> None:
+    def assign(self, variable: Variable | VariableCarrierProtocol, value: TensorLike) -> None:
         """Assign ``value`` to ``variable`` in-place.
 
         Args:
@@ -107,23 +236,23 @@ class Optimizer:
         """
         variable.assign(value)
 
-    def assign_add(self, variable: TensorLike, value: TensorLike) -> None:
+    def assign_add(self, variable: Variable | VariableCarrierProtocol, value: TensorLike) -> None:
         """Add ``value`` to ``variable`` in-place.
 
         Args:
             variable: Target variable supporting ``.assign()``.
             value: Increment tensor.
         """
-        variable.assign(variable + value)
+        variable.assign(_to_tensor(variable) + _to_tensor(value))
 
-    def assign_sub(self, variable: TensorLike, value: TensorLike) -> None:
+    def assign_sub(self, variable: Variable | VariableCarrierProtocol, value: TensorLike) -> None:
         """Subtract ``value`` from ``variable`` in-place.
 
         Args:
             variable: Target variable supporting ``.assign()``.
             value: Decrement tensor.
         """
-        variable.assign(variable - value)
+        variable.assign(_to_tensor(variable) - _to_tensor(value))
 
     def exclude_from_weight_decay(
         self,
@@ -147,24 +276,19 @@ class Optimizer:
         Args:
             var_list: Sequence of model variables to finalize.
         """
-        from zero_keras.types import SupportsAssign
-
         if self.use_ema and self._ema_vars:
             for var, ema_v in zip(var_list, self._ema_vars):
-                if isinstance(var, SupportsAssign):
-                    var.assign(ema_v.value)
+                _assign_if_mutable(var, _to_tensor(ema_v))
 
-    def _current_learning_rate(self, dtype: DTypeLike = "float32") -> TensorLike:
+    def _current_learning_rate(self, dtype: DTypeLike = "float32") -> EvaluatedTensor:
         """Evaluate ``self.learning_rate`` (supporting schedules) and cast to ``dtype``.
 
         Args:
             dtype: Target tensor data type.
 
         Returns:
-            TensorLike: Effective learning rate scalar tensor.
+            EvaluatedTensor: Effective learning rate scalar tensor.
         """
-        from zero_keras import ops
-
         lr = (
             self.learning_rate(self.iterations)
             if callable(self.learning_rate)
@@ -181,14 +305,12 @@ class Optimizer:
         Returns:
             list[TensorLike | None]: Clipped gradient list.
         """
-        from zero_keras import ops
-
         clipped: list[TensorLike | None] = list(grads)
         if self.clipvalue is not None:
-            cv = float(self.clipvalue)
+            cv = self.clipvalue
             clipped = [ops.clip(_to_tensor(g), -cv, cv) if g is not None else None for g in clipped]
         if self.clipnorm is not None:
-            cn = float(self.clipnorm)
+            cn = self.clipnorm
             new_clipped: list[TensorLike | None] = []
             for g in clipped:
                 if g is None:
@@ -202,10 +324,10 @@ class Optimizer:
                     new_clipped.append(ops.multiply(gt, scale))
             clipped = new_clipped
         if self.global_clipnorm is not None:
-            gcn = float(self.global_clipnorm)
+            gcn = self.global_clipnorm
             valid_g = [_to_tensor(g) for g in clipped if g is not None]
             if valid_g:
-                total_sq = _to_tensor(0.0)
+                total_sq: EvaluatedTensor = _to_tensor(0.0)
                 for gt in valid_g:
                     total_sq = ops.add(total_sq, ops.sum(ops.square(gt)))
                 g_norm = ops.sqrt(total_sq)
@@ -229,9 +351,11 @@ class Optimizer:
         """
         if self.weight_decay is None:
             return
-        from zero_keras.types import NameCarrierProtocol, SupportsAssign
-
-        lr = learning_rate if learning_rate is not None else self._current_learning_rate()
+        lr = (
+            _to_tensor(learning_rate)
+            if learning_rate is not None
+            else self._current_learning_rate()
+        )
         wd = _to_tensor(self.weight_decay)
         for var in variables:
             if var in self._exclude_from_weight_decay:
@@ -239,8 +363,8 @@ class Optimizer:
             v_name = var.name if isinstance(var, NameCarrierProtocol) and var.name else ""
             if any(pat in v_name for pat in self._exclude_from_weight_decay_names):
                 continue
-            if isinstance(var, SupportsAssign):
-                var.assign(var - var * wd * lr)
+            vt = _to_tensor(var)
+            _assign_if_mutable(var, vt - vt * wd * lr)
 
     def _update_ema(self, variables: Sequence[TensorLike], step: int = 1) -> None:
         """Update exponential moving average variables and optionally overwrite ``variables``.
@@ -251,37 +375,33 @@ class Optimizer:
         """
         if not self.use_ema:
             return
-        from zero_keras.types import DTypeCarrierProtocol, ShapeCarrierProtocol, SupportsAssign
-
         if not self._ema_vars:
             for var in variables:
-                v_shape = var.shape if isinstance(var, ShapeCarrierProtocol) else ()
-                v_dtype = var.dtype if isinstance(var, DTypeCarrierProtocol) else "float32"
-                ema_v = self.add_variable(shape=v_shape, dtype=v_dtype, name="ema")
+                ema_v = self.add_variable(shape=_var_shape(var), dtype=_var_dtype(var), name="ema")
                 ema_v.assign(_to_tensor(var))
                 self._ema_vars.append(ema_v)
         mom = _to_tensor(self.ema_momentum)
-        one_minus_mom = _to_tensor(1.0 - float(self.ema_momentum))
+        one_minus_mom = _to_tensor(1.0 - self.ema_momentum)
         for var, ema_v in zip(variables, self._ema_vars):
             new_ema = ema_v * mom + _to_tensor(var) * one_minus_mom
             ema_v.assign(new_ema)
             if (
                 self.ema_overwrite_frequency is not None
-                and int(self.ema_overwrite_frequency) > 0
-                and step % int(self.ema_overwrite_frequency) == 0
+                and self.ema_overwrite_frequency > 0
+                and step % self.ema_overwrite_frequency == 0
                 and isinstance(var, SupportsAssign)
             ):
                 var.assign(new_ema)
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> Optimizer:
+    def from_config(cls: type[_OptSelfT], config: ConfigDict) -> _OptSelfT:
         """Instantiate an optimizer from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            Optimizer: Reconstructed optimizer instance.
+            _OptSelfT: Reconstructed optimizer instance.
         """
         return cls(**config)
 
@@ -294,34 +414,34 @@ class Optimizer:
         return self._config
 
     @property
-    def iterations(self) -> TensorLike:
+    def iterations(self) -> int:
         """Return the number of optimization steps completed.
 
         Returns:
-            TensorLike: Optimization step counter.
+            int: Optimization step counter.
         """
         return self._iterations
 
     @iterations.setter
-    def iterations(self, value: TensorLike) -> None:
+    def iterations(self, value: int) -> None:
         """Set the number of optimization steps completed.
 
         Args:
             value: Updated iteration counter.
         """
-        self._iterations = value
+        self._iterations = int(value)
 
     @property
-    def learning_rate(self) -> TensorLike:
+    def learning_rate(self) -> LearningRateSpec:
         """Return the current learning rate or learning rate schedule.
 
         Returns:
-            TensorLike: Current learning rate scalar, variable, or schedule.
+            LearningRateSpec: Current learning rate scalar, variable, or schedule.
         """
         return self._learning_rate
 
     @learning_rate.setter
-    def learning_rate(self, value: TensorLike) -> None:
+    def learning_rate(self, value: LearningRateSpec) -> None:
         """Set the learning rate or learning rate schedule.
 
         Args:
@@ -345,12 +465,12 @@ class Optimizer:
         """Save optimizer state variables into ``store``.
 
         Args:
-            store: Mutable mapping populated with string index to NumPy array entries.
+            store: Mutable mapping populated with string index to tensor entries.
         """
         if not self.variables:
             return
         for i, var in enumerate(self.variables):
-            store[str(i)] = var.numpy()
+            store[str(i)] = as_eager_tensor(var.numpy())
 
     def scale_loss(self, loss: TensorLike) -> TensorLike:
         """Scale ``loss`` prior to gradient computation.
@@ -388,7 +508,10 @@ class Optimizer:
         _ = optimizer_variables, grads, trainable_variables
 
     def update_step(
-        self, gradient: TensorLike, variable: TensorLike, learning_rate: TensorLike
+        self,
+        gradient: TensorLike,
+        variable: Variable | VariableCarrierProtocol,
+        learning_rate: TensorLike,
     ) -> None:
         """Perform a single parameter update step on ``variable``.
 
@@ -397,44 +520,13 @@ class Optimizer:
             variable: Target variable to update.
             learning_rate: Effective learning rate for the current step.
         """
-        self.assign_sub(variable, gradient * learning_rate)
-
-    variables: list[TensorLike] = []
-
-    def __init__(self, **kwargs: TensorLike) -> None:
-        """Initialize the base Optimizer instance.
-
-        Args:
-            **kwargs: Optimizer configuration keyword arguments.
-        """
-        self._kwargs = kwargs
-        self._config: ConfigDict = {}
-        self._iterations: TensorLike = 0
-        self._learning_rate: TensorLike = kwargs.get("learning_rate", 0.001)
-        self.weight_decay: TensorLike = kwargs.get("weight_decay")
-        self.clipnorm: TensorLike = kwargs.get("clipnorm")
-        self.clipvalue: TensorLike = kwargs.get("clipvalue")
-        self.global_clipnorm: TensorLike = kwargs.get("global_clipnorm")
-        self.use_ema: TensorLike = kwargs.get("use_ema", False)
-        self.ema_momentum: TensorLike = kwargs.get("ema_momentum", 0.99)
-        self.ema_overwrite_frequency: TensorLike = kwargs.get("ema_overwrite_frequency")
-        self._exclude_from_weight_decay: set[TensorLike] = set()
-        self._exclude_from_weight_decay_names: set[str] = set()
-        self._ema_vars: list[Variable] = []
-        self.variables: list[Variable] = []
-        self.built: bool = False
-
-        class DummyKerasOpt:
-            """Internal metadata holder for optimizer class name."""
-
-        DummyKerasOpt.__name__ = type(self).__name__
-        self._keras_optimizer = DummyKerasOpt()
+        self.assign_sub(variable, _to_tensor(gradient) * _to_tensor(learning_rate))
 
     def add_variable(
         self,
         shape: ShapeTuple,
         dtype: DTypeLike = "float32",
-        initializer: str | SupportsCall = "zeros",
+        initializer: InitializerSpec | TensorLike = "zeros",
         name: str | None = None,
     ) -> Variable:
         """Create, initialize, and track an optimizer state variable.
@@ -442,22 +534,18 @@ class Optimizer:
         Args:
             shape: Shape tuple of the state variable.
             dtype: Data type of the variable.
-            initializer: Initializer name or callable.
+            initializer: Initializer name, callable, or tensor value.
             name: Optional variable name.
 
         Returns:
             Variable: Newly created optimizer state variable.
         """
-        import ml_switcheroo_compiler.core.dtype as dtypes
-
-        from zero_keras import ops
-        from zero_keras.core_layers import Variable
-
-        resolved_dt = dtypes.DType(dtype) if isinstance(dtype, str) else dtype
+        resolved_dt: DTypeLike = DType(dtype) if isinstance(dtype, str) else dtype
+        int_shape = parse_int_shape(shape)
         if initializer == "zeros":
-            val = ops.zeros(shape, dtype=resolved_dt)
+            val = ops.zeros(int_shape, dtype=resolved_dt)
         else:
-            val = ops.ones(shape, dtype=resolved_dt)
+            val = ops.ones(int_shape, dtype=resolved_dt)
 
         var = Variable(initializer=initializer, shape=shape, dtype=resolved_dt, name=name)
         var.assign(val)
@@ -465,7 +553,10 @@ class Optimizer:
         return var
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply gradients to variables.
 
@@ -571,7 +662,7 @@ class Adadelta(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         rho: float = 0.95,
         epsilon: float = 1e-07,
         weight_decay: float | None = None,
@@ -584,7 +675,7 @@ class Adadelta(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Adadelta optimizer.
 
@@ -629,19 +720,23 @@ class Adadelta(Optimizer):
         """
         if self.built:
             return
-        self.accumulated_grads = []
-        self.accumulated_delta_vars = []
+        self.accumulated_grads: list[Variable] = []
+        self.accumulated_delta_vars: list[Variable] = []
         for var in var_list:
+            v_shape = _var_shape(var)
             self.accumulated_grads.append(
-                self.add_variable(shape=var.shape, name="accumulated_grads")
+                self.add_variable(shape=v_shape, name="accumulated_grads")
             )
             self.accumulated_delta_vars.append(
-                self.add_variable(shape=var.shape, name="accumulated_delta_vars")
+                self.add_variable(shape=v_shape, name="accumulated_delta_vars")
             )
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Adadelta gradient updates to variables.
 
@@ -651,33 +746,35 @@ class Adadelta(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
 
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             acc_g = self.accumulated_grads[i]
             acc_delta = self.accumulated_delta_vars[i]
 
-            acc_g_new = self.rho * acc_g + (1.0 - self.rho) * ops.square(g)
+            acc_g_new = self.rho * acc_g + (1.0 - self.rho) * ops.square(gt)
 
-            delta_var = -ops.sqrt(acc_delta + self.epsilon) / ops.sqrt(acc_g_new + self.epsilon) * g
-            var_new = var + lr * delta_var
+            delta_var = (
+                -ops.sqrt(acc_delta + self.epsilon) / ops.sqrt(acc_g_new + self.epsilon) * gt
+            )
+            var_new = vt + lr * delta_var
 
             acc_delta_new = self.rho * acc_delta + (1.0 - self.rho) * ops.square(delta_var)
 
             acc_g.assign(acc_g_new)
             acc_delta.assign(acc_delta_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Adafactor(Optimizer):
@@ -767,7 +864,7 @@ class Adafactor(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         beta_2_decay: float = -0.8,
         epsilon_1: float = 1e-30,
         epsilon_2: float = 1e-3,
@@ -786,7 +883,7 @@ class Adafactor(Optimizer):
         factored: bool = True,
         multiply_by_parameter_scale: bool = True,
         clipping_threshold: float = 1.0,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Adafactor optimizer.
 
@@ -843,13 +940,16 @@ class Adafactor(Optimizer):
         """
         if self.built:
             return
-        self.v = []
+        self.v: list[Variable] = []
         for var in var_list:
-            self.v.append(self.add_variable(shape=var.shape, name="v"))
+            self.v.append(self.add_variable(shape=_var_shape(var), name="v"))
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Adafactor gradient updates to variables.
 
@@ -859,24 +959,24 @@ class Adafactor(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             v = self.v[i]
-            v_new = 0.9 * v + 0.1 * ops.square(g)
-            var_new = var - lr * g / ops.sqrt(v_new + self.epsilon_2)
+            v_new = 0.9 * v + 0.1 * ops.square(gt)
+            var_new = vt - lr * gt / ops.sqrt(v_new + self.epsilon_2)
             v.assign(v_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Adagrad(Optimizer):
@@ -958,7 +1058,7 @@ class Adagrad(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         initial_accumulator_value: float = 0.1,
         epsilon: float = 1e-07,
         weight_decay: float | None = None,
@@ -971,7 +1071,7 @@ class Adagrad(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Adagrad optimizer.
 
@@ -1016,19 +1116,22 @@ class Adagrad(Optimizer):
         """
         if self.built:
             return
-        self.accumulator = []
+        self.accumulator: list[Variable] = []
         for var in var_list:
-            from zero_keras import ops
-
-            acc = self.add_variable(shape=var.shape, name="accumulator")
-
-            init_val = ops.ones(var.shape) * _to_tensor(self.initial_accumulator_value)
+            v_shape = _var_shape(var)
+            acc = self.add_variable(shape=v_shape, name="accumulator")
+            init_val = ops.ones(parse_int_shape(v_shape)) * _to_tensor(
+                self.initial_accumulator_value
+            )
             acc.assign(init_val)
             self.accumulator.append(acc)
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Adagrad gradient updates to variables.
 
@@ -1038,27 +1141,27 @@ class Adagrad(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
 
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             acc = self.accumulator[i]
-            acc_new = acc + ops.square(g)
+            acc_new = acc + ops.square(gt)
 
-            var_new = var - lr * g / ops.sqrt(acc_new + self.epsilon)
+            var_new = vt - lr * gt / ops.sqrt(acc_new + self.epsilon)
 
             acc.assign(acc_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Adam(Optimizer):
@@ -1148,7 +1251,7 @@ class Adam(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         beta_1: float = 0.9,
         beta_2: float = 0.999,
         epsilon: float = 1e-07,
@@ -1163,7 +1266,7 @@ class Adam(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Adam optimizer.
 
@@ -1215,16 +1318,20 @@ class Adam(Optimizer):
         """
         if self.built:
             return
-        self.m = []
-        self.v = []
+        self.m: list[Variable] = []
+        self.v: list[Variable] = []
         for var in var_list:
-            self.m.append(self.add_variable(shape=var.shape, name="m"))
-            self.v.append(self.add_variable(shape=var.shape, name="v"))
-        self.iterations = self.add_variable(shape=(), name="iterations")
+            v_shape = _var_shape(var)
+            self.m.append(self.add_variable(shape=v_shape, name="m"))
+            self.v.append(self.add_variable(shape=v_shape, name="v"))
+        self._iter_var: Variable = self.add_variable(shape=(), name="iterations")
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Adam gradient updates to variables.
 
@@ -1234,35 +1341,35 @@ class Adam(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        self.iterations.assign(self.iterations + 1)
+        self._iterations += 1
+        self._iter_var.assign(self._iter_var + 1)
 
-        t = self.iterations + 1
+        t = self._iter_var + 1
+        lr_base = self._current_learning_rate()
         lr_t = (
-            self.learning_rate
-            * ops.sqrt(1.0 - ops.power(self.beta_2, t))
-            / (1.0 - ops.power(self.beta_1, t))
+            lr_base * ops.sqrt(1.0 - ops.power(self.beta_2, t)) / (1.0 - ops.power(self.beta_1, t))
         )
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             m = self.m[i]
             v = self.v[i]
 
-            m_new = self.beta_1 * m + (1.0 - self.beta_1) * g
-            v_new = self.beta_2 * v + (1.0 - self.beta_2) * ops.square(g)
+            m_new = self.beta_1 * m + (1.0 - self.beta_1) * gt
+            v_new = self.beta_2 * v + (1.0 - self.beta_2) * ops.square(gt)
 
-            var_new = var - lr_t * m_new / (ops.sqrt(v_new) + self.epsilon)
+            var_new = vt - lr_t * m_new / (ops.sqrt(v_new) + self.epsilon)
 
             m.assign(m_new)
             v.assign(v_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class AdamW(Optimizer):
@@ -1362,7 +1469,7 @@ class AdamW(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         weight_decay: float = 0.004,
         beta_1: float = 0.9,
         beta_2: float = 0.999,
@@ -1377,7 +1484,7 @@ class AdamW(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the AdamW optimizer.
 
@@ -1413,6 +1520,7 @@ class AdamW(Optimizer):
         super().__init__(**kwargs)
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
+        self._wd: float = float(weight_decay)
         self.beta_1 = beta_1
         self.beta_2 = beta_2
         self.epsilon = epsilon
@@ -1426,20 +1534,24 @@ class AdamW(Optimizer):
         """
         if self.built:
             return
-        self.m = []
-        self.v = []
+        self.m: list[Variable] = []
+        self.v: list[Variable] = []
         if self.amsgrad:
-            self.v_hat = []
+            self.v_hat: list[Variable] = []
         for var in var_list:
-            self.m.append(self.add_variable(shape=var.shape, name="m"))
-            self.v.append(self.add_variable(shape=var.shape, name="v"))
+            v_shape = _var_shape(var)
+            self.m.append(self.add_variable(shape=v_shape, name="m"))
+            self.v.append(self.add_variable(shape=v_shape, name="v"))
             if self.amsgrad:
-                self.v_hat.append(self.add_variable(shape=var.shape, name="v_hat"))
-        self.iterations = self.add_variable(shape=(), name="iterations")
+                self.v_hat.append(self.add_variable(shape=v_shape, name="v_hat"))
+        self._iter_var: Variable = self.add_variable(shape=(), name="iterations")
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply AdamW gradient updates with decoupled weight decay to variables.
 
@@ -1449,37 +1561,32 @@ class AdamW(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        self.iterations.assign(self.iterations + 1)
+        self._iterations += 1
+        self._iter_var.assign(self._iter_var + 1)
 
-        t = self.iterations + 1
+        t = self._iter_var + 1
+        lr_base = self._current_learning_rate()
         lr_t = (
-            self.learning_rate
-            * ops.sqrt(1.0 - ops.power(self.beta_2, t))
-            / (1.0 - ops.power(self.beta_1, t))
+            lr_base * ops.sqrt(1.0 - ops.power(self.beta_2, t)) / (1.0 - ops.power(self.beta_1, t))
         )
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
 
-            var_val = var
-            var_new = (
-                var_val - ops.convert_to_tensor(self.learning_rate * self.weight_decay) * var_val
-            )
+            gt = _to_tensor(g)
+            var_val = _to_tensor(var)
+            var_new = var_val - (lr_base * self._wd) * var_val
 
             m = self.m[i]
             v = self.v[i]
-            m_val = m
-            v_val_opt = v
 
-            m_new = self.beta_1 * m_val + (1.0 - self.beta_1) * g
-            v_new = self.beta_2 * v_val_opt + (1.0 - self.beta_2) * ops.square(g)
+            m_new = self.beta_1 * m + (1.0 - self.beta_1) * gt
+            v_new = self.beta_2 * v + (1.0 - self.beta_2) * ops.square(gt)
 
             if self.amsgrad:
                 v_hat = self.v_hat[i]
@@ -1491,7 +1598,7 @@ class AdamW(Optimizer):
 
             m.assign(m_new)
             v.assign(v_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Adamax(Optimizer):
@@ -1592,7 +1699,7 @@ class Adamax(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         beta_1: float = 0.9,
         beta_2: float = 0.999,
         epsilon: float = 1e-07,
@@ -1606,7 +1713,7 @@ class Adamax(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Adamax optimizer.
 
@@ -1653,16 +1760,20 @@ class Adamax(Optimizer):
         """
         if self.built:
             return
-        self.m = []
-        self.u = []
+        self.m: list[Variable] = []
+        self.u: list[Variable] = []
         for var in var_list:
-            self.m.append(self.add_variable(shape=var.shape, name="m"))
-            self.u.append(self.add_variable(shape=var.shape, name="u"))
-        self.iterations = self.add_variable(shape=(), name="iterations")
+            v_shape = _var_shape(var)
+            self.m.append(self.add_variable(shape=v_shape, name="m"))
+            self.u.append(self.add_variable(shape=v_shape, name="u"))
+        self._iter_var: Variable = self.add_variable(shape=(), name="iterations")
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Adamax gradient updates to variables.
 
@@ -1672,32 +1783,33 @@ class Adamax(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        self.iterations.assign(self.iterations + 1)
+        self._iterations += 1
+        self._iter_var.assign(self._iter_var + 1)
 
-        t = self.iterations + 1
-        lr_t = self.learning_rate / (1.0 - ops.power(self.beta_1, t))
+        t = self._iter_var + 1
+        lr_t = self._current_learning_rate() / (1.0 - ops.power(self.beta_1, t))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
 
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             m = self.m[i]
             u = self.u[i]
 
-            m_new = self.beta_1 * m + (1.0 - self.beta_1) * g
-            u_new = ops.maximum(self.beta_2 * u, ops.abs(g))
+            m_new = self.beta_1 * m + (1.0 - self.beta_1) * gt
+            u_new = ops.maximum(self.beta_2 * u, ops.abs(gt))
 
-            var_new = var - lr_t * m_new / (u_new + self.epsilon)
+            var_new = vt - lr_t * m_new / (u_new + self.epsilon)
 
             m.assign(m_new)
             u.assign(u_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Ftrl(Optimizer):
@@ -1821,7 +1933,7 @@ class Ftrl(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         learning_rate_power: float = -0.5,
         initial_accumulator_value: float = 0.1,
         l1_regularization_strength: float = 0.0,
@@ -1838,7 +1950,7 @@ class Ftrl(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Ftrl optimizer.
 
@@ -1891,20 +2003,24 @@ class Ftrl(Optimizer):
         """
         if self.built:
             return
-        self.z = []
-        self.n = []
+        self.z: list[Variable] = []
+        self.n: list[Variable] = []
         for var in var_list:
-            from zero_keras import ops
-
-            n_var = self.add_variable(shape=var.shape, name="n")
-            init_val = ops.ones(var.shape) * _to_tensor(self.initial_accumulator_value)
+            v_shape = _var_shape(var)
+            n_var = self.add_variable(shape=v_shape, name="n")
+            init_val = ops.ones(parse_int_shape(v_shape)) * _to_tensor(
+                self.initial_accumulator_value
+            )
             n_var.assign(init_val)
             self.n.append(n_var)
-            self.z.append(self.add_variable(shape=var.shape, name="z"))
+            self.z.append(self.add_variable(shape=v_shape, name="z"))
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Ftrl gradient updates to variables.
 
@@ -1914,28 +2030,28 @@ class Ftrl(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             n = self.n[i]
             z = self.z[i]
-            n_new = n + ops.square(g)
+            n_new = n + ops.square(gt)
             sigma = (ops.sqrt(n_new) - ops.sqrt(n)) / lr
-            z_new = z + g - sigma * var
+            z_new = z + gt - sigma * vt
             var_new = ops.negative(lr * z_new / ops.sqrt(n_new))
             n.assign(n_new)
             z.assign(z_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Lamb(Optimizer):
@@ -2021,7 +2137,7 @@ class Lamb(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         beta_1: float = 0.9,
         beta_2: float = 0.999,
         epsilon: float = 1e-07,
@@ -2035,7 +2151,7 @@ class Lamb(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Lamb optimizer.
 
@@ -2072,7 +2188,9 @@ class Lamb(Optimizer):
         self.beta_1 = beta_1
         self.beta_2 = beta_2
         self.epsilon = epsilon
-        self.weight_decay = weight_decay if weight_decay is not None else 0.0
+        wd_val: float = weight_decay if weight_decay is not None else 0.0
+        self.weight_decay = wd_val
+        self._wd: float = wd_val
 
     def build(self, var_list: Sequence[TensorLike]) -> None:
         """Create first-moment and second-moment state variables for ``var_list``.
@@ -2082,15 +2200,19 @@ class Lamb(Optimizer):
         """
         if self.built:
             return
-        self.m = []
-        self.v = []
+        self.m: list[Variable] = []
+        self.v: list[Variable] = []
         for var in var_list:
-            self.m.append(self.add_variable(shape=var.shape, name="m"))
-            self.v.append(self.add_variable(shape=var.shape, name="v"))
+            v_shape = _var_shape(var)
+            self.m.append(self.add_variable(shape=v_shape, name="m"))
+            self.v.append(self.add_variable(shape=v_shape, name="v"))
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply LAMB layer-wise adaptive trust-ratio gradient updates to variables.
 
@@ -2100,27 +2222,27 @@ class Lamb(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             m = self.m[i]
             v = self.v[i]
-            m_new = self.beta_1 * m + (1.0 - self.beta_1) * g
-            v_new = self.beta_2 * v + (1.0 - self.beta_2) * ops.square(g)
+            m_new = self.beta_1 * m + (1.0 - self.beta_1) * gt
+            v_new = self.beta_2 * v + (1.0 - self.beta_2) * ops.square(gt)
 
-            update = m_new / (ops.sqrt(v_new) + self.epsilon) + self.weight_decay * var
+            update = m_new / (ops.sqrt(v_new) + self.epsilon) + self._wd * vt
 
-            w_norm = ops.sqrt(ops.sum(ops.square(var)))
+            w_norm = ops.sqrt(ops.sum(ops.square(vt)))
             u_norm = ops.sqrt(ops.sum(ops.square(update)))
             ratio = ops.where(
                 ops.greater(w_norm, 0.0),
@@ -2128,10 +2250,10 @@ class Lamb(Optimizer):
                 _to_tensor(1.0),
             )
 
-            var_new = var - lr * ratio * update
+            var_new = vt - lr * ratio * update
             m.assign(m_new)
             v.assign(v_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Lion(Optimizer):
@@ -2221,7 +2343,7 @@ class Lion(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         beta_1: float = 0.9,
         beta_2: float = 0.99,
         weight_decay: float | None = None,
@@ -2234,7 +2356,7 @@ class Lion(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Lion optimizer.
 
@@ -2279,13 +2401,16 @@ class Lion(Optimizer):
         """
         if self.built:
             return
-        self.m = []
+        self.m: list[Variable] = []
         for var in var_list:
-            self.m.append(self.add_variable(shape=var.shape, name="m"))
+            self.m.append(self.add_variable(shape=_var_shape(var), name="m"))
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Lion sign-momentum gradient updates to variables.
 
@@ -2295,28 +2420,28 @@ class Lion(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
 
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             m = self.m[i]
 
-            c = self.beta_1 * m + (1.0 - self.beta_1) * g
-            var_new = var - lr * ops.sign(c)
-            m_new = self.beta_2 * m + (1.0 - self.beta_2) * g
+            c = self.beta_1 * m + (1.0 - self.beta_1) * gt
+            var_new = vt - lr * ops.sign(c)
+            m_new = self.beta_2 * m + (1.0 - self.beta_2) * gt
 
             m.assign(m_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class LossScaleOptimizer(Optimizer):
@@ -2402,12 +2527,12 @@ class LossScaleOptimizer(Optimizer):
 
     def __init__(
         self,
-        inner_optimizer: TensorLike,
+        inner_optimizer: Optimizer | OptimizerProtocol | TensorLike | str,
         initial_scale: float = 2.0**15,
         dynamic_growth_steps: int = 2000,
         name: str | None = None,
         dynamic: bool = True,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the LossScaleOptimizer wrapper.
 
@@ -2430,8 +2555,6 @@ class LossScaleOptimizer(Optimizer):
         Args:
             var_list: Sequence of model variables to optimize.
         """
-        from zero_keras.types import OptimizerBuildProtocol
-
         if self.built:
             return
         if isinstance(self.inner_optimizer, OptimizerBuildProtocol):
@@ -2439,7 +2562,10 @@ class LossScaleOptimizer(Optimizer):
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Delegate gradient updates to the wrapped ``inner_optimizer``.
 
@@ -2448,13 +2574,12 @@ class LossScaleOptimizer(Optimizer):
             *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
         """
-        from zero_keras.types import OptimizerProtocol
-
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if isinstance(self.inner_optimizer, OptimizerProtocol):
-            self.inner_optimizer.apply_gradients(grads_and_vars, *args, **kwargs)
+        if isinstance(self.inner_optimizer, Optimizer):
+            self.inner_optimizer.apply_gradients(pairs, *args, **kwargs)
 
 
 class Muon(Optimizer):
@@ -2531,7 +2656,7 @@ class Muon(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         adam_beta_1: float = 0.9,
         adam_beta_2: float = 0.999,
         adam_weight_decay: float | None = 0.004,
@@ -2556,7 +2681,7 @@ class Muon(Optimizer):
         ns_steps: int = 5,
         nesterov: bool = True,
         rms_rate: float = 0.2,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Muon optimizer.
 
@@ -2625,13 +2750,16 @@ class Muon(Optimizer):
         """
         if self.built:
             return
-        self.m = []
+        self.m: list[Variable] = []
         for var in var_list:
-            self.m.append(self.add_variable(shape=var.shape, name="m"))
+            self.m.append(self.add_variable(shape=_var_shape(var), name="m"))
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Muon momentum gradient updates to variables.
 
@@ -2641,24 +2769,24 @@ class Muon(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             m = self.m[i]
-            m_new = self.momentum * m + (1.0 - self.momentum) * g
-            var_new = var - lr * m_new
+            m_new = self.momentum * m + (1.0 - self.momentum) * gt
+            var_new = vt - lr * m_new
             m.assign(m_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class Nadam(Optimizer):
@@ -2743,7 +2871,7 @@ class Nadam(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         beta_1: float = 0.9,
         beta_2: float = 0.999,
         epsilon: float = 1e-07,
@@ -2757,7 +2885,7 @@ class Nadam(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the Nadam optimizer.
 
@@ -2804,16 +2932,20 @@ class Nadam(Optimizer):
         """
         if self.built:
             return
-        self.m = []
-        self.v = []
+        self.m: list[Variable] = []
+        self.v: list[Variable] = []
         for var in var_list:
-            self.m.append(self.add_variable(shape=var.shape, name="m"))
-            self.v.append(self.add_variable(shape=var.shape, name="v"))
-        self.iterations = self.add_variable(shape=(), name="iterations")
+            v_shape = _var_shape(var)
+            self.m.append(self.add_variable(shape=v_shape, name="m"))
+            self.v.append(self.add_variable(shape=v_shape, name="v"))
+        self._iter_var: Variable = self.add_variable(shape=(), name="iterations")
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply Nadam Nesterov-accelerated adaptive moment updates to variables.
 
@@ -2823,41 +2955,42 @@ class Nadam(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        self.iterations.assign(self.iterations + 1)
+        self._iterations += 1
+        self._iter_var.assign(self._iter_var + 1)
 
-        t = self.iterations + 1
+        t = self._iter_var + 1
 
         beta_1_t = self.beta_1 * ops.power(0.96, t * 0.004)
         beta_1_t_next = self.beta_1 * ops.power(0.96, (t + 1) * 0.004)
 
         lr_t = (
-            self.learning_rate
+            self._current_learning_rate()
             * ops.sqrt(1.0 - ops.power(self.beta_2, t))
             / (1.0 - ops.power(self.beta_1, t))
         )
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
 
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             m = self.m[i]
             v = self.v[i]
 
-            m_new = self.beta_1 * m + (1.0 - self.beta_1) * g
-            v_new = self.beta_2 * v + (1.0 - self.beta_2) * ops.square(g)
+            m_new = self.beta_1 * m + (1.0 - self.beta_1) * gt
+            v_new = self.beta_2 * v + (1.0 - self.beta_2) * ops.square(gt)
 
-            m_hat = beta_1_t_next * m_new + (1.0 - beta_1_t) * g
-            var_new = var - lr_t * m_hat / (ops.sqrt(v_new) + self.epsilon)
+            m_hat = beta_1_t_next * m_new + (1.0 - beta_1_t) * gt
+            var_new = vt - lr_t * m_hat / (ops.sqrt(v_new) + self.epsilon)
 
             m.assign(m_new)
             v.assign(v_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class RMSprop(Optimizer):
@@ -2957,7 +3090,7 @@ class RMSprop(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.001,
+        learning_rate: LearningRateSpec = 0.001,
         rho: float = 0.9,
         momentum: float = 0.0,
         epsilon: float = 1e-07,
@@ -2972,7 +3105,7 @@ class RMSprop(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the RMSprop optimizer.
 
@@ -3021,21 +3154,25 @@ class RMSprop(Optimizer):
         """
         if self.built:
             return
-        self.v = []
+        self.v: list[Variable] = []
         if self.centered:
-            self.mg = []
+            self.mg: list[Variable] = []
         if self.momentum > 0.0:
-            self.m = []
+            self.m: list[Variable] = []
         for var in var_list:
-            self.v.append(self.add_variable(shape=var.shape, name="v"))
+            v_shape = _var_shape(var)
+            self.v.append(self.add_variable(shape=v_shape, name="v"))
             if self.centered:
-                self.mg.append(self.add_variable(shape=var.shape, name="mg"))
+                self.mg.append(self.add_variable(shape=v_shape, name="mg"))
             if self.momentum > 0.0:
-                self.m.append(self.add_variable(shape=var.shape, name="m"))
+                self.m.append(self.add_variable(shape=v_shape, name="m"))
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply RMSprop gradient updates to variables.
 
@@ -3045,26 +3182,26 @@ class RMSprop(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        from zero_keras import ops
-
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        if not grads_and_vars:
+        if not pairs:
             return
-        lr = ops.cast(_to_tensor(self.learning_rate), grads_and_vars[0][1].dtype)
+        lr = self._current_learning_rate(_var_dtype(pairs[0][1]))
 
-        for i, (g, var) in enumerate(grads_and_vars):
+        for i, (g, var) in enumerate(pairs):
             if g is None:
                 continue
 
+            gt = _to_tensor(g)
+            vt = _to_tensor(var)
             v = self.v[i]
-            v_new = self.rho * v + (1.0 - self.rho) * ops.square(g)
+            v_new = self.rho * v + (1.0 - self.rho) * ops.square(gt)
 
             if self.centered:
                 mg = self.mg[i]
-                mg_new = self.rho * mg + (1.0 - self.rho) * g
+                mg_new = self.rho * mg + (1.0 - self.rho) * gt
                 denominator = v_new - ops.square(mg_new) + self.epsilon
                 mg.assign(mg_new)
             else:
@@ -3074,14 +3211,14 @@ class RMSprop(Optimizer):
 
             if self.momentum > 0.0:
                 m = self.m[i]
-                m_new = self.momentum * m + lr * g / denominator
-                var_new = var - m_new
+                m_new = self.momentum * m + lr * gt / denominator
+                var_new = vt - m_new
                 m.assign(m_new)
             else:
-                var_new = var - lr * g / denominator
+                var_new = vt - lr * gt / denominator
 
             v.assign(v_new)
-            var.assign(var_new)
+            _assign_if_mutable(var, var_new)
 
 
 class SGD(Optimizer):
@@ -3171,7 +3308,7 @@ class SGD(Optimizer):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.01,
+        learning_rate: LearningRateSpec = 0.01,
         momentum: float = 0.0,
         nesterov: bool = False,
         weight_decay: float | None = None,
@@ -3184,7 +3321,7 @@ class SGD(Optimizer):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize the SGD optimizer.
 
@@ -3232,14 +3369,17 @@ class SGD(Optimizer):
         """
         if self.built:
             return
-        self.momentums = []
+        self.momentums: list[Variable] = []
         if self.momentum != 0:
             for var in var_list:
-                self.momentums.append(self.add_variable(shape=var.shape, name="momentum"))
+                self.momentums.append(self.add_variable(shape=_var_shape(var), name="momentum"))
         self.built = True
 
     def apply_gradients(
-        self, grads_and_vars: TensorLike, *args: TensorLike, **kwargs: TensorLike
+        self,
+        grads_and_vars: Iterable[GradVarPair],
+        *args: _OptKwarg,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Apply SGD gradient updates (with optional momentum/Nesterov) to variables.
 
@@ -3249,39 +3389,50 @@ class SGD(Optimizer):
             **kwargs: Additional keyword arguments.
         """
         _ = args, kwargs
-        grads_and_vars = list(grads_and_vars)
+        pairs = list(grads_and_vars)
         if not self.built:
-            self.build([v for _, v in grads_and_vars])
+            self.build([v for _, v in pairs])
 
-        for i, (g, v) in enumerate(grads_and_vars):
+        lr = self._current_learning_rate()
+        for i, (g, v) in enumerate(pairs):
             if g is None:
                 continue
-            v_val = v
+            gt = _to_tensor(g)
+            v_val = _to_tensor(v)
             if self.momentum != 0:
                 m = self.momentums[i]
-                m_new = self.momentum * m - self.learning_rate * g
+                m_new = self.momentum * m - lr * gt
                 if self.nesterov:
-                    v_new = v_val + self.momentum * m_new - self.learning_rate * g
+                    v_new = v_val + self.momentum * m_new - lr * gt
                 else:
                     v_new = v_val + m_new
 
                 m.assign(m_new)
-                v.assign(v_new)
+                _assign_if_mutable(v, v_new)
             else:
-                v_new = v_val - self.learning_rate * g
-                v.assign(v_new)
+                v_new = v_val - lr * gt
+                _assign_if_mutable(v, v_new)
 
 
 from . import schedules as schedules
 
+OptimizerEntry = Union[Optimizer, str]
 
-class OptimizerMap(dict):
+
+class OptimizerMapConfig(TypedDict, total=False):
+    """Serialized configuration dictionary for ``OptimizerMap``."""
+
+    default_optimizer: OptimizerEntry | None
+    optimizer_map: dict[str, OptimizerEntry]
+
+
+class OptimizerMap(dict[str, OptimizerEntry]):
     """Mapping from variable prefixes or patterns to specific Optimizer instances."""
 
     def __init__(
         self,
-        default_optimizer: Optimizer | str | TensorLike,
-        optimizer_map: dict[str, Optimizer | str] | TensorLike | None = None,
+        default_optimizer: OptimizerEntry | None,
+        optimizer_map: Mapping[str, OptimizerEntry] | None = None,
     ) -> None:
         """Initialize OptimizerMap.
 
@@ -3290,13 +3441,13 @@ class OptimizerMap(dict):
             optimizer_map: Optional dictionary of pattern-to-optimizer mappings.
         """
         super().__init__(optimizer_map or {})
-        self.default_optimizer = default_optimizer
+        self.default_optimizer: OptimizerEntry | None = default_optimizer
 
-    def get_config(self) -> dict[str, TensorLike]:
+    def get_config(self) -> OptimizerMapConfig:
         """Return serialized configuration for this ``OptimizerMap``.
 
         Returns:
-            dict[str, TensorLike]: Configuration dictionary with ``default_optimizer`` and ``optimizer_map``.
+            OptimizerMapConfig: Configuration dictionary with ``default_optimizer`` and ``optimizer_map``.
         """
         return {
             "default_optimizer": self.default_optimizer,
@@ -3304,14 +3455,14 @@ class OptimizerMap(dict):
         }
 
     @classmethod
-    def from_config(cls, config: dict[str, TensorLike]) -> OptimizerMap:
+    def from_config(cls: type[_OptMapSelfT], config: OptimizerMapConfig) -> _OptMapSelfT:
         """Instantiate an ``OptimizerMap`` from its configuration dictionary.
 
         Args:
             config: Configuration dictionary produced by ``get_config``.
 
         Returns:
-            OptimizerMap: Reconstructed ``OptimizerMap`` instance.
+            _OptMapSelfT: Reconstructed ``OptimizerMap`` instance.
         """
         return cls(
             default_optimizer=config.get("default_optimizer"),
@@ -3324,10 +3475,11 @@ class MultiOptimizer(Optimizer):
 
     def __init__(
         self,
-        optimizer_map: dict[str, Optimizer] | TensorLike,
+        optimizer_map: Mapping[str, OptimizerEntry]
+        | Sequence[tuple[OptimizerEntry, Sequence[TensorLike]]],
         loss_scale_factor: float | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize MultiOptimizer.
 
@@ -3351,7 +3503,7 @@ class ScheduleFreeAdamW(AdamW):
 
     def __init__(
         self,
-        learning_rate: float | TensorLike = 0.0025,
+        learning_rate: LearningRateSpec = 0.0025,
         beta_1: float = 0.9,
         beta_2: float = 0.999,
         epsilon: float = 1e-08,
@@ -3366,7 +3518,7 @@ class ScheduleFreeAdamW(AdamW):
         loss_scale_factor: float | None = None,
         gradient_accumulation_steps: int | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _OptKwarg,
     ) -> None:
         """Initialize ScheduleFreeAdamW optimizer.
 
@@ -3394,6 +3546,7 @@ class ScheduleFreeAdamW(AdamW):
             beta_1=beta_1,
             beta_2=beta_2,
             epsilon=epsilon,
+            amsgrad=False,
             clipnorm=clipnorm,
             clipvalue=clipvalue,
             global_clipnorm=global_clipnorm,
@@ -3430,15 +3583,34 @@ _OPTIMIZER_REGISTRY: dict[str, type[Optimizer]] = {
     "ScheduleFreeAdamW": ScheduleFreeAdamW,
 }
 
+OptimizerIdentifier = Union[
+    Optimizer,
+    OptimizerProtocol,
+    ConfigDict,
+    ConfigValue,
+    TensorLike,
+    str,
+    None,
+]
+CustomOptimizerEntry = Union[
+    type[Optimizer],
+    Callable[..., Union[Optimizer, ConfigValue, TensorLike]],
+    str,
+    int,
+    float,
+    bool,
+    None,
+]
 
-def serialize(optimizer: TensorLike) -> TensorLike:
+
+def serialize(optimizer: OptimizerIdentifier) -> ConfigDict | str | None:
     """Serialize an optimizer instance into a configuration dictionary.
 
     Args:
         optimizer: Optimizer instance or string identifier.
 
     Returns:
-        TensorLike: Serialized optimizer dictionary, string, or None.
+        ConfigDict | str | None: Serialized optimizer dictionary, string, or ``None``.
     """
     if optimizer is None:
         return None
@@ -3451,9 +3623,9 @@ def serialize(optimizer: TensorLike) -> TensorLike:
 
 
 def deserialize(
-    config: ConfigDict | Optimizer | str | TensorLike | None,
-    custom_objects: ConfigDict | None = None,
-) -> Optimizer | TensorLike | None:
+    config: OptimizerIdentifier,
+    custom_objects: Mapping[str, CustomOptimizerEntry] | ConfigValue | TensorLike | None = None,
+) -> OptimizerIdentifier:
     """Deserialize an optimizer from its configuration dictionary or string identifier.
 
     Args:
@@ -3461,12 +3633,12 @@ def deserialize(
         custom_objects: Optional mapping of custom optimizer classes.
 
     Returns:
-        TensorLike: Reconstructed optimizer instance or original config.
+        OptimizerIdentifier: Reconstructed optimizer instance or original config.
     """
     if config is None:
         return None
     if isinstance(config, str):
-        if isinstance(custom_objects, dict) and config in custom_objects:
+        if isinstance(custom_objects, Mapping) and config in custom_objects:
             custom_cls = custom_objects[config]
             return custom_cls() if callable(custom_cls) else custom_cls
         return get(config)
@@ -3474,7 +3646,7 @@ def deserialize(
         class_name = config.get("class_name")
         conf = config.get("config", {})
         if isinstance(class_name, str) and isinstance(conf, dict):
-            if isinstance(custom_objects, dict) and class_name in custom_objects:
+            if isinstance(custom_objects, Mapping) and class_name in custom_objects:
                 custom_cls = custom_objects[class_name]
                 if callable(custom_cls):
                     return custom_cls(**conf)
@@ -3484,14 +3656,14 @@ def deserialize(
     return config
 
 
-def get(identifier: TensorLike) -> TensorLike:
+def get(identifier: OptimizerIdentifier) -> OptimizerIdentifier:
     """Retrieve a Keras optimizer object via an identifier.
 
     Args:
         identifier: Optimizer instance or string identifier.
 
     Returns:
-        TensorLike: Resolved optimizer instance, string, or None.
+        OptimizerIdentifier: Resolved optimizer instance, string, or ``None``.
     """
     if identifier is None:
         return None
@@ -3524,3 +3696,30 @@ def get(identifier: TensorLike) -> TensorLike:
             return mapping[low]()
         return identifier
     return identifier
+
+
+__all__ = [
+    "Adadelta",
+    "Adafactor",
+    "Adagrad",
+    "Adam",
+    "AdamW",
+    "Adamax",
+    "Ftrl",
+    "Lamb",
+    "Lion",
+    "LossScaleOptimizer",
+    "MultiOptimizer",
+    "Muon",
+    "Nadam",
+    "Optimizer",
+    "OptimizerMap",
+    "RMSprop",
+    "SGD",
+    "ScheduleFreeAdamW",
+    "deserialize",
+    "get",
+    "legacy",
+    "schedules",
+    "serialize",
+]

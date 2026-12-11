@@ -28,7 +28,6 @@ def test_check_imports_script(tmp_path: Path) -> None:
     import types
 
     dummy_spec_none = types.ModuleType("dummy_spec_none_mod")
-    dummy_spec_none.__spec__ = None
     sys.modules["dummy_spec_none_mod"] = dummy_spec_none
     assert check_imports.is_stdlib("dummy_spec_none_mod") is False
     del sys.modules["dummy_spec_none_mod"]
@@ -99,8 +98,8 @@ def test_check_imports_script(tmp_path: Path) -> None:
     )
     assert check_imports.main(str(bad_dir)) == 1
 
-    with mock.patch.object(
-        check_imports.sys, "stdlib_module_names", frozenset({"math"}), create=True
+    with mock.patch(
+        "scripts.check_imports.sys.stdlib_module_names", frozenset({"math"}), create=True
     ):
         assert check_imports.is_stdlib("math") is True
         assert check_imports.is_stdlib("json") is True
@@ -341,7 +340,7 @@ def test_check_compliance_script(tmp_path: Path) -> None:
         == 1
     )
 
-    with mock.patch.object(check_compliance.sys, "path", []):
+    with mock.patch("scripts.check_compliance.sys.path", []):
         check_compliance.check_snapshot_compliance(tmp_path / "none.json")
 
 
@@ -365,6 +364,7 @@ def test_check_docstrings_script(tmp_path: Path) -> None:
                 "",
                 "        Args:",
                 "            x: X.",
+                "            _priv: Private flag.",
                 "            *args: Args.",
                 "            **kwargs: Kwargs.",
                 "",
@@ -374,7 +374,12 @@ def test_check_docstrings_script(tmp_path: Path) -> None:
                 "        return x",
                 "",
                 "    def m_priv(self, *_a: int, **_k: int) -> None:",
-                '        """Method with private varargs."""',
+                '        """Method with private varargs.',
+                "",
+                "        Args:",
+                "            *_a: Private positional args.",
+                "            **_k: Private keyword args.",
+                '        """',
                 "        return None",
             ]
         ),
@@ -631,9 +636,9 @@ def test_v005_todo_plan_additions() -> None:
     rh = layers.RandomHeight(factor=0.2)
     rw = layers.RandomWidth(factor=0.2)
     trelu = layers.ThresholdedReLU(theta=0.5)
-    assert rh(x_img).shape == (1, 4, 4, 3)
-    assert rw(x_img).shape == (1, 4, 4, 3)
-    assert trelu(ops.convert_to_tensor([-1.0, 0.2, 1.5])).shape == (3,)
+    assert ops.shape(rh(x_img)) == (1, 4, 4, 3)
+    assert ops.shape(rw(x_img)) == (1, 4, 4, 3)
+    assert ops.shape(trelu(ops.convert_to_tensor([-1.0, 0.2, 1.5]))) == (3,)
 
     seq = models.Sequential()
     try:
@@ -661,5 +666,8 @@ def test_v005_todo_plan_additions() -> None:
     nested = {"w": ops.ones((2, 2)), "b": ops.zeros((2,))}
     mapped = tree.map_structure(lambda t: ops.add(t, 1.0), nested)
     assert isinstance(mapped, dict) and "w" in mapped
+    from zero_keras.layers.rnn import ConvLSTMCell
+
     clstm = layers.ConvLSTM2D(filters=2, kernel_size=(2, 2), strides=(1, 1), dilation_rate=(1, 1))
+    assert isinstance(clstm.cell, ConvLSTMCell)
     assert clstm.cell.strides == (1, 1)

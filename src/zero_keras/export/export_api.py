@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ml_switcheroo_compiler.export.export_api import ExportArchive as MSCExportArchive
-from ml_switcheroo_compiler.ir.core import IRGraph
+from ml_switcheroo_ir.graph import IRGraph
 
 from zero_keras.types import (
     ConfigValue,

@@ -1,7 +1,9 @@
 """Module `test_export_api` for zero_keras."""
 
 from __future__ import annotations
+
 from zero_keras.export import export_api
+from zero_keras.types import ConfigValue, TensorLike
 
 
 def test_export_archive() -> None:
@@ -11,9 +13,14 @@ def test_export_archive() -> None:
     assert archive.trainable_variables == []
     assert archive.variables == []
 
-    def dummy_fn() -> None:
-        """Execute test helper ``dummy_fn`` in ``test_export_api``."""
-        pass
+    def dummy_fn(*args: TensorLike, **kwargs: ConfigValue) -> None:
+        """No-op export archive endpoint callable used to verify endpoint registration.
+
+        Args:
+            *args: Positional tensor arguments passed to the endpoint.
+            **kwargs: Keyword configuration options passed to the endpoint.
+        """
+        _ = args, kwargs
 
     archive.track_and_add_endpoint("dummy", dummy_fn)
     assert archive.endpoints["dummy"] == dummy_fn

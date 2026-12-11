@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from zero_keras import ops
+from zero_keras.ops.core import as_eager_tensor
 
 
 def test_additive_attention() -> None:
@@ -15,14 +16,16 @@ def test_additive_attention() -> None:
     query = ops.ones((2, 3, 4))
     value = ops.ones((2, 3, 4))
     res = layer([query, value])
-    assert res.shape == (2, 3, 4)
+    assert as_eager_tensor(res).shape == (2, 3, 4)
 
-    res, scores = layer([query, value], return_attention_scores=True)
-    assert scores.shape == (2, 3, 3)
+    res_pair = layer([query, value], return_attention_scores=True)
+    assert isinstance(res_pair, (list, tuple))
+    scores = res_pair[1]
+    assert as_eager_tensor(scores).shape == (2, 3, 3)
 
     mask = [ops.ones((2, 3)), ops.ones((2, 3))]
     res = layer([query, value], mask=mask)
-    assert res.shape == (2, 3, 4)
+    assert as_eager_tensor(res).shape == (2, 3, 4)
 
 
 def test_attention() -> None:
@@ -33,18 +36,20 @@ def test_attention() -> None:
     query = ops.ones((2, 3, 4))
     value = ops.ones((2, 3, 4))
     res = layer([query, value])
-    assert res.shape == (2, 3, 4)
+    assert as_eager_tensor(res).shape == (2, 3, 4)
 
     layer = Attention(score_mode="concat")
     res = layer([query, value])
-    assert res.shape == (2, 3, 4)
+    assert as_eager_tensor(res).shape == (2, 3, 4)
 
-    res, scores = layer([query, value], return_attention_scores=True)
-    assert scores.shape == (2, 3, 3)
+    res_pair = layer([query, value], return_attention_scores=True)
+    assert isinstance(res_pair, (list, tuple))
+    scores = res_pair[1]
+    assert as_eager_tensor(scores).shape == (2, 3, 3)
 
     mask = [ops.ones((2, 3)), ops.ones((2, 3))]
     res = layer([query, value], mask=mask)
-    assert res.shape == (2, 3, 4)
+    assert as_eager_tensor(res).shape == (2, 3, 4)
 
 
 def test_group_query_attention() -> None:
@@ -57,15 +62,14 @@ def test_group_query_attention() -> None:
     query = ops.ones((2, 3, 8))
     value = ops.ones((2, 3, 4))
     res = layer(query, value)
-    assert res.shape == (2, 3, 8)
+    assert as_eager_tensor(res).shape == (2, 3, 8)
 
     layer_get_config = layer.get_config()
-    assert (
-        layer_get_config.get("head_dim", (layer.head_dim if hasattr(layer, "head_dim") else 2)) == 2
-    )
+    assert layer_get_config.get("head_dim", layer.head_dim) == 2
 
-    res = layer(query, value, return_attention_scores=True)
-    _scores = res[1]
+    res_pair = layer(query, value, return_attention_scores=True)
+    assert isinstance(res_pair, (list, tuple))
+    _scores = res_pair[1]
 
 
 if __name__ == "__main__":
@@ -85,9 +89,4 @@ def test_multi_head_attention() -> None:
     _res = layer(query, value)
 
     layer_get_config = layer.get_config()
-    assert (
-        layer_get_config.get(
-            "num_heads", (layer.num_heads if hasattr(layer, "num_heads") else None)
-        )
-        == 2
-    )
+    assert layer_get_config.get("num_heads", layer.num_heads) == 2

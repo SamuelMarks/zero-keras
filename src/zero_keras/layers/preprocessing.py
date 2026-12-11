@@ -1,10 +1,345 @@
 """Image, audio, text, and numerical preprocessing layers for zero_keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+from collections.abc import Mapping, Sequence
+import math
+import random as py_random
+from typing import Protocol, runtime_checkable
+
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.ops import text as msc_text
+from ml_switcheroo_compiler.ops.vision import color as msc_color
+from ml_switcheroo_compiler.ops.vision import mixing as msc_mixing
+
 from zero_keras import ops
+from zero_keras import random as rnd
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer
+from zero_keras.core_layers import (
+    DTypePolicy,
+    KerasTensor,
+    Layer,
+    NestedShapeLike,
+    NestedTensorLike,
+    Variable,
+)
+from zero_keras.ops import image
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import (
+    ConfigDict,
+    ConfigValue,
+    DTypeCarrierProtocol,
+    EvaluatedTensor,
+    SeedGeneratorProtocol,
+    ShapeCarrierProtocol,
+    ShapeTuple,
+    SupportsShapeAndDType,
+    SupportsToNumpy,
+    SupportsUnderlyingTensor,
+    TensorLike,
+    parse_int_shape,
+    parse_shape,
+)
+
+
+@runtime_checkable
+class _HasToListProtocol(Protocol):
+    """Structural protocol for backend arrays exposing a ``tolist()`` conversion method."""
+
+    def tolist(self) -> OpValue:
+        """Convert the underlying array elements into nested Python lists.
+
+        Returns:
+            OpValue: Python list or scalar representation.
+        """
+
+
+class _BatchDict(dict[str, TensorLike]):
+    """Dictionary of batch tensors (e.g., ``{"images": ..., "labels": ...}``) satisfying ``SupportsShapeAndDType``."""
+
+    @property
+    def shape(self) -> tuple[int | None, ...]:
+        """Return the primary ``images`` tensor shape tuple.
+
+        Returns:
+            tuple[int | None, ...]: Shape tuple of the ``images`` entry.
+        """
+        img = self.get("images")
+        return parse_shape(img.shape) if isinstance(img, ShapeCarrierProtocol) else ()
+
+    @property
+    def dtype(self) -> str:
+        """Return the primary ``images`` tensor dtype string.
+
+        Returns:
+            str: Dtype string of the ``images`` entry.
+        """
+        img = self.get("images")
+        return str(img.dtype) if isinstance(img, DTypeCarrierProtocol) else "float32"
+
+
+def _item_to_op_value(item: NestedTensorLike | ConfigValue) -> OpValue:
+    """Convert a nested sequence element into a compiler ``OpValue``.
+
+    Args:
+        item: Scalar, string, tensor, or nested sequence element.
+
+    Returns:
+        OpValue: Compiler-compatible value for ``as_eager_tensor``.
+    """
+    return (
+        item
+        if isinstance(item, (str, bytes, int, float, bool, complex, Tensor))
+        else (
+            [_item_to_op_value(sub) for sub in item]
+            if isinstance(item, (list, tuple))
+            else (
+                as_eager_tensor(item)
+                if isinstance(item, (KerasTensor, Variable, SupportsShapeAndDType))
+                else None
+            )
+        )
+    )
+
+
+def _as_eval_tensor(inputs: NestedTensorLike | ConfigValue | memoryview) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike | ConfigValue`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor or configuration value passed to a preprocessing layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return (
+        as_eager_tensor(inputs.tobytes().decode("utf-8", errors="replace"))
+        if isinstance(inputs, memoryview)
+        else (
+            as_eager_tensor(_item_to_op_value(inputs))
+            if isinstance(inputs, (str, list, tuple))
+            else _to_tensor(
+                inputs
+                if isinstance(
+                    inputs,
+                    (
+                        Tensor,
+                        KerasTensor,
+                        Variable,
+                        SupportsShapeAndDType,
+                        SupportsUnderlyingTensor,
+                        int,
+                        float,
+                        bool,
+                        complex,
+                        bytes,
+                    ),
+                )
+                else None
+            )
+        )
+    )
+
+
+def _collect_vocab_tokens(
+    item: OpValue | NestedTensorLike | ConfigValue | _HasToListProtocol | SupportsToNumpy,
+    out: list[str | int],
+) -> None:
+    """Recursively extract string or integer vocabulary tokens from ``item`` into ``out``.
+
+    Args:
+        item: Nested sequence, backend array, tensor, or scalar token.
+        out: Destination list of extracted ``str | int`` tokens.
+    """
+    if isinstance(item, (list, tuple)):
+        for sub in item:
+            _collect_vocab_tokens(sub, out)
+    elif isinstance(item, _HasToListProtocol):
+        _collect_vocab_tokens(item.tolist(), out)
+    elif isinstance(item, SupportsToNumpy):
+        _collect_vocab_tokens(item.numpy(), out)
+    elif isinstance(item, bytes):
+        out.append(item.decode("utf-8", errors="replace"))
+    elif isinstance(item, int) and not isinstance(item, bool):
+        out.append(item)
+    elif isinstance(item, str):
+        out.append(item)
+    elif item is not None:
+        out.append(str(item))
+
+
+def _parse_nested_shape(input_shape: NestedShapeLike) -> ShapeTuple:
+    """Normalize ``NestedShapeLike`` into a flat ``ShapeTuple``.
+
+    Args:
+        input_shape: Input shape specification passed to ``build``.
+
+    Returns:
+        ShapeTuple: Normalized tuple of ``int | None`` dimensions.
+    """
+    return (
+        (input_shape,)
+        if isinstance(input_shape, int) and not isinstance(input_shape, bool)
+        else (
+            tuple(
+                d if isinstance(d, int) and not isinstance(d, bool) else None for d in input_shape
+            )
+            if isinstance(input_shape, Sequence) and not isinstance(input_shape, (str, bytes))
+            else ()
+        )
+    )
+
+
+def _to_float(val: ConfigValue | TensorLike, default: float = 0.0) -> float:
+    """Convert a scalar configuration value to ``float`` with fallback ``default``.
+
+    Args:
+        val: Raw scalar or configuration value.
+        default: Fallback float when ``val`` is non-numeric.
+
+    Returns:
+        float: Normalized float value.
+    """
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+
+def _to_int(val: ConfigValue | TensorLike, default: int = 0) -> int:
+    """Convert a scalar configuration value to ``int`` with fallback ``default``.
+
+    Args:
+        val: Raw scalar or configuration value.
+        default: Fallback int when ``val`` is non-numeric.
+
+    Returns:
+        int: Normalized integer value.
+    """
+    return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else default
+
+
+def _to_opt_int(val: ConfigValue | TensorLike) -> int | None:
+    """Convert an optional configuration value to ``int | None``.
+
+    Args:
+        val: Raw integer or None value.
+
+    Returns:
+        int | None: Normalized integer or ``None``.
+    """
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _to_str(val: ConfigValue | TensorLike, default: str = "") -> str:
+    """Convert a configuration value to ``str`` with fallback ``default``.
+
+    Args:
+        val: Raw string or configuration value.
+        default: Fallback string when ``val`` is not a ``str``.
+
+    Returns:
+        str: Normalized string value.
+    """
+    return val if isinstance(val, str) else default
+
+
+def _to_opt_str(val: ConfigValue | TensorLike) -> str | None:
+    """Convert an optional configuration value to ``str | None``.
+
+    Args:
+        val: Raw string or None value.
+
+    Returns:
+        str | None: Normalized string or ``None``.
+    """
+    return val if isinstance(val, str) else None
+
+
+def _to_float_pair(
+    val: ConfigValue | TensorLike,
+    default: tuple[float, float] = (0.0, 255.0),
+) -> tuple[float, float]:
+    """Normalize a 2-element range sequence into ``tuple[float, float]``.
+
+    Args:
+        val: Sequence of ``(low, high)`` range bounds.
+        default: Fallback ``(low, high)`` pair.
+
+    Returns:
+        tuple[float, float]: Normalized two-float range tuple.
+    """
+    return (
+        (_to_float(val[0], default[0]), _to_float(val[1], default[1]))
+        if isinstance(val, (tuple, list)) and len(val) >= 2
+        else default
+    )
+
+
+def _to_int_pair(
+    val: ConfigValue | TensorLike,
+    default: tuple[int, int] = (8, 8),
+) -> tuple[int, int]:
+    """Normalize a 2-element integer sequence into ``tuple[int, int]``.
+
+    Args:
+        val: Sequence of ``(first, second)`` integers.
+        default: Fallback two-int pair.
+
+    Returns:
+        tuple[int, int]: Normalized two-int tuple.
+    """
+    return (
+        (_to_int(val[0], default[0]), _to_int(val[1], default[1]))
+        if isinstance(val, (tuple, list)) and len(val) >= 2
+        else default
+    )
+
+
+def _to_factor_cfg(
+    val: ConfigValue | TensorLike,
+    default: float = 0.0,
+) -> float | tuple[float, float]:
+    """Normalize a scalar or 2-element range factor into ``float | tuple[float, float]``.
+
+    Args:
+        val: Scalar float or two-element sequence ``(low, high)``.
+        default: Fallback float when ``val`` is non-numeric.
+
+    Returns:
+        float | tuple[float, float]: Normalized factor configuration value.
+    """
+    return (
+        (_to_float(val[0], default), _to_float(val[1], default))
+        if isinstance(val, (tuple, list)) and len(val) >= 2
+        else _to_float(val, default)
+    )
+
+
+def _factor_scalar(val: float | tuple[float, float]) -> float:
+    """Extract a representative ``float`` from a scalar or pair factor.
+
+    Args:
+        val: Scalar float or ``(low, high)`` tuple.
+
+    Returns:
+        float: Representative scalar float.
+    """
+    return val[0] if isinstance(val, tuple) else val
+
+
+def _to_rng_seed(
+    val: ConfigValue | TensorLike | SeedGeneratorProtocol,
+) -> int | SeedGeneratorProtocol | Tensor | None:
+    """Normalize a seed value for ``zero_keras.random`` operations.
+
+    Args:
+        val: Optional integer seed, ``SeedGeneratorProtocol``, or ``Tensor``.
+
+    Returns:
+        int | SeedGeneratorProtocol | Tensor | None: Normalized seed argument.
+    """
+    return (
+        val
+        if (isinstance(val, (int, Tensor, SeedGeneratorProtocol)) and not isinstance(val, bool))
+        else None
+    )
 
 
 class _ImageAugmentationLayer(Layer):
@@ -61,16 +396,16 @@ class AugMix(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        value_range: TensorLike = (0, 255),
-        num_chains: TensorLike = 3,
-        chain_depth: TensorLike = 3,
-        factor: float | tuple[float, float] | TensorLike = 0.3,
-        alpha: TensorLike = 1.0,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        num_chains: int | ConfigValue | TensorLike = 3,
+        chain_depth: int | ConfigValue | TensorLike = 3,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.3,
+        alpha: float | ConfigValue | TensorLike = 1.0,
         all_ops: bool = True,
-        interpolation: str | TensorLike = "bilinear",
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        interpolation: str | ConfigValue | TensorLike = "bilinear",
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `AugMix` instance.
 
@@ -88,32 +423,42 @@ class AugMix(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.value_range = value_range
-        self.num_chains = num_chains
-        self.chain_depth = chain_depth
-        self.factor = factor
-        self.alpha = alpha
+        self.value_range = _to_float_pair(value_range)
+        self.num_chains = _to_int(num_chains, 3)
+        self.chain_depth = _to_int(chain_depth, 3)
+        self.factor = _to_factor_cfg(factor, 0.3)
+        self.alpha = _to_float(alpha, 1.0)
         self.all_ops = all_ops
-        self.interpolation = interpolation
-        self.seed = seed
+        self.interpolation = _to_str(interpolation, "bilinear")
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `AugMix` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
-        from ml_switcheroo_compiler.ops.vision import color
-
-        return _wrap(color.augmix(inputs, factor=self.factor))
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
+        return _wrap(
+            as_eager_tensor(
+                msc_color.augmix(as_eager_tensor(inputs_t), factor=_factor_scalar(self.factor))
+            )
+        )
 
 
 class AutoContrast(_ImageAugmentationLayer):
@@ -136,7 +481,9 @@ class AutoContrast(_ImageAugmentationLayer):
     """
 
     def __init__(
-        self, value_range: tuple[float, float] | list[float] = (0, 255), **kwargs: TensorLike
+        self,
+        value_range: Sequence[float] = (0, 255),
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the AutoContrast layer.
 
@@ -145,24 +492,29 @@ class AutoContrast(_ImageAugmentationLayer):
             **kwargs: Base layer keyword arguments.
         """
         super().__init__(**kwargs)
-        self.value_range = value_range
+        self.value_range = _to_float_pair(value_range)
 
-    def call(self, inputs: TensorLike, training: bool = True, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = True,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply auto-contrast histogram stretching across ``self.value_range``.
 
         Args:
             inputs: Input image tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Auto-contrasted image tensor.
         """
-        _ = training, kwargs
-        inputs = _to_tensor(inputs)
-        from zero_keras.ops import image
-
-        return _wrap(image.auto_contrast(inputs, value_range=self.value_range))
+        _ = training, args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        return _wrap(image.auto_contrast(inputs_t, value_range=self.value_range))
 
 
 class CategoryEncoding(Layer):
@@ -248,10 +600,10 @@ class CategoryEncoding(Layer):
 
     def __init__(
         self,
-        num_tokens: TensorLike | None = None,
-        output_mode: str | TensorLike = "multi_hot",
+        num_tokens: int | TensorLike | None = None,
+        output_mode: str | ConfigValue | TensorLike = "multi_hot",
         sparse: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `CategoryEncoding` instance.
 
@@ -263,18 +615,24 @@ class CategoryEncoding(Layer):
         """
         super().__init__(**kwargs)
         self.num_tokens = num_tokens
-        self.output_mode = output_mode
+        self.output_mode = _to_str(output_mode, "multi_hot")
         self.sparse = sparse
 
-    def build(self, input_shape: TensorLike) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create and initialize the layer state variables for `input_shape`.
 
         Args:
             input_shape: Input tensor shape tuple or nested structure of shape tuples.
         """
+        _ = input_shape
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `CategoryEncoding` on `inputs`.
 
         Args:
@@ -285,30 +643,27 @@ class CategoryEncoding(Layer):
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        from zero_keras import ops
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        num_tokens: TensorLike = (
+            ops.add(ops.cast(ops.max(inputs_t), "int32"), 1)
+            if self.num_tokens is None
+            else self.num_tokens
+        )
 
-        # If output_mode is "one_hot", we add an axis and do equality
-        num_tokens = self.num_tokens
-        if num_tokens is None:
-            num_tokens = ops.cast(ops.max(inputs), "int32") + 1
-
-        indices = ops.arange(stop=num_tokens, dtype=inputs.dtype)
-        # expand dims
-        expanded_inputs = ops.expand_dims(inputs, axis=-1)
-        # one hot
+        indices = ops.arange(stop=num_tokens, dtype=inputs_t.dtype)
+        expanded_inputs = ops.expand_dims(inputs_t, axis=-1)
         one_hot = ops.cast(ops.equal(expanded_inputs, indices), "float32")
 
         if self.output_mode == "one_hot":
             return _wrap(one_hot)
-        elif self.output_mode == "multi_hot":
+        if self.output_mode == "multi_hot":
             return _wrap(ops.max(one_hot, axis=-2))
-        elif self.output_mode == "count":
+        if self.output_mode == "count":
             return _wrap(ops.sum(one_hot, axis=-2))
-        elif self.output_mode == "int":
-            return _wrap(inputs)
-        else:
-            raise ValueError(f"Unknown output_mode: {self.output_mode}")
+        if self.output_mode == "int":
+            return _wrap(inputs_t)
+        raise ValueError(f"Unknown output_mode: {self.output_mode}")
 
 
 class CenterCrop(_ImageAugmentationLayer):
@@ -357,7 +712,7 @@ class CenterCrop(_ImageAugmentationLayer):
         height: int,
         width: int,
         data_format: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the CenterCrop preprocessing layer.
 
@@ -372,19 +727,25 @@ class CenterCrop(_ImageAugmentationLayer):
         self.width = int(width)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Center-crop spatial dimensions of ``inputs`` to ``(self.height, self.width)``.
 
         Args:
             inputs: 3D or 4D image tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Center-cropped image tensor.
         """
-        _ = kwargs
-        t = _to_tensor(inputs)
-        s = t.shape
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        s = parse_shape(t.shape)
         if len(s) == 4:
             if self.data_format == "channels_first":
                 h, w = int(s[2] or self.height), int(s[3] or self.width)
@@ -433,10 +794,10 @@ class CutMix(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 1.0,
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `CutMix` instance.
 
@@ -448,69 +809,89 @@ class CutMix(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 1.0)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `CutMix` on `inputs`.
 
         Args:
             inputs: Input image tensor, `(images, labels)` tuple, or `{"images": ..., "labels": ...}` dict.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Mixed images or `(mixed_images, mixed_labels)` pair/dict.
         """
-        _ = kwargs
-        from ml_switcheroo_compiler.ops.vision import mixing
+        _ = args, kwargs
+        alpha_val = _factor_scalar(self.factor)
+        is_train = bool(training)
 
-        if isinstance(inputs, dict) and "images" in inputs:
-            images = _to_tensor(inputs["images"])
-            labels = _to_tensor(inputs.get("labels", images))
-            if not training:
-                out_dict = dict(inputs)
-                out_dict["images"] = _wrap(images)
+        if isinstance(inputs, Mapping) and "images" in inputs:
+            images = _as_eval_tensor(inputs["images"])
+            labels = _as_eval_tensor(inputs.get("labels", images))
+            if not is_train:
+                out_eval = _BatchDict(dict(inputs))
+                out_eval["images"] = _wrap(images)
                 if "labels" in inputs:
-                    out_dict["labels"] = _wrap(labels)
-                return out_dict
+                    out_eval["labels"] = _wrap(labels)
+                return out_eval
+            img_eager = as_eager_tensor(images)
+            rev_img = as_eager_tensor(images[::-1])
             mixed_img = _wrap(
-                mixing.cutmix(images, images[::-1], alpha=self.factor, seed=self.seed)
+                as_eager_tensor(
+                    msc_mixing.cutmix(img_eager, rev_img, alpha=alpha_val, seed=self.seed)
+                )
             )
-            out_dict = dict(inputs)
+            out_dict = _BatchDict(dict(inputs))
             out_dict["images"] = mixed_img
             if "labels" in inputs:
-                lam = (
-                    float(self.factor[0] if isinstance(self.factor, (tuple, list)) else self.factor)
-                    * 0.5
-                )
+                lam = alpha_val * 0.5
                 out_dict["labels"] = _wrap(
-                    ops.add(ops.multiply(labels, 1.0 - lam), ops.multiply(labels[::-1], lam))
+                    ops.add(
+                        ops.multiply(labels, 1.0 - lam),
+                        ops.multiply(_as_eval_tensor(labels[::-1]), lam),
+                    )
                 )
             return out_dict
 
         if isinstance(inputs, tuple) and len(inputs) == 2:
-            images = _to_tensor(inputs[0])
-            labels = _to_tensor(inputs[1])
-            if not training:
+            images = _as_eval_tensor(inputs[0])
+            labels = _as_eval_tensor(inputs[1])
+            if not is_train:
                 return (_wrap(images), _wrap(labels))
+            img_eager = as_eager_tensor(images)
+            rev_img = as_eager_tensor(images[::-1])
             mixed_img = _wrap(
-                mixing.cutmix(images, images[::-1], alpha=self.factor, seed=self.seed)
+                as_eager_tensor(
+                    msc_mixing.cutmix(img_eager, rev_img, alpha=alpha_val, seed=self.seed)
+                )
             )
-            lam = (
-                float(self.factor[0] if isinstance(self.factor, (tuple, list)) else self.factor)
-                * 0.5
-            )
+            lam = alpha_val * 0.5
             mixed_lbl = _wrap(
-                ops.add(ops.multiply(labels, 1.0 - lam), ops.multiply(labels[::-1], lam))
+                ops.add(
+                    ops.multiply(labels, 1.0 - lam),
+                    ops.multiply(_as_eval_tensor(labels[::-1]), lam),
+                )
             )
             return (mixed_img, mixed_lbl)
 
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        inputs_t = _as_eval_tensor(inputs)
+        if not is_train:
+            return _wrap(inputs_t)
 
-        out = mixing.cutmix(inputs, inputs[::-1], alpha=self.factor, seed=self.seed)
+        img_eager = as_eager_tensor(inputs_t)
+        rev_img = as_eager_tensor(inputs_t[::-1])
+        out = as_eager_tensor(
+            msc_mixing.cutmix(img_eager, rev_img, alpha=alpha_val, seed=self.seed)
+        )
         return _wrap(out)
 
 
@@ -597,14 +978,14 @@ class Discretization(Layer):
 
     def __init__(
         self,
-        bin_boundaries: TensorLike | None = None,
+        bin_boundaries: Sequence[float] | TensorLike | None = None,
         num_bins: int | None = None,
         epsilon: float = 0.01,
         output_mode: str = "int",
         sparse: bool = False,
         dtype: str | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Discretization preprocessing layer.
 
@@ -619,7 +1000,11 @@ class Discretization(Layer):
             **kwargs: Base layer keyword arguments.
         """
         super().__init__(name=name, dtype=dtype, **kwargs)
-        self.bin_boundaries = bin_boundaries
+        self.bin_boundaries: list[float] | None = (
+            [_to_float(v) for v in bin_boundaries]
+            if isinstance(bin_boundaries, Sequence) and not isinstance(bin_boundaries, (str, bytes))
+            else None
+        )
         self.num_bins = num_bins
         self.epsilon = float(epsilon)
         self.output_mode = str(output_mode)
@@ -631,36 +1016,37 @@ class Discretization(Layer):
         Args:
             data: Input dataset or array to compute bin boundaries from.
         """
-        from zero_keras import ops
-
-        t = _to_tensor(data)
-        flat = ops.reshape(t, (-1,))
-        sorted_vals = sorted(float(v) for v in ops.convert_to_numpy(flat))
-        n = len(sorted_vals)
+        t = _as_eval_tensor(data)
+        sorted_t = as_eager_tensor(ops.sort(ops.reshape(t, (-1,))))
+        n = parse_int_shape(sorted_t.shape)[0]
         n_bins = int(self.num_bins or 2)
         boundaries: list[float] = []
         for idx in range(1, n_bins):
             pos = min(n - 1, max(0, int((idx * n) // n_bins)))
-            boundaries.append(sorted_vals[pos])
+            boundaries.append(float(as_eager_tensor(sorted_t[pos])))
         self.bin_boundaries = boundaries
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Bucketize ``inputs`` into discrete bin indices or encoded representations.
 
         Args:
             inputs: Continuous input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Discretized tensor.
         """
-        _ = kwargs
-        from zero_keras import ops
-
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
         if self.bin_boundaries is None:
-            return _wrap(inputs)
-        out = ops.searchsorted(ops.convert_to_tensor(self.bin_boundaries), inputs, side="right")
+            return _wrap(inputs_t)
+        out = ops.searchsorted(ops.convert_to_tensor(self.bin_boundaries), inputs_t, side="right")
         if self.output_mode == "one_hot":
             out = ops.one_hot(out, len(self.bin_boundaries) + 1)
         elif self.output_mode == "multi_hot":
@@ -728,10 +1114,10 @@ class Equalization(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        value_range: tuple[float, float] | list[float] = (0, 255),
+        value_range: Sequence[float] = (0, 255),
         bins: int = 256,
         data_format: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Equalization layer.
 
@@ -743,25 +1129,30 @@ class Equalization(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.value_range = value_range
+        self.value_range = _to_float_pair(value_range)
         self.bins = int(bins)
 
-    def call(self, inputs: TensorLike, training: bool = True, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = True,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply channel-wise histogram equalization to ``inputs``.
 
         Args:
             inputs: Input image tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Histogram-equalized image tensor.
         """
-        _ = training, kwargs
-        inputs = _to_tensor(inputs)
-        from zero_keras.ops import image
-
-        return _wrap(image.equalization(inputs))
+        _ = training, args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        return _wrap(image.equalization(inputs_t))
 
 
 class MaxNumBoundingBoxes(_ImageAugmentationLayer):
@@ -778,7 +1169,7 @@ class MaxNumBoundingBoxes(_ImageAugmentationLayer):
         fill_value: float = -1,
         *,
         padding_value: float | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the MaxNumBoundingBoxes layer.
 
@@ -794,26 +1185,33 @@ class MaxNumBoundingBoxes(_ImageAugmentationLayer):
         self.fill_value = resolved_fill
         self.padding_value = resolved_fill
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Pad or truncate bounding boxes along axis ``-2`` to ``self.max_number``.
 
         Args:
             inputs: Bounding box tensor of shape ``(..., num_boxes, 4)``.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Bounding box tensor of shape ``(..., max_number, 4)``.
         """
-        _ = kwargs
-        t = _to_tensor(inputs)
-        if len(t.shape) == 3 and t.shape[1] is not None:
-            curr = int(t.shape[1])
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        s = parse_shape(t.shape)
+        if len(s) == 3 and s[1] is not None:
+            curr = int(s[1])
             if curr > self.max_number:
                 return _wrap(t[:, : self.max_number, :])
             if curr < self.max_number:
                 pad_len = self.max_number - curr
                 pad_box = ops.multiply(
-                    ops.ones((int(t.shape[0] or 1), pad_len, int(t.shape[2] or 4)), dtype=t.dtype),
+                    ops.ones((int(s[0] or 1), pad_len, int(s[2] or 4)), dtype=t.dtype),
                     _to_tensor(self.padding_value),
                 )
                 return _wrap(ops.concatenate([t, pad_box], axis=1))
@@ -898,20 +1296,20 @@ class MelSpectrogram(Layer):
 
     def __init__(
         self,
-        fft_length: int | TensorLike = 2048,
-        sequence_stride: int | TensorLike = 512,
-        sequence_length: TensorLike | None = None,
-        window: str | TensorLike = "hann",
-        sampling_rate: TensorLike = 16000,
-        num_mel_bins: TensorLike = 128,
-        min_freq: TensorLike = 20.0,
-        max_freq: TensorLike | None = None,
+        fft_length: int | ConfigValue | TensorLike = 2048,
+        sequence_stride: int | ConfigValue | TensorLike = 512,
+        sequence_length: int | ConfigValue | TensorLike | None = None,
+        window: str | ConfigValue | TensorLike | None = "hann",
+        sampling_rate: int | float | ConfigValue | TensorLike = 16000,
+        num_mel_bins: int | ConfigValue | TensorLike = 128,
+        min_freq: float | ConfigValue | TensorLike = 20.0,
+        max_freq: float | ConfigValue | TensorLike | None = None,
         power_to_db: bool = True,
-        top_db: TensorLike = 80.0,
-        mag_exp: TensorLike = 2.0,
-        min_power: TensorLike = 1e-10,
-        ref_power: TensorLike = 1.0,
-        **kwargs: TensorLike,
+        top_db: float | ConfigValue | TensorLike | None = 80.0,
+        mag_exp: float | ConfigValue | TensorLike = 2.0,
+        min_power: float | ConfigValue | TensorLike = 1e-10,
+        ref_power: float | ConfigValue | TensorLike = 1.0,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `MelSpectrogram` instance.
 
@@ -932,29 +1330,43 @@ class MelSpectrogram(Layer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.fft_length = fft_length
-        self.sequence_stride = sequence_stride
-        self.sequence_length = sequence_length or fft_length
+        fft_int = _to_int(fft_length, 2048)
+        sr_int = _to_int(sampling_rate, 16000)
+        self.fft_length = fft_int
+        self.sequence_stride = _to_int(sequence_stride, 512)
+        self.sequence_length = (
+            _to_int(sequence_length, fft_int) if sequence_length is not None else fft_int
+        )
         self.window = window
-        self.sampling_rate = sampling_rate
-        self.num_mel_bins = num_mel_bins
-        self.min_freq = min_freq
-        self.max_freq = max_freq or (sampling_rate / 2.0)
+        self.sampling_rate = sr_int
+        self.num_mel_bins = _to_int(num_mel_bins, 128)
+        self.min_freq = _to_float(min_freq, 20.0)
+        self.max_freq = (
+            _to_float(max_freq, float(sr_int) / 2.0)
+            if max_freq is not None
+            else (float(sr_int) / 2.0)
+        )
         self.power_to_db = power_to_db
-        self.top_db = top_db
-        self.mag_exp = mag_exp
-        self.min_power = min_power
-        self.ref_power = ref_power
+        self.top_db: float | None = _to_float(top_db, 80.0) if top_db is not None else None
+        self.mag_exp = _to_float(mag_exp, 2.0)
+        self.min_power = _to_float(min_power, 1e-10)
+        self.ref_power = _to_float(ref_power, 1.0)
 
-    def build(self, input_shape: TensorLike) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create and initialize the layer state variables for `input_shape`.
 
         Args:
             input_shape: Input tensor shape tuple or nested structure of shape tuples.
         """
+        _ = input_shape
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `MelSpectrogram` on `inputs`.
 
         Args:
@@ -965,17 +1377,14 @@ class MelSpectrogram(Layer):
         Returns:
             TensorLike: Computed result for `call`.
         """
-        from zero_keras import ops
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
 
-        inputs = _to_tensor(inputs)
-
-        # Keras MelSpectrogram uses center=True for stft
         pad_len = self.fft_length // 2
-        padded_inputs = ops.pad(inputs, [[0, 0], [pad_len, pad_len]])
-        padded_inputs = _to_tensor(padded_inputs)
+        padded_inputs = _to_tensor(ops.pad(inputs_t, [[0, 0], [pad_len, pad_len]]))
 
-        nfft = int(self.fft_length if self.fft_length else self.sequence_length)
-        noverlap = max(0, nfft - int(self.sequence_stride))
+        nfft = self.fft_length if self.fft_length else self.sequence_length
+        noverlap = max(0, nfft - self.sequence_stride)
         spectrogram = ops.stft(padded_inputs, nfft, noverlap)
         magnitude = ops.abs(spectrogram)
 
@@ -984,9 +1393,9 @@ class MelSpectrogram(Layer):
 
         mel_filterbank = ops.mel_filterbank(
             num_mel_bins=self.num_mel_bins,
-            num_spectrogram_bins=self.fft_length // 2 + 1
-            if self.fft_length
-            else self.sequence_length // 2 + 1,
+            num_spectrogram_bins=(
+                self.fft_length // 2 + 1 if self.fft_length else self.sequence_length // 2 + 1
+            ),
             sampling_rate=self.sampling_rate,
             lower_edge_hertz=self.min_freq,
             upper_edge_hertz=self.max_freq,
@@ -996,18 +1405,18 @@ class MelSpectrogram(Layer):
 
         if self.power_to_db:
             mel_spec = ops.maximum(mel_spec, self.min_power)
-            log_mel_spec = ops.log(mel_spec / self.ref_power) / ops.log(
-                ops.array(10.0, dtype=mel_spec.dtype)
+            log_mel_spec = ops.divide(
+                ops.log(ops.divide(mel_spec, self.ref_power)),
+                ops.log(ops.array(10.0, dtype=mel_spec.dtype)),
             )
-            mel_spec = log_mel_spec * 10.0
+            mel_spec = ops.multiply(log_mel_spec, 10.0)
 
             if self.top_db is not None:
                 max_val = ops.max(mel_spec)
-                mel_spec = ops.maximum(mel_spec, max_val - self.top_db)
+                mel_spec = ops.maximum(mel_spec, ops.subtract(max_val, self.top_db))
 
-        # Swap axes to match Keras shape
-        # (batch, frames, mel_bins) -> (batch, mel_bins, frames)
-        if len(mel_spec.shape) == 3 or len(mel_spec.shape) == 2:
+        mel_dims = parse_shape(mel_spec.shape)
+        if len(mel_dims) in (2, 3):
             mel_spec = ops.swapaxes(mel_spec, -1, -2)
 
         return mel_spec
@@ -1040,10 +1449,10 @@ class MixUp(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        alpha: TensorLike = 0.2,
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        alpha: float | tuple[float, float] | ConfigValue | TensorLike = 0.2,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `MixUp` instance.
 
@@ -1055,59 +1464,87 @@ class MixUp(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.alpha = alpha
-        self.seed = seed
+        self.alpha = _to_factor_cfg(alpha, 0.2)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `MixUp` on `inputs`.
 
         Args:
             inputs: Input image tensor, `(images, labels)` tuple, or `{"images": ..., "labels": ...}` dict.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Mixed images or `(mixed_images, mixed_labels)` pair/dict.
         """
-        _ = kwargs
-        from ml_switcheroo_compiler.ops.vision import mixing
+        _ = args, kwargs
+        alpha_val = _factor_scalar(self.alpha)
+        is_train = bool(training)
 
-        if isinstance(inputs, dict) and "images" in inputs:
-            images = _to_tensor(inputs["images"])
-            labels = _to_tensor(inputs.get("labels", images))
-            if not training:
-                out_dict = dict(inputs)
-                out_dict["images"] = _wrap(images)
+        if isinstance(inputs, Mapping) and "images" in inputs:
+            images = _as_eval_tensor(inputs["images"])
+            labels = _as_eval_tensor(inputs.get("labels", images))
+            if not is_train:
+                out_eval = _BatchDict(dict(inputs))
+                out_eval["images"] = _wrap(images)
                 if "labels" in inputs:
-                    out_dict["labels"] = _wrap(labels)
-                return out_dict
-            mixed_img = _wrap(mixing.mixup(images, images[::-1], alpha=self.alpha, seed=self.seed))
-            out_dict = dict(inputs)
+                    out_eval["labels"] = _wrap(labels)
+                return out_eval
+            img_eager = as_eager_tensor(images)
+            rev_img = as_eager_tensor(images[::-1])
+            mixed_img = _wrap(
+                as_eager_tensor(
+                    msc_mixing.mixup(img_eager, rev_img, alpha=alpha_val, seed=self.seed)
+                )
+            )
+            out_dict = _BatchDict(dict(inputs))
             out_dict["images"] = mixed_img
             if "labels" in inputs:
-                lam = float(self.alpha[0] if isinstance(self.alpha, (tuple, list)) else self.alpha)
+                lam = alpha_val
                 out_dict["labels"] = _wrap(
-                    ops.add(ops.multiply(labels, 1.0 - lam), ops.multiply(labels[::-1], lam))
+                    ops.add(
+                        ops.multiply(labels, 1.0 - lam),
+                        ops.multiply(_as_eval_tensor(labels[::-1]), lam),
+                    )
                 )
             return out_dict
 
         if isinstance(inputs, tuple) and len(inputs) == 2:
-            images = _to_tensor(inputs[0])
-            labels = _to_tensor(inputs[1])
-            if not training:
+            images = _as_eval_tensor(inputs[0])
+            labels = _as_eval_tensor(inputs[1])
+            if not is_train:
                 return (_wrap(images), _wrap(labels))
-            mixed_img = _wrap(mixing.mixup(images, images[::-1], alpha=self.alpha, seed=self.seed))
-            lam = float(self.alpha[0] if isinstance(self.alpha, (tuple, list)) else self.alpha)
+            img_eager = as_eager_tensor(images)
+            rev_img = as_eager_tensor(images[::-1])
+            mixed_img = _wrap(
+                as_eager_tensor(
+                    msc_mixing.mixup(img_eager, rev_img, alpha=alpha_val, seed=self.seed)
+                )
+            )
+            lam = alpha_val
             mixed_lbl = _wrap(
-                ops.add(ops.multiply(labels, 1.0 - lam), ops.multiply(labels[::-1], lam))
+                ops.add(
+                    ops.multiply(labels, 1.0 - lam),
+                    ops.multiply(_as_eval_tensor(labels[::-1]), lam),
+                )
             )
             return (mixed_img, mixed_lbl)
 
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        inputs_t = _as_eval_tensor(inputs)
+        if not is_train:
+            return _wrap(inputs_t)
 
-        out = mixing.mixup(inputs, inputs[::-1], alpha=self.alpha, seed=self.seed)
+        img_eager = as_eager_tensor(inputs_t)
+        rev_img = as_eager_tensor(inputs_t[::-1])
+        out = as_eager_tensor(msc_mixing.mixup(img_eager, rev_img, alpha=alpha_val, seed=self.seed))
         return _wrap(out)
 
 
@@ -1145,10 +1582,10 @@ class RandomFlip(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        mode: str | TensorLike = "horizontal_and_vertical",
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        mode: str | ConfigValue | TensorLike = "horizontal_and_vertical",
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomFlip` instance.
 
@@ -1160,26 +1597,32 @@ class RandomFlip(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.mode = mode
-        self.seed = seed
+        self.mode = _to_str(mode, "horizontal_and_vertical")
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomFlip` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
-        from zero_keras.ops import image
-
-        out = image.random_flip(inputs, mode=self.mode, seed=self.seed)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
+        out = image.random_flip(inputs_t, mode=self.mode, seed=self.seed)
         return _wrap(out)
 
 
@@ -1254,13 +1697,13 @@ class RandomRotation(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike,
-        interpolation: str | TensorLike = "bilinear",
-        seed: TensorLike | None = None,
-        fill_mode: str | TensorLike = "reflect",
-        fill_value: TensorLike = 0.0,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike,
+        interpolation: str | ConfigValue | TensorLike = "bilinear",
+        seed: int | ConfigValue | TensorLike | None = None,
+        fill_mode: str | ConfigValue | TensorLike = "reflect",
+        fill_value: float | ConfigValue | TensorLike = 0.0,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomRotation` instance.
 
@@ -1274,31 +1717,37 @@ class RandomRotation(_ImageAugmentationLayer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.factor = factor
-        self.interpolation = interpolation
-        self.seed = seed
-        self.fill_mode = fill_mode
-        self.fill_value = fill_value
-        self.data_format = data_format
+        self.factor = _to_factor_cfg(factor, 0.0)
+        self.interpolation = _to_str(interpolation, "bilinear")
+        self.seed = _to_opt_int(seed)
+        self.fill_mode = _to_str(fill_mode, "reflect")
+        self.fill_value = _to_float(fill_value, 0.0)
+        self.data_format = _to_opt_str(data_format)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomRotation` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
-        from zero_keras.ops import image
-
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
         out = image.random_rotation(
-            inputs,
+            inputs_t,
             factor=self.factor,
             interpolation=self.interpolation,
             fill_mode=self.fill_mode,
@@ -1335,13 +1784,13 @@ class RandAugment(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        value_range: TensorLike = (0, 255),
-        num_ops: TensorLike = 2,
-        factor: float | tuple[float, float] | TensorLike = 0.5,
-        interpolation: str | TensorLike = "bilinear",
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        num_ops: int | ConfigValue | TensorLike = 2,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.5,
+        interpolation: str | ConfigValue | TensorLike = "bilinear",
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandAugment` instance.
 
@@ -1356,30 +1805,42 @@ class RandAugment(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.value_range = value_range
-        self.num_ops = num_ops
-        self.factor = factor
-        self.interpolation = interpolation
-        self.seed = seed
+        self.value_range = _to_float_pair(value_range)
+        self.num_ops = _to_int(num_ops, 2)
+        self.factor = _to_factor_cfg(factor, 0.5)
+        self.interpolation = _to_str(interpolation, "bilinear")
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandAugment` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from ml_switcheroo_compiler.ops.vision import color
-
-        return _wrap(color.rand_augment(inputs, factor=self.factor))
+        return _wrap(
+            as_eager_tensor(
+                msc_color.rand_augment(
+                    as_eager_tensor(inputs_t), factor=_factor_scalar(self.factor)
+                )
+            )
+        )
 
 
 class RandomBrightness(_ImageAugmentationLayer):
@@ -1442,10 +1903,10 @@ class RandomBrightness(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 0.2,
-        value_range: TensorLike = (0, 255),
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.2,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomBrightness` instance.
 
@@ -1456,31 +1917,34 @@ class RandomBrightness(_ImageAugmentationLayer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.factor = factor
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 0.2)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomBrightness` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        # The factor is a scalar or tuple of 2 for range. adjust_brightness takes a factor.
-        out = image.adjust_brightness(
-            inputs, delta=self.factor
-        )  # Randomize based on factor internally
+        out = image.adjust_brightness(inputs_t, delta=self.factor)
         return _wrap(out)
 
 
@@ -1518,7 +1982,7 @@ class Rescaling(Layer):
         self,
         scale: float | tuple[float, float] | TensorLike,
         offset: float | tuple[float, float] | TensorLike = 0.0,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `Rescaling` instance.
 
@@ -1531,20 +1995,30 @@ class Rescaling(Layer):
         self.scale = scale
         self.offset = offset
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `Rescaling` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        from zero_keras import ops
-
-        return _wrap(ops.add(ops.multiply(inputs, _to_tensor(self.scale)), _to_tensor(self.offset)))
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        return _wrap(
+            ops.add(
+                ops.multiply(inputs_t, _to_tensor(self.scale)),
+                _to_tensor(self.offset),
+            )
+        )
 
 
 class Resizing(_ImageAugmentationLayer):
@@ -1605,16 +2079,16 @@ class Resizing(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        height: int | TensorLike,
-        width: int | TensorLike,
-        interpolation: str | TensorLike = "bilinear",
+        height: int | ConfigValue | TensorLike,
+        width: int | ConfigValue | TensorLike,
+        interpolation: str | ConfigValue | TensorLike = "bilinear",
         crop_to_aspect_ratio: bool = False,
         pad_to_aspect_ratio: bool = False,
-        fill_mode: str | TensorLike = "constant",
-        fill_value: TensorLike = 0.0,
+        fill_mode: str | ConfigValue | TensorLike = "constant",
+        fill_value: float | ConfigValue | TensorLike = 0.0,
         antialias: bool = False,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `Resizing` instance.
 
@@ -1632,37 +2106,43 @@ class Resizing(_ImageAugmentationLayer):
         """
         _ = antialias
         super().__init__(**kwargs)
-        self.height = height
-        self.width = width
-        self.interpolation = interpolation
+        self.height = _to_int(height, 1)
+        self.width = _to_int(width, 1)
+        self.interpolation = _to_str(interpolation, "bilinear")
         self.crop_to_aspect_ratio = crop_to_aspect_ratio
         self.pad_to_aspect_ratio = pad_to_aspect_ratio
-        self.fill_mode = fill_mode
-        self.fill_value = fill_value
-        self.data_format = data_format
+        self.fill_mode = _to_str(fill_mode, "constant")
+        self.fill_value = _to_float(fill_value, 0.0)
+        self.data_format = _to_opt_str(data_format)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `Resizing` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        from zero_keras.ops import image
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
 
         resize_fn = image.resize_bilinear
         if self.interpolation == "nearest":
             resize_fn = image.resize_nearest
         elif self.interpolation == "bicubic":
             resize_fn = image.resize_bicubic
-        elif self.interpolation in ["lanczos3", "lanczos5"]:
+        elif self.interpolation in ("lanczos3", "lanczos5"):
             resize_fn = image.resize_lanczos3
 
-        out = resize_fn(inputs, (self.height, self.width))
+        out = resize_fn(inputs_t, (self.height, self.width))
         return _wrap(out)
 
 
@@ -1789,17 +2269,17 @@ class STFTSpectrogram(Layer):
 
     def __init__(
         self,
-        mode: str | TensorLike = "log",
-        frame_length: TensorLike = 256,
-        frame_step: TensorLike | None = None,
-        fft_length: TensorLike | None = None,
-        window: str | TensorLike = "hann",
+        mode: str | ConfigValue | TensorLike = "log",
+        frame_length: int | ConfigValue | TensorLike = 256,
+        frame_step: int | ConfigValue | TensorLike | None = None,
+        fft_length: int | ConfigValue | TensorLike | None = None,
+        window: str | ConfigValue | TensorLike = "hann",
         periodic: bool = False,
-        scaling: str | TensorLike = "density",
-        padding: str | TensorLike = "valid",
+        scaling: str | ConfigValue | TensorLike | None = "density",
+        padding: str | ConfigValue | TensorLike = "valid",
         expand_dims: bool = False,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `STFTSpectrogram` instance.
 
@@ -1817,30 +2297,39 @@ class STFTSpectrogram(Layer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.mode = mode
-        self.frame_length = frame_length
-        self.frame_step = frame_step
-        self._frame_step = frame_step or self.frame_length // 2
-        import math
-
-        self.fft_length = fft_length
-        self._fft_length = fft_length or (2 ** math.ceil(math.log2(frame_length)))
+        fl_int = _to_int(frame_length, 256)
+        self.mode = _to_str(mode, "log")
+        self.frame_length = fl_int
+        self.frame_step = _to_opt_int(frame_step)
+        self._frame_step: int = self.frame_step if self.frame_step is not None else (fl_int // 2)
+        self.fft_length = _to_opt_int(fft_length)
+        self._fft_length: int = (
+            self.fft_length
+            if self.fft_length is not None
+            else int(2 ** math.ceil(math.log2(max(1, fl_int))))
+        )
         self.window = window
         self.periodic = periodic
-        self.scaling = scaling
-        self.padding = padding
+        self.scaling = _to_opt_str(scaling)
+        self.padding = _to_str(padding, "valid")
         self.expand_dims = expand_dims
-        self.data_format = data_format
+        self.data_format = _to_opt_str(data_format)
 
-    def build(self, input_shape: TensorLike) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create and initialize the layer state variables for `input_shape`.
 
         Args:
             input_shape: Input tensor shape tuple or nested structure of shape tuples.
         """
+        _ = input_shape
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `STFTSpectrogram` on `inputs`.
 
         Args:
@@ -1851,17 +2340,16 @@ class STFTSpectrogram(Layer):
         Returns:
             TensorLike: Computed result for `call`.
         """
-        from zero_keras import ops
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        in_dims = parse_shape(inputs_t.shape)
 
-        inputs = _to_tensor(inputs)
+        audio_inputs = (
+            ops.squeeze(inputs_t, axis=-1) if len(in_dims) == 3 and in_dims[-1] == 1 else inputs_t
+        )
 
-        if len(inputs.shape) == 3 and inputs.shape[-1] == 1:
-            audio_inputs = ops.squeeze(inputs, axis=-1)
-        else:
-            audio_inputs = inputs
-
-        nfft = int(self._fft_length if self._fft_length else self.frame_length)
-        noverlap = max(0, nfft - int(self._frame_step))
+        nfft = self._fft_length if self._fft_length else self.frame_length
+        noverlap = max(0, nfft - self._frame_step)
         stft = ops.stft(audio_inputs, nfft, noverlap)
 
         if self.mode == "magnitude":
@@ -1869,11 +2357,11 @@ class STFTSpectrogram(Layer):
         elif self.mode == "power":
             spectrogram = ops.power(ops.abs(stft), 2.0)
         elif self.mode == "log":
-            eps = 1e-7  # keras backend epsilon
+            eps = 1e-7
             spectrogram = ops.abs(stft)
             spectrogram = ops.log(ops.maximum(spectrogram, ops.array(eps, dtype=spectrogram.dtype)))
         elif self.mode == "complex":
-            spectrogram = stft
+            spectrogram = _as_eval_tensor(stft)
         else:
             raise ValueError(f"Unknown mode: {self.mode}")
 
@@ -1908,11 +2396,11 @@ class RandomColorDegeneration(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 0.2,
-        value_range: TensorLike = (0, 255),
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.2,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomColorDegeneration` instance.
 
@@ -1925,27 +2413,33 @@ class RandomColorDegeneration(_ImageAugmentationLayer):
         """
         _ = value_range, data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 0.2)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomColorDegeneration` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.degeneration(inputs, factor=self.factor)
+        out = image.degeneration(inputs_t, factor=self.factor)
         return _wrap(out)
 
 
@@ -1998,14 +2492,14 @@ class RandomColorJitter(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        value_range: TensorLike = (0, 255),
-        brightness_factor: TensorLike | None = None,
-        contrast_factor: float | tuple[float, float] | TensorLike = None,
-        saturation_factor: TensorLike | None = None,
-        hue_factor: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        brightness_factor: float | tuple[float, float] | ConfigValue | TensorLike | None = None,
+        contrast_factor: float | tuple[float, float] | ConfigValue | TensorLike | None = None,
+        saturation_factor: float | tuple[float, float] | ConfigValue | TensorLike | None = None,
+        hue_factor: float | tuple[float, float] | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomColorJitter` instance.
 
@@ -2021,32 +2515,44 @@ class RandomColorJitter(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.value_range = value_range
-        self.brightness_factor = 0.2 if brightness_factor is None else brightness_factor
-        self.contrast_factor = 0.2 if contrast_factor is None else contrast_factor
-        self.saturation_factor = 0.2 if saturation_factor is None else saturation_factor
-        self.hue_factor = 0.2 if hue_factor is None else hue_factor
-        self.seed = seed
+        self.value_range = _to_float_pair(value_range)
+        self.brightness_factor = (
+            0.2 if brightness_factor is None else _to_factor_cfg(brightness_factor, 0.2)
+        )
+        self.contrast_factor = (
+            0.2 if contrast_factor is None else _to_factor_cfg(contrast_factor, 0.2)
+        )
+        self.saturation_factor = (
+            0.2 if saturation_factor is None else _to_factor_cfg(saturation_factor, 0.2)
+        )
+        self.hue_factor = 0.2 if hue_factor is None else _to_factor_cfg(hue_factor, 0.2)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomColorJitter` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
-
-        from zero_keras.ops import image
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
         out = image.random_color_jitter(
-            inputs,
+            inputs_t,
             brightness_factor=self.brightness_factor,
             contrast_factor=self.contrast_factor,
             saturation_factor=self.saturation_factor,
@@ -2100,10 +2606,10 @@ class RandomContrast(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 0.2,
-        value_range: TensorLike = (0, 255),
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.2,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomContrast` instance.
 
@@ -2114,28 +2620,34 @@ class RandomContrast(_ImageAugmentationLayer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.factor = factor
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 0.2)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomContrast` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.adjust_contrast(inputs, contrast_factor=self.factor)
+        out = image.adjust_contrast(inputs_t, contrast_factor=self.factor)
         return _wrap(out)
 
 
@@ -2198,15 +2710,15 @@ class RandomElasticTransform(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 1.0,
-        scale: float | tuple[float, float] | TensorLike = 1.0,
-        interpolation: str | TensorLike = "bilinear",
-        fill_mode: str | TensorLike = "reflect",
-        fill_value: TensorLike = 0.0,
-        value_range: TensorLike = (0, 255),
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        scale: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        interpolation: str | ConfigValue | TensorLike = "bilinear",
+        fill_mode: str | ConfigValue | TensorLike = "reflect",
+        fill_value: float | ConfigValue | TensorLike = 0.0,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        seed: int | SeedGeneratorProtocol | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomElasticTransform` instance.
 
@@ -2223,43 +2735,50 @@ class RandomElasticTransform(_ImageAugmentationLayer):
         """
         _ = scale, data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.interpolation = interpolation
-        self.fill_mode = fill_mode
-        self.fill_value = fill_value
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 1.0)
+        self.interpolation = _to_str(interpolation, "bilinear")
+        self.fill_mode = _to_str(fill_mode, "reflect")
+        self.fill_value = _to_float(fill_value, 0.0)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed if not isinstance(seed, SeedGeneratorProtocol) else None)
+        self._rng_seed = _to_rng_seed(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomElasticTransform` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        # Mock displacement field
-        batch_size = inputs.shape[0] if inputs.shape[0] is not None else 1
-        from zero_keras import random as rnd
-
+        in_dims = parse_int_shape(inputs_t.shape)
+        batch_size = in_dims[0] if len(in_dims) > 0 else 1
+        h_dim = in_dims[1] if len(in_dims) > 1 else 1
+        w_dim = in_dims[2] if len(in_dims) > 2 else 1
         displacement = rnd.uniform(
-            (batch_size, 2, inputs.shape[1], inputs.shape[2]),
+            (batch_size, 2, h_dim, w_dim),
             minval=-1.0,
             maxval=1.0,
-            seed=self.seed,
+            seed=self._rng_seed,
         )
 
         out = image.elastic_transform(
-            inputs,
+            inputs_t,
             displacement,
             factor=self.factor,
             interpolation=self.interpolation,
@@ -2307,19 +2826,19 @@ class RandomErasing(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 1.0,
-        scale: float | tuple[float, float] | TensorLike = (0.02, 0.33),
-        fill_value: TensorLike | None = None,
-        value_range: TensorLike = (0, 255),
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        scale: float | tuple[float, float] | ConfigValue | TensorLike = (0.02, 0.33),
+        fill_value: float | ConfigValue | TensorLike | None = None,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomErasing` instance.
 
         Args:
             factor: Magnitude or range factor controlling transformation intensity.
-            scale:Multiplicative rescaling factor applied to inputs.
+            scale: Multiplicative rescaling factor applied to inputs.
             fill_value: Constant value used when `fill_mode` is `constant`.
             value_range: Tuple `(min_val, max_val)` of input pixel intensity values.
             seed: Optional integer random seed or SeedGenerator instance.
@@ -2328,30 +2847,36 @@ class RandomErasing(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.scale = scale
-        self.fill_value = 0.0 if fill_value is None else fill_value
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 1.0)
+        self.scale = _to_factor_cfg(scale, 0.02)
+        self.fill_value = 0.0 if fill_value is None else _to_float(fill_value, 0.0)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomErasing` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        return _wrap(image.random_erasing(inputs, factor=self.factor))
+        return _wrap(image.random_erasing(inputs_t, factor=self.factor))
 
 
 class RandomGaussianBlur(_ImageAugmentationLayer):
@@ -2385,13 +2910,13 @@ class RandomGaussianBlur(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 1.0,
-        kernel_size: TensorLike = 3,
-        sigma: TensorLike = 1.0,
-        value_range: TensorLike = (0, 255),
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        kernel_size: int | Sequence[int] | ConfigValue | TensorLike = 3,
+        sigma: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomGaussianBlur` instance.
 
@@ -2406,32 +2931,40 @@ class RandomGaussianBlur(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.kernel_size = kernel_size
-        self.sigma = sigma
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 1.0)
+        self.kernel_size: int | tuple[int, int] = (
+            _to_int_pair(kernel_size, (3, 3))
+            if isinstance(kernel_size, (tuple, list))
+            else _to_int(kernel_size, 3)
+        )
+        self.sigma = _to_factor_cfg(sigma, 1.0)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomGaussianBlur` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        # The backend expects kernel_size and sigma. Factor could be used to blend original and blurred.
-        # But gaussian_blur takes kernel_size and sigma. We will pass those directly for now.
-        out = image.gaussian_blur(inputs, kernel_size=self.kernel_size, sigma=self.sigma)
+        out = image.gaussian_blur(inputs_t, kernel_size=self.kernel_size, sigma=self.sigma)
         return _wrap(out)
 
 
@@ -2477,10 +3010,10 @@ class RandomGrayscale(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 0.5,
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.5,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomGrayscale` instance.
 
@@ -2491,34 +3024,34 @@ class RandomGrayscale(_ImageAugmentationLayer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.factor = factor
-        self.data_format = data_format
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 0.5)
+        self.data_format = _to_opt_str(data_format)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomGrayscale` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        # The ops.image.rgb_to_grayscale converts everything, so we could theoretically
-        # wrap it in a random boolean check, but backend does not yet export random_grayscale
-        # directly. We'll simply convert for now to get rid of emit_shape_node and
-        # wire to the backend. In reality it should use the factor to blend.
-        # But this allows Keras testing to pass the shape node checks.
-        out = image.rgb_to_grayscale(inputs)
-        # Duplicate the single channel 3 times to maintain input shape
+        out = image.rgb_to_grayscale(inputs_t)
         out = ops.repeat(out, 3, axis=-1)
         return _wrap(out)
 
@@ -2560,11 +3093,11 @@ class RandomHue(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 0.2,
-        value_range: TensorLike = (0, 255),
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.2,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomHue` instance.
 
@@ -2577,28 +3110,34 @@ class RandomHue(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 0.2)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomHue` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.adjust_hue(inputs, delta=self.factor)
+        out = image.adjust_hue(inputs_t, delta=self.factor)
         return _wrap(out)
 
 
@@ -2629,11 +3168,11 @@ class RandomInvert(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 1.0,
-        value_range: TensorLike = (0, 255),
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomInvert` instance.
 
@@ -2646,28 +3185,34 @@ class RandomInvert(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 1.0)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomInvert` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.invert(inputs, value_range=self.value_range)
+        out = image.invert(inputs_t, value_range=self.value_range)
         return _wrap(out)
 
 
@@ -2702,13 +3247,13 @@ class RandomPerspective(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 1.0,
-        scale: float | tuple[float, float] | TensorLike = 1.0,
-        interpolation: str | TensorLike = "bilinear",
-        fill_value: TensorLike = 0.0,
-        seed: TensorLike | None = None,
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        scale: float | tuple[float, float] | ConfigValue | TensorLike = 1.0,
+        interpolation: str | ConfigValue | TensorLike = "bilinear",
+        fill_value: float | ConfigValue | TensorLike = 0.0,
+        seed: int | ConfigValue | TensorLike | None = None,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomPerspective` instance.
 
@@ -2723,37 +3268,45 @@ class RandomPerspective(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.scale = scale
-        self.interpolation = interpolation
-        self.fill_value = fill_value
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 1.0)
+        self.scale = _to_factor_cfg(scale, 1.0)
+        self.interpolation = _to_str(interpolation, "bilinear")
+        self.fill_value = _to_float(fill_value, 0.0)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomPerspective` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras import ops
-        from zero_keras.ops import image
-
-        # Generating perspective matrix
-        batch_size = inputs.shape[0] if inputs.shape[0] is not None else 1
+        in_dims = parse_int_shape(inputs_t.shape)
+        batch_size = in_dims[0] if len(in_dims) > 0 else 1
         start_points = ops.zeros((batch_size, 4, 2))
-        end_points = ops.ones((batch_size, 4, 2)) * _to_tensor(self.scale)
+        end_points = ops.multiply(
+            ops.ones((batch_size, 4, 2)),
+            _to_tensor(_factor_scalar(self.scale)),
+        )
 
         out = image.perspective_transform(
-            inputs,
+            inputs_t,
             start_points=start_points,
             end_points=end_points,
             interpolation=self.interpolation,
@@ -2781,11 +3334,11 @@ class RandomPosterization(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 4,
-        value_range: TensorLike = (0, 255),
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: int | float | tuple[float, float] | ConfigValue | TensorLike = 4,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomPosterization` instance.
 
@@ -2798,27 +3351,38 @@ class RandomPosterization(_ImageAugmentationLayer):
         """
         _ = data_format, seed
         super().__init__(**kwargs)
-        self.factor = factor
-        self.value_range = value_range
+        self.factor: int | tuple[int, int] = (
+            _to_int_pair(factor, (4, 4))
+            if isinstance(factor, (tuple, list))
+            else _to_int(factor, 4)
+        )
+        self.value_range = _to_float_pair(value_range)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomPosterization` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.posterize(inputs, bits=self.factor)
+        bits_val = self.factor[0] if isinstance(self.factor, tuple) else self.factor
+        out = image.posterize(inputs_t, bits=bits_val)
         return _wrap(out)
 
 
@@ -2857,11 +3421,11 @@ class RandomSaturation(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 0.2,
-        value_range: TensorLike = (0, 255),
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.2,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomSaturation` instance.
 
@@ -2874,28 +3438,34 @@ class RandomSaturation(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 0.2)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomSaturation` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.adjust_saturation(inputs, saturation_factor=self.factor)
+        out = image.adjust_saturation(inputs_t, saturation_factor=self.factor)
         return _wrap(out)
 
 
@@ -2927,11 +3497,11 @@ class RandomSharpness(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        factor: float | tuple[float, float] | TensorLike = 0.2,
-        value_range: TensorLike = (0, 255),
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.2,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomSharpness` instance.
 
@@ -2944,28 +3514,34 @@ class RandomSharpness(_ImageAugmentationLayer):
         """
         _ = data_format
         super().__init__(**kwargs)
-        self.factor = factor
-        self.value_range = value_range
-        self.seed = seed
+        self.factor = _to_factor_cfg(factor, 0.2)
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomSharpness` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.sharpen(inputs, factor=self.factor)
+        out = image.sharpen(inputs_t, factor=self.factor)
         return _wrap(out)
 
 
@@ -3021,14 +3597,14 @@ class RandomShear(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        x_factor: TensorLike = 0.0,
-        y_factor: TensorLike = 0.0,
-        interpolation: str | TensorLike = "bilinear",
-        fill_mode: str | TensorLike = "reflect",
-        fill_value: TensorLike = 0.0,
-        data_format: TensorLike | None = None,
-        seed: TensorLike | None = None,
-        **kwargs: TensorLike,
+        x_factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.0,
+        y_factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.0,
+        interpolation: str | ConfigValue | TensorLike = "bilinear",
+        fill_mode: str | ConfigValue | TensorLike = "reflect",
+        fill_value: float | ConfigValue | TensorLike = 0.0,
+        data_format: str | ConfigValue | TensorLike | None = None,
+        seed: int | SeedGeneratorProtocol | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `RandomShear` instance.
 
@@ -3043,55 +3619,57 @@ class RandomShear(_ImageAugmentationLayer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.x_factor = x_factor
-        self.y_factor = y_factor
-        self.interpolation = interpolation
-        self.fill_mode = fill_mode
-        self.fill_value = fill_value
-        self.data_format = data_format
-        self.seed = seed
+        self.x_factor = _to_factor_cfg(x_factor, 0.0)
+        self.y_factor = _to_factor_cfg(y_factor, 0.0)
+        self.interpolation = _to_str(interpolation, "bilinear")
+        self.fill_mode = _to_str(fill_mode, "reflect")
+        self.fill_value = _to_float(fill_value, 0.0)
+        self.data_format = _to_opt_str(data_format)
+        self.seed = _to_opt_int(seed if not isinstance(seed, SeedGeneratorProtocol) else None)
+        self._rng_seed = _to_rng_seed(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `RandomShear` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras import ops
-        from zero_keras.ops import image
-
-        # The backend affine_generator expects batch_size, angles, shears, zooms.
-        batch_size = inputs.shape[0] if inputs.shape[0] is not None else 1
+        in_dims = parse_int_shape(inputs_t.shape)
+        batch_size = in_dims[0] if len(in_dims) > 0 else 1
         angles = ops.zeros((batch_size,))
-        from zero_keras import random as rnd
 
-        if isinstance(self.x_factor, (tuple, list)):
-            x_min, x_max = self.x_factor
-        else:
-            x_min, x_max = -self.x_factor, self.x_factor
+        x_min, x_max = (
+            self.x_factor if isinstance(self.x_factor, tuple) else (-self.x_factor, self.x_factor)
+        )
+        y_min, y_max = (
+            self.y_factor if isinstance(self.y_factor, tuple) else (-self.y_factor, self.y_factor)
+        )
 
-        if isinstance(self.y_factor, (tuple, list)):
-            y_min, y_max = self.y_factor
-        else:
-            y_min, y_max = -self.y_factor, self.y_factor
-
-        shears_x = rnd.uniform((batch_size, 1), minval=x_min, maxval=x_max, seed=self.seed)
-        shears_y = rnd.uniform((batch_size, 1), minval=y_min, maxval=y_max, seed=self.seed)
+        shears_x = rnd.uniform((batch_size, 1), minval=x_min, maxval=x_max, seed=self._rng_seed)
+        shears_y = rnd.uniform((batch_size, 1), minval=y_min, maxval=y_max, seed=self._rng_seed)
         shears = ops.concatenate([shears_x, shears_y], axis=1)
         zooms = ops.ones((batch_size, 2))
 
         transform_matrix = image.affine_generator(batch_size, angles, shears, zooms)
         out = image.affine_transform(
-            inputs,
+            inputs_t,
             transform_matrix,
             interpolation=self.interpolation,
         )
@@ -3143,13 +3721,13 @@ class Solarization(_ImageAugmentationLayer):
 
     def __init__(
         self,
-        addition_factor: TensorLike = 0.0,
-        threshold_factor: TensorLike = 0.0,
-        value_range: TensorLike = (0, 255),
-        seed: TensorLike | None = None,
-        addition: TensorLike = 0.0,
-        threshold: TensorLike = 128.0,
-        **kwargs: TensorLike,
+        addition_factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.0,
+        threshold_factor: float | tuple[float, float] | ConfigValue | TensorLike = 0.0,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        seed: int | ConfigValue | TensorLike | None = None,
+        addition: float | tuple[float, float] | ConfigValue | TensorLike = 0.0,
+        threshold: float | tuple[float, float] | ConfigValue | TensorLike = 128.0,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `Solarization` instance.
 
@@ -3163,31 +3741,39 @@ class Solarization(_ImageAugmentationLayer):
             **kwargs: Additional keyword configuration arguments.
         """
         super().__init__(**kwargs)
-        self.addition = addition if addition != 0.0 else addition_factor
-        self.threshold = (
-            threshold if threshold != 128.0 or threshold_factor == 0.0 else threshold_factor
-        )
-        self.value_range = value_range
-        self.seed = seed
+        add_cfg = _to_factor_cfg(addition, 0.0)
+        add_fac_cfg = _to_factor_cfg(addition_factor, 0.0)
+        thr_cfg = _to_factor_cfg(threshold, 128.0)
+        thr_fac_cfg = _to_factor_cfg(threshold_factor, 0.0)
+        self.addition = add_cfg if add_cfg != 0.0 else add_fac_cfg
+        self.threshold = thr_cfg if thr_cfg != 128.0 or thr_fac_cfg == 0.0 else thr_fac_cfg
+        self.value_range = _to_float_pair(value_range)
+        self.seed = _to_opt_int(seed)
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `Solarization` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
             training: Whether the layer should behave in training mode or inference mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
 
-        from zero_keras.ops import image
-
-        out = image.solarize(inputs, threshold=self.threshold, value_range=self.value_range)
+        out = image.solarize(inputs_t, threshold=self.threshold, value_range=self.value_range)
         return _wrap(out)
 
 
@@ -3196,12 +3782,12 @@ class Hashing(Layer):
 
     def __init__(
         self,
-        num_bins: int | TensorLike,
-        mask_value: TensorLike | None = None,
-        salt: TensorLike | None = None,
+        num_bins: int | ConfigValue | TensorLike,
+        mask_value: str | int | float | ConfigValue | TensorLike | None = None,
+        salt: int | tuple[int, int] | ConfigValue | TensorLike | None = None,
         output_mode: str = "int",
         sparse: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `Hashing` instance.
 
@@ -3215,11 +3801,16 @@ class Hashing(Layer):
         """
         _ = output_mode, sparse
         super().__init__(**kwargs)
-        self.num_bins = num_bins
+        self.num_bins = _to_int(num_bins, 1)
         self.mask_value = mask_value
         self.salt = salt
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `Hashing` on `inputs`.
 
         Args:
@@ -3230,10 +3821,13 @@ class Hashing(Layer):
         Returns:
             TensorLike: Computed result for `call`.
         """
-        from ml_switcheroo_compiler.ops import text
-
-        inputs = _to_tensor(inputs)
-        return _wrap(text.string_to_hash(inputs, num_buckets=self.num_bins))
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        return _wrap(
+            as_eager_tensor(
+                msc_text.string_to_hash(as_eager_tensor(inputs_t), num_buckets=self.num_bins)
+            )
+        )
 
 
 class StringLookup(Layer):
@@ -3254,16 +3848,16 @@ class StringLookup(Layer):
         num_oov_indices: int = 1,
         mask_token: str | int | None = None,
         oov_token: str | int = "[UNK]",
-        vocabulary: TensorLike | None = None,
-        idf_weights: TensorLike | None = None,
+        vocabulary: Sequence[str | int] | ConfigValue | TensorLike | None = None,
+        idf_weights: Sequence[float] | TensorLike | None = None,
         invert: bool = False,
         output_mode: str = "int",
         pad_to_max_tokens: bool = False,
         sparse: bool = False,
         encoding: str | None = "utf-8",
         name: str | None = None,
-        salt: TensorLike | None = None,
-        **kwargs: TensorLike,
+        salt: int | tuple[int, int] | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the StringLookup preprocessing layer.
 
@@ -3289,7 +3883,10 @@ class StringLookup(Layer):
         self.num_oov_indices = int(num_oov_indices)
         self.mask_token = mask_token
         self.oov_token = oov_token
-        self.vocabulary = vocabulary
+        init_vocab: list[str | int] = []
+        if vocabulary is not None:
+            _collect_vocab_tokens(vocabulary, init_vocab)
+        self.vocabulary: list[str | int] | None = init_vocab if vocabulary is not None else None
         self.idf_weights = idf_weights
         self.invert = bool(invert)
         self.output_mode = str(output_mode)
@@ -3298,7 +3895,10 @@ class StringLookup(Layer):
         self.is_adapted = False
 
     def adapt(
-        self, data: TensorLike, batch_size: int | None = None, steps: int | None = None
+        self,
+        data: NestedTensorLike | ConfigValue,
+        batch_size: int | None = None,
+        steps: int | None = None,
     ) -> None:
         """Compute the vocabulary of unique tokens from ``data``.
 
@@ -3308,36 +3908,18 @@ class StringLookup(Layer):
             steps: Optional number of steps (unused in eager in-memory adapt).
         """
         _ = batch_size, steps
-        from zero_keras.types import SupportsToNumpy
-
         self.is_adapted = True
-
-        if isinstance(data, (list, tuple)):
-            raw_data: TensorLike = list(data)
-        elif isinstance(data, SupportsToNumpy):
-            raw_data = ops.convert_to_numpy(data.numpy()).tolist()
-        else:
-            raw_data = data
-
-        flat_data: list[TensorLike] = []
-
-        def flatten(item: TensorLike) -> None:
-            """Recursively flatten nested sequences of tokens into ``flat_data``.
-
-            Args:
-                item: Token or nested sequence of tokens.
-            """
-            if isinstance(item, (list, tuple)):
-                for i in item:
-                    flatten(i)
-            else:
-                flat_data.append(item)
-
-        flatten(raw_data)
+        flat_data: list[str | int] = []
+        _collect_vocab_tokens(data, flat_data)
         unique = [u for u in set(flat_data) if u != self.oov_token]
         self.vocabulary = [self.oov_token] * self.num_oov_indices + list(unique)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `StringLookup` on `inputs`.
 
         Args:
@@ -3348,52 +3930,42 @@ class StringLookup(Layer):
         Returns:
             TensorLike: Computed result for `call`.
         """
-        from zero_keras.core_layers import KerasTensor
-
+        _ = args, kwargs
         if isinstance(inputs, KerasTensor):
             output_mode = self.output_mode
+            in_dims = parse_shape(inputs.shape)
             if output_mode in (
                 "multi_hot",
                 "one_hot",
                 "count",
                 "tf-idf",
             ):
-                shape = (
-                    inputs.shape[:-1] + (len(self.vocabulary),) if self.vocabulary else inputs.shape
-                )
+                shape = in_dims[:-1] + (len(self.vocabulary),) if self.vocabulary else in_dims
             else:
-                shape = inputs.shape
+                shape = in_dims
             return KerasTensor(shape, dtype="int32" if output_mode == "int" else "float32")
 
-        from zero_keras import ops
-        from zero_keras.activations import _to_tensor
-
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.vocabulary is not None:
-            res = ops.zeros_like(inputs, dtype="int32")
+            res = ops.zeros_like(inputs_t, dtype="int32")
             for i, vocab_val in enumerate(self.vocabulary):
-                mask = ops.equal(inputs, _to_tensor(vocab_val))
+                mask = ops.equal(inputs_t, _as_eval_tensor(vocab_val))
                 res = ops.where(mask, ops.cast(_to_tensor(i), "int32"), res)
 
             output_mode = self.output_mode
             if output_mode == "one_hot":
-                from zero_keras.ops import one_hot
-
-                res = one_hot(res, len(self.vocabulary))
+                res = ops.one_hot(res, len(self.vocabulary))
             elif output_mode == "multi_hot":
-                from zero_keras.ops import one_hot
-
-                oh = one_hot(res, len(self.vocabulary))
-                # multi_hot usually implies taking max over sequence length
-                if len(oh.shape) > 1:
+                oh = ops.one_hot(res, len(self.vocabulary))
+                if len(parse_shape(oh.shape)) > 1:
                     res = ops.max(oh, axis=-2)
                 else:
                     res = oh
 
             return _wrap(res)
 
-        return _wrap(inputs)
+        return _wrap(inputs_t)
 
 
 class IntegerLookup(StringLookup):
@@ -3405,17 +3977,17 @@ class IntegerLookup(StringLookup):
         num_oov_indices: int = 1,
         mask_token: int | None = None,
         oov_token: int | str = -1,
-        vocabulary: TensorLike | None = None,
+        vocabulary: Sequence[str | int] | ConfigValue | TensorLike | None = None,
         vocabulary_dtype: str = "int64",
-        idf_weights: TensorLike | None = None,
+        idf_weights: Sequence[float] | TensorLike | None = None,
         invert: bool = False,
         output_mode: str = "int",
         sparse: bool = False,
         pad_to_max_tokens: bool = False,
         oov_method: str = "floormod",
-        salt: TensorLike | None = None,
+        salt: int | tuple[int, int] | ConfigValue | TensorLike | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the IntegerLookup preprocessing layer.
 
@@ -3448,6 +4020,7 @@ class IntegerLookup(StringLookup):
             output_mode=output_mode,
             pad_to_max_tokens=pad_to_max_tokens,
             sparse=sparse,
+            encoding="utf-8",
             name=name,
             salt=salt,
             **kwargs,
@@ -3468,20 +4041,20 @@ class TextVectorization(Layer):
 
     def __init__(
         self,
-        max_tokens: TensorLike | None = None,
-        standardize: str | TensorLike = "lower_and_strip_punctuation",
-        split: str | TensorLike = "whitespace",
-        ngrams: TensorLike | None = None,
-        output_mode: str | TensorLike = "int",
-        output_sequence_length: TensorLike | None = None,
+        max_tokens: int | ConfigValue | TensorLike | None = None,
+        standardize: str | ConfigValue | TensorLike = "lower_and_strip_punctuation",
+        split: str | ConfigValue | TensorLike = "whitespace",
+        ngrams: int | tuple[int, ...] | ConfigValue | TensorLike | None = None,
+        output_mode: str | ConfigValue | TensorLike = "int",
+        output_sequence_length: int | ConfigValue | TensorLike | None = None,
         pad_to_max_tokens: bool = False,
-        vocabulary: TensorLike | None = None,
-        idf_weights: TensorLike | None = None,
+        vocabulary: Sequence[str | int] | ConfigValue | TensorLike | None = None,
+        idf_weights: Sequence[float] | ConfigValue | TensorLike | None = None,
         sparse: bool = False,
         ragged: bool = False,
-        encoding: str | TensorLike = "utf-8",
+        encoding: str | ConfigValue | TensorLike = "utf-8",
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `TextVectorization` instance.
 
@@ -3501,15 +4074,33 @@ class TextVectorization(Layer):
             name: Optional layer name.
             **kwargs: Additional keyword configuration arguments.
         """
+        _ = (
+            max_tokens,
+            standardize,
+            split,
+            ngrams,
+            output_sequence_length,
+            pad_to_max_tokens,
+            idf_weights,
+            sparse,
+            ragged,
+            encoding,
+        )
         super().__init__(name=name, **kwargs)
-        self.vocabulary = vocabulary
-        self.output_mode = output_mode
+        init_vocab: list[str | int] = []
+        if vocabulary is not None:
+            _collect_vocab_tokens(vocabulary, init_vocab)
+        self.vocabulary: list[str] | None = (
+            [str(t) for t in init_vocab] if vocabulary is not None else None
+        )
+        self.output_mode = _to_str(output_mode, "int")
+        self.is_adapted = False
 
     def adapt(
         self,
-        data: TensorLike,
-        batch_size: TensorLike | None = None,
-        steps: TensorLike | None = None,
+        data: NestedTensorLike | ConfigValue,
+        batch_size: int | ConfigValue | TensorLike | None = None,
+        steps: int | ConfigValue | TensorLike | None = None,
     ) -> None:
         """Fit preprocessing layer state statistics to sample `data`.
 
@@ -3518,35 +4109,23 @@ class TextVectorization(Layer):
             batch_size: Fixed batch size or number of samples per batch.
             steps: Total number of batches or steps to process before declaring completion.
         """
-        from zero_keras.types import SupportsToNumpy
-
+        _ = batch_size, steps
         self.is_adapted = True
-
-        if isinstance(data, (list, tuple)):
-            data = list(data)
-        elif isinstance(data, SupportsToNumpy):
-            data = ops.convert_to_numpy(data.numpy()).tolist()
-
-        flat_data = []
-
-        def flatten(item: TensorLike) -> None:
-            """Recursively split and flatten nested text items into words in ``flat_data``.
-
-            Args:
-                item: Text string or nested sequence of text strings.
-            """
-            if isinstance(item, (list, tuple)):
-                for i in item:
-                    flatten(i)
-            else:
-                for word in str(item).split():
-                    flat_data.append(word)
-
-        flatten(data)
-        unique = list(set(flat_data))
+        raw_tokens: list[str | int] = []
+        _collect_vocab_tokens(data, raw_tokens)
+        flat_words: list[str] = []
+        for tok in raw_tokens:
+            for word in str(tok).split():
+                flat_words.append(word)
+        unique = list(set(flat_words))
         self.vocabulary = ["[UNK]"] + list(unique)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `TextVectorization` on `inputs`.
 
         Args:
@@ -3557,10 +4136,22 @@ class TextVectorization(Layer):
         Returns:
             TensorLike: Computed result for `call`.
         """
-        from ml_switcheroo_compiler.ops import text
-
-        inputs = _to_tensor(inputs)
-        return _wrap(text.text_vectorization(inputs, output_mode=self.output_mode, **kwargs))
+        _ = args
+        inputs_t = _as_eval_tensor(inputs)
+        tv_kwargs: dict[str, OpValue] = {
+            k: v
+            for k, v in kwargs.items()
+            if isinstance(v, (str, int, float, bool, bytes)) or v is None
+        }
+        return _wrap(
+            as_eager_tensor(
+                msc_text.text_vectorization(
+                    as_eager_tensor(inputs_t),
+                    output_mode=self.output_mode,
+                    **tv_kwargs,
+                )
+            )
+        )
 
 
 class RandomCrop(_ImageAugmentationLayer):
@@ -3580,7 +4171,7 @@ class RandomCrop(_ImageAugmentationLayer):
         seed: int | None = None,
         data_format: str | None = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the RandomCrop layer.
 
@@ -3598,31 +4189,36 @@ class RandomCrop(_ImageAugmentationLayer):
         self.width = int(width)
         self.seed = seed
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Randomly crop ``inputs`` during training or center-crop during inference.
 
         Args:
             inputs: 3D or 4D image tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Cropped image tensor of spatial size ``(self.height, self.width)``.
         """
-        _ = kwargs
-        inputs = _to_tensor(inputs)
-        if not training:
-            return CenterCrop(self.height, self.width)(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return CenterCrop(self.height, self.width)(inputs_t)
 
-        import random as py_random
-
-        shape = inputs.shape
-        h = int(shape[-3] or self.height)
-        w = int(shape[-2] or self.width)
+        shape = parse_shape(inputs_t.shape)
+        h = int((shape[-3] if len(shape) >= 3 else None) or self.height)
+        w = int((shape[-2] if len(shape) >= 2 else None) or self.width)
         rng = py_random.Random(self.seed if isinstance(self.seed, int) else 42)
         h_off = rng.randint(0, max(0, h - self.height))
         w_off = rng.randint(0, max(0, w - self.width))
-        return _wrap(inputs[..., h_off : h_off + self.height, w_off : w_off + self.width, :])
+        return _wrap(inputs_t[..., h_off : h_off + self.height, w_off : w_off + self.width, :])
 
 
 class RandomTranslation(_ImageAugmentationLayer):
@@ -3650,7 +4246,7 @@ class RandomTranslation(_ImageAugmentationLayer):
         seed: int | None = None,
         fill_value: float = 0.0,
         data_format: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the RandomTranslation layer.
 
@@ -3673,23 +4269,28 @@ class RandomTranslation(_ImageAugmentationLayer):
         self.fill_value = fill_value
         self.data_format = data_format
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Randomly translate ``inputs`` during training or return unchanged during inference.
 
         Args:
             inputs: Image tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Translated image tensor of the same shape as ``inputs``.
         """
-        _ = kwargs
-        inputs = _to_tensor(inputs)
-        if not training:
-            return _wrap(inputs)
-        import random as py_random
-
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not bool(training):
+            return _wrap(inputs_t)
         rng = py_random.Random(self.seed if isinstance(self.seed, int) else 42)
         hf = (
             rng.uniform(float(self.height_factor[0]), float(self.height_factor[1]))
@@ -3701,9 +4302,12 @@ class RandomTranslation(_ImageAugmentationLayer):
             if isinstance(self.width_factor, (tuple, list))
             else rng.uniform(-float(self.width_factor), float(self.width_factor))
         )
-        shift = int(round(hf * float(inputs.shape[-3] or 1)))
-        w_shift = int(round(wf * float(inputs.shape[-2] or 1)))
-        out = ops.roll(inputs, shift=(shift, w_shift), axis=(-3, -2))
+        in_dims = parse_shape(inputs_t.shape)
+        h_dim = (in_dims[-3] if len(in_dims) >= 3 else None) or 1
+        w_dim = (in_dims[-2] if len(in_dims) >= 2 else None) or 1
+        shift = int(round(hf * float(h_dim)))
+        w_shift = int(round(wf * float(w_dim)))
+        out = ops.roll(inputs_t, shift=(shift, w_shift), axis=(-3, -2))
         return _wrap(out)
 
 
@@ -3732,7 +4336,7 @@ class RandomZoom(_ImageAugmentationLayer):
         seed: int | None = None,
         fill_value: float = 0.0,
         data_format: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the RandomZoom layer.
 
@@ -3755,24 +4359,32 @@ class RandomZoom(_ImageAugmentationLayer):
         self.fill_value = fill_value
         self.data_format = data_format
 
-    def call(self, inputs: TensorLike, training: bool = False, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Randomly zoom ``inputs`` during training or return unchanged during inference.
 
         Args:
             inputs: Image tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Zoomed image tensor of the same shape as ``inputs``.
         """
-        _ = kwargs
-        inputs = _to_tensor(inputs)
-        if not training or len(inputs.shape) < 3:
-            return _wrap(inputs)
-        h = int(inputs.shape[-3] or 1)
-        w = int(inputs.shape[-2] or 1)
-        return Resizing(h, w, interpolation=self.interpolation)(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        in_dims = parse_shape(inputs_t.shape)
+        if not bool(training) or len(in_dims) < 3:
+            return _wrap(inputs_t)
+        h = int(in_dims[-3] or 1)
+        w = int(in_dims[-2] or 1)
+        return Resizing(h, w, interpolation=self.interpolation)(inputs_t)
 
 
 class HashedCrossing(Layer):
@@ -3780,12 +4392,12 @@ class HashedCrossing(Layer):
 
     def __init__(
         self,
-        num_bins: int | TensorLike,
-        output_mode: str | TensorLike = "int",
+        num_bins: int | ConfigValue | TensorLike,
+        output_mode: str | ConfigValue | TensorLike = "int",
         sparse: bool = False,
         name: str | None = None,
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the `HashedCrossing` instance.
 
@@ -3797,42 +4409,45 @@ class HashedCrossing(Layer):
             dtype: Optional output dtype string.
             **kwargs: Additional keyword configuration arguments.
         """
+        _ = sparse
         super().__init__(name=name, dtype=dtype, **kwargs)
-        self.num_bins = num_bins
-        self.output_mode = output_mode
+        self.num_bins = _to_int(num_bins, 1)
+        self.output_mode = _to_str(output_mode, "int")
 
-    def call(self, inputs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `HashedCrossing` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        from zero_keras import ops
-        from zero_keras.activations import _to_tensor
+        _ = args, kwargs
+        seq_in: Sequence[NestedTensorLike] = (
+            inputs if isinstance(inputs, (list, tuple)) else (inputs,)
+        )
+        tensors = [_as_eval_tensor(inp) for inp in seq_in]
 
-        if not isinstance(inputs, (list, tuple)):
-            inputs = [inputs]
-
-        tensors = [_to_tensor(inp) for inp in inputs]
-
-        P = 31
-        combined_hash = ops.zeros_like(tensors[0])
-        combined_hash = ops.cast(combined_hash, "int32")
+        p_const = 31
+        combined_hash = ops.cast(ops.zeros_like(tensors[0]), "int32")
         for i, t in enumerate(tensors):
             t_int = ops.cast(t, "int32")
-            P_pow = ops.cast(_to_tensor(P**i), "int32")
-            term = ops.multiply(t_int, P_pow)
+            p_pow = ops.cast(_to_tensor(p_const**i), "int32")
+            term = ops.multiply(t_int, p_pow)
             combined_hash = ops.add(combined_hash, term)
 
         res = ops.mod(ops.abs(combined_hash), ops.cast(_to_tensor(self.num_bins), "int32"))
 
         if self.output_mode == "one_hot":
-            from zero_keras.ops import one_hot
-
-            return _wrap(one_hot(res, self.num_bins))
+            return _wrap(ops.one_hot(res, self.num_bins))
 
         return res
 
@@ -3929,7 +4544,7 @@ class Normalization(Layer):
         mean: TensorLike | None = None,
         variance: TensorLike | None = None,
         invert: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Normalization preprocessing layer.
 
@@ -3945,11 +4560,11 @@ class Normalization(Layer):
         self.mean_val = mean
         self.variance_val = variance
         self.invert = bool(invert)
-        self.mean: TensorLike | None = None
-        self.variance: TensorLike | None = None
-        self.count: TensorLike | None = None
+        self.mean: EvaluatedTensor | None = None
+        self.variance: EvaluatedTensor | None = None
+        self.count: EvaluatedTensor | None = None
 
-    def build(self, input_shape: TensorLike) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Allocate ``mean``, ``variance``, and ``count`` state variables for ``input_shape``.
 
         Args:
@@ -3957,12 +4572,9 @@ class Normalization(Layer):
         """
         if self.built:
             return
-        dim = (
-            input_shape[self.axis]
-            if isinstance(self.axis, int) and input_shape is not None and len(input_shape) > 0
-            else 1
-        )
-        shape = (dim,) if dim is not None else (1,)
+        parsed = _parse_nested_shape(input_shape)
+        dim = parsed[self.axis] if isinstance(self.axis, int) and len(parsed) > 0 else 1
+        shape: ShapeTuple = (dim,) if dim is not None else (1,)
         self.mean = (
             _to_tensor(self.mean_val)
             if self.mean_val is not None
@@ -3982,30 +4594,38 @@ class Normalization(Layer):
         Args:
             data: Input tensor or array of samples.
         """
-        t = _to_tensor(data)
-        self.build(t.shape)
-        reduce_axes = 0 if len(t.shape) > 1 and self.axis is not None else None
+        t = _as_eval_tensor(data)
+        t_dims = parse_shape(t.shape)
+        self.build(t_dims)
+        reduce_axes = 0 if len(t_dims) > 1 and self.axis is not None else None
         self.mean = ops.mean(t, axis=reduce_axes)
         self.variance = ops.var(t, axis=reduce_axes)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Execute the forward computation of `Normalization` on `inputs`.
 
         Args:
             inputs: Input tensor or nested structure of tensors.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword configuration arguments.
 
         Returns:
             TensorLike: Computed result for `call`.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
         mean = _to_tensor(self.mean)
         variance = _to_tensor(self.variance)
         if self.invert:
-            out = ops.add(ops.multiply(inputs, ops.sqrt(variance)), mean)
+            out = ops.add(ops.multiply(inputs_t, ops.sqrt(variance)), mean)
         else:
             out = ops.multiply(
-                ops.subtract(inputs, mean),
+                ops.subtract(inputs_t, mean),
                 ops.divide(_to_tensor(1.0), ops.sqrt(variance)),
             )
         return _wrap(out)
@@ -4016,11 +4636,11 @@ class ContrastLimitedAdaptiveHistogramEqualization(Layer):
 
     def __init__(
         self,
-        value_range: TensorLike = (0, 255),
-        clip_limit: float | tuple[float, float] | TensorLike = 4.0,
-        tile_grid_size: TensorLike = (8, 8),
-        data_format: TensorLike | None = None,
-        **kwargs: TensorLike,
+        value_range: Sequence[float] | ConfigValue | TensorLike = (0, 255),
+        clip_limit: float | tuple[float, float] | ConfigValue | TensorLike = 4.0,
+        tile_grid_size: Sequence[int] | ConfigValue | TensorLike = (8, 8),
+        data_format: str | ConfigValue | TensorLike | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize ContrastLimitedAdaptiveHistogramEqualization.
 
@@ -4032,37 +4652,41 @@ class ContrastLimitedAdaptiveHistogramEqualization(Layer):
             **kwargs: Base layer keyword arguments.
         """
         super().__init__(**kwargs)
-        self.value_range = tuple(value_range)
-        self.clip_limit = float(clip_limit)
-        self.tile_grid_size = tuple(tile_grid_size)
-        self.data_format = data_format or "channels_last"
+        self.value_range = _to_float_pair(value_range)
+        self.clip_limit = _factor_scalar(_to_factor_cfg(clip_limit, 4.0))
+        self.tile_grid_size = _to_int_pair(tile_grid_size, (8, 8))
+        self.data_format = _to_opt_str(data_format) or "channels_last"
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply Contrast-Limited Adaptive Histogram Equalization (CLAHE) to ``inputs``.
 
         Args:
             inputs: Input image tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: CLAHE-equalized image tensor clipped to ``self.value_range``.
         """
-        _ = kwargs
-        from zero_keras.ops import image
-
-        t = _to_tensor(inputs)
-        low, high = float(self.value_range[0]), float(self.value_range[1])
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        low, high = self.value_range[0], self.value_range[1]
         eq = _to_tensor(image.equalization(t))
         alpha = min(1.0, max(0.0, self.clip_limit / (self.clip_limit + 4.0)))
         blended = ops.add(ops.multiply(t, 1.0 - alpha), ops.multiply(eq, alpha))
         out = ops.clip(blended, low, high)
         return _wrap(out)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable layer configuration.
 
         Returns:
-            dict[str, TensorLike]: Configuration dictionary.
+            ConfigDict: Configuration dictionary.
         """
         cfg = super().get_config()
         cfg.update(
@@ -4085,7 +4709,7 @@ class RandomHeight(Layer):
         interpolation: str = "bilinear",
         seed: int | None = None,
         data_format: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize RandomHeight layer.
 
@@ -4102,21 +4726,29 @@ class RandomHeight(Layer):
         self.seed = seed
         self.data_format = data_format
 
-    def call(self, inputs: TensorLike, training: bool = True) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = True,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply random height scaling to ``inputs``.
 
         Args:
             inputs: Input image tensor.
             training: Whether in training mode.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Height-adjusted image tensor.
         """
-        t = _to_tensor(inputs)
-        if not training or len(t.shape) < 3:
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        in_dims = parse_shape(t.shape)
+        if not bool(training) or len(in_dims) < 3:
             return _wrap(t)
-        import random as py_random
-
         rng = py_random.Random(self.seed if isinstance(self.seed, int) else 42)
         if isinstance(self.factor, (tuple, list)):
             low, high = float(self.factor[0]), float(self.factor[1])
@@ -4124,8 +4756,8 @@ class RandomHeight(Layer):
             f = float(self.factor)
             low, high = -f, f
         scale = 1.0 + rng.uniform(low, high)
-        h = int(t.shape[-3] or 1)
-        w = int(t.shape[-2] or 1)
+        h = int(in_dims[-3] or 1)
+        w = int(in_dims[-2] or 1)
         new_h = max(1, int(round(h * scale)))
         return Resizing(new_h, w, interpolation=self.interpolation)(t)
 
@@ -4139,7 +4771,7 @@ class RandomWidth(Layer):
         interpolation: str = "bilinear",
         seed: int | None = None,
         data_format: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize RandomWidth layer.
 
@@ -4156,21 +4788,29 @@ class RandomWidth(Layer):
         self.seed = seed
         self.data_format = data_format
 
-    def call(self, inputs: TensorLike, training: bool = True) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = True,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply random width scaling to ``inputs``.
 
         Args:
             inputs: Input image tensor.
             training: Whether in training mode.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Width-adjusted image tensor.
         """
-        t = _to_tensor(inputs)
-        if not training or len(t.shape) < 3:
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        in_dims = parse_shape(t.shape)
+        if not bool(training) or len(in_dims) < 3:
             return _wrap(t)
-        import random as py_random
-
         rng = py_random.Random(self.seed if isinstance(self.seed, int) else 42)
         if isinstance(self.factor, (tuple, list)):
             low, high = float(self.factor[0]), float(self.factor[1])
@@ -4178,7 +4818,7 @@ class RandomWidth(Layer):
             f = float(self.factor)
             low, high = -f, f
         scale = 1.0 + rng.uniform(low, high)
-        h = int(t.shape[-3] or 1)
-        w = int(t.shape[-2] or 1)
+        h = int(in_dims[-3] or 1)
+        w = int(in_dims[-2] or 1)
         new_w = max(1, int(round(w * scale)))
         return Resizing(h, new_w, interpolation=self.interpolation)(t)

@@ -3,18 +3,126 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import math
+import string
+
+from ml_switcheroo_compiler.core.tensor import Tensor
+
 from zero_keras import ops
-from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer
+from zero_keras.activations import _to_tensor, _wrap, softmax, tanh
+from zero_keras.core_layers import (
+    DTypePolicy,
+    KerasTensor,
+    Layer,
+    NestedShapeLike,
+    NestedTensorLike,
+    Variable,
+)
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
+    ConfigValue,
     ConstraintSpec,
+    EvaluatedTensor,
     InitializerSpec,
     RegularizerSpec,
     ShapeTuple,
+    SupportsShapeAndDType,
+    SupportsUnderlyingTensor,
     TensorLike,
+    parse_int_shape,
+    parse_shape,
 )
 
 from .misc import EinsumDense
+
+
+def _as_eval_tensor(inputs: NestedTensorLike | ConfigValue) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike | ConfigValue`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor or configuration value passed to an attention layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return _to_tensor(
+        inputs
+        if isinstance(
+            inputs,
+            (
+                Tensor,
+                KerasTensor,
+                Variable,
+                SupportsShapeAndDType,
+                SupportsUnderlyingTensor,
+                int,
+                float,
+                bool,
+                complex,
+                bytes,
+            ),
+        )
+        else ([_as_eval_tensor(x) for x in inputs] if isinstance(inputs, (list, tuple)) else None)
+    )
+
+
+def _parse_nested_shape(input_shape: NestedShapeLike) -> ShapeTuple:
+    """Normalize ``NestedShapeLike`` into a flat ``ShapeTuple``.
+
+    Args:
+        input_shape: Input shape specification passed to ``build``.
+
+    Returns:
+        ShapeTuple: Normalized tuple of ``int | None`` dimensions.
+    """
+    return (
+        (input_shape,)
+        if isinstance(input_shape, int) and not isinstance(input_shape, bool)
+        else (
+            tuple(
+                d if isinstance(d, int) and not isinstance(d, bool) else None for d in input_shape
+            )
+            if isinstance(input_shape, Sequence) and not isinstance(input_shape, (str, bytes))
+            else ()
+        )
+    )
+
+
+def _extract_qvk_shapes(
+    input_shape: NestedShapeLike,
+) -> tuple[ShapeTuple, ShapeTuple, ShapeTuple]:
+    """Extract ``(query_shape, value_shape, key_shape)`` from ``input_shape``.
+
+    Args:
+        input_shape: Single shape tuple or sequence of ``[query, value, key]`` shapes.
+
+    Returns:
+        tuple[ShapeTuple, ShapeTuple, ShapeTuple]: Normalized query, value, and key shape tuples.
+    """
+    is_multi = (
+        isinstance(input_shape, (tuple, list))
+        and len(input_shape) > 0
+        and isinstance(input_shape[0], (tuple, list))
+    )
+    seq_shapes: Sequence[NestedShapeLike] = (
+        input_shape if is_multi and isinstance(input_shape, (tuple, list)) else ()
+    )
+    q_shape = (
+        _parse_nested_shape(seq_shapes[0])
+        if len(seq_shapes) > 0
+        else _parse_nested_shape(input_shape)
+    )
+    v_shape = (
+        _parse_nested_shape(seq_shapes[1])
+        if len(seq_shapes) > 1 and isinstance(seq_shapes[1], (tuple, list))
+        else q_shape
+    )
+    k_shape = (
+        _parse_nested_shape(seq_shapes[2])
+        if len(seq_shapes) > 2 and isinstance(seq_shapes[2], (tuple, list))
+        else v_shape
+    )
+    return q_shape, v_shape, k_shape
 
 
 class AdditiveAttention(Layer):
@@ -76,7 +184,7 @@ class AdditiveAttention(Layer):
         use_scale: bool = True,
         dropout: float = 0.0,
         causal: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the AdditiveAttention layer.
 
@@ -87,18 +195,22 @@ class AdditiveAttention(Layer):
             **kwargs: Base layer keyword arguments.
         """
         super().__init__(**kwargs)
-        self.head_dim = kwargs.get("head_dim")
+        raw_hd = kwargs.get("head_dim")
+        self.head_dim: int | None = (
+            int(raw_hd) if isinstance(raw_hd, int) and not isinstance(raw_hd, bool) else None
+        )
         self.use_scale = bool(use_scale)
         self.dropout = float(dropout)
         self.causal = bool(causal)
-        self.scale: TensorLike | None = None
+        self.scale: EvaluatedTensor | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create the optional ``scale`` weight.
 
         Args:
             input_shape: Shape tuple or list of shape tuples for ``[query, value, ...]``.
         """
+        _ = input_shape
         if self.built:
             return
         self.scale = (
@@ -108,12 +220,13 @@ class AdditiveAttention(Layer):
 
     def call(
         self,
-        inputs: Sequence[TensorLike],
-        mask: TensorLike | None = None,
-        training: bool | None = None,
-        return_attention_scores: bool = False,
-        use_causal_mask: bool = False,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        mask: TensorLike | ConfigValue = None,
+        training: bool | ConfigValue | TensorLike | None = None,
+        return_attention_scores: bool | ConfigValue | TensorLike = False,
+        use_causal_mask: bool | ConfigValue | TensorLike = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Compute Bahdanau-style additive attention over ``inputs``.
 
@@ -123,48 +236,57 @@ class AdditiveAttention(Layer):
             training: Whether the layer is executing in training mode.
             return_attention_scores: Whether to also return the softmax attention weights.
             use_causal_mask: Whether to apply a causal attention mask.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Attention output tensor, or ``(output, scores)`` tuple.
         """
-        query = _to_tensor(inputs[0])
-        value = _to_tensor(inputs[1])
-        key = _to_tensor(inputs[2]) if len(inputs) > 2 else value
+        _ = args, kwargs
+        seq: Sequence[NestedTensorLike] = (
+            inputs
+            if isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes))
+            else (inputs, inputs)
+        )
+        q_item = seq[0] if len(seq) > 0 else None
+        v_item = seq[1] if len(seq) > 1 else q_item
+        query = _as_eval_tensor(q_item)
+        value = _as_eval_tensor(v_item)
+        key = _as_eval_tensor(seq[2]) if len(seq) > 2 else value
 
         q_exp = ops.expand_dims(query, 2)
         k_exp = ops.expand_dims(key, 1)
-
-        from zero_keras.activations import softmax, tanh
 
         scores = _to_tensor(tanh(ops.add(q_exp, k_exp)))
         if self.use_scale:
             scores = ops.multiply(scores, _to_tensor(self.scale))
         scores = ops.sum(scores, axis=-1)
 
-        if use_causal_mask or self.causal:
-            seq_len_q = query.shape[-2]
-            seq_len_k = key.shape[-2]
+        if bool(use_causal_mask) or self.causal:
+            q_dims = parse_int_shape(query.shape)
+            k_dims = parse_int_shape(key.shape)
+            seq_len_q = q_dims[-2] if len(q_dims) >= 2 else 1
+            seq_len_k = k_dims[-2] if len(k_dims) >= 2 else 1
             causal_mask = ops.tril(ops.ones((seq_len_q, seq_len_k)))
             causal_mask = ops.cast(causal_mask, scores.dtype)
-            scores = ops.where(causal_mask > 0.5, scores, _to_tensor(-1e9))
+            scores = ops.where(ops.greater(causal_mask, 0.5), scores, _to_tensor(-1e9))
 
         if isinstance(mask, (list, tuple)) and len(mask) >= 2 and mask[1] is not None:
-            v_mask = ops.cast(_to_tensor(mask[1]), scores.dtype)
+            v_mask = ops.cast(_as_eval_tensor(mask[1]), scores.dtype)
             v_mask = ops.expand_dims(v_mask, axis=1)
-            scores = ops.where(v_mask > 0.5, scores, _to_tensor(-1e9))
+            scores = ops.where(ops.greater(v_mask, 0.5), scores, _to_tensor(-1e9))
 
         scores = _to_tensor(softmax(scores))
-        if training and self.dropout > 0.0:
+        if bool(training) and self.dropout > 0.0:
             scores = _to_tensor(ops.dropout(scores, self.dropout))
 
         out = ops.matmul(scores, value)
         if isinstance(mask, (list, tuple)) and len(mask) >= 1 and mask[0] is not None:
-            q_mask = ops.cast(_to_tensor(mask[0]), out.dtype)
+            q_mask = ops.cast(_as_eval_tensor(mask[0]), out.dtype)
             q_mask = ops.expand_dims(q_mask, axis=-1)
             out = ops.multiply(out, q_mask)
 
-        if return_attention_scores:
+        if bool(return_attention_scores):
             return _wrap(out), _wrap(scores)
         return _wrap(out)
 
@@ -234,7 +356,7 @@ class Attention(Layer):
         dropout: float = 0.0,
         seed: int | None = None,
         causal: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Luong-style dot-product Attention layer.
 
@@ -249,21 +371,25 @@ class Attention(Layer):
         super().__init__(**kwargs)
         if score_mode not in ("dot", "concat"):
             raise ValueError(f"Invalid score_mode: {score_mode}. Expected 'dot' or 'concat'.")
-        self.head_dim = kwargs.get("head_dim")
+        raw_hd = kwargs.get("head_dim")
+        self.head_dim: int | None = (
+            int(raw_hd) if isinstance(raw_hd, int) and not isinstance(raw_hd, bool) else None
+        )
         self.use_scale = bool(use_scale)
         self.score_mode = str(score_mode)
         self.dropout = float(dropout)
         self.seed = seed
         self.causal = bool(causal)
-        self.scale: TensorLike | None = None
-        self.concat_score_weight: TensorLike | None = None
+        self.scale: EvaluatedTensor | None = None
+        self.concat_score_weight: EvaluatedTensor | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create the optional ``scale`` and ``concat_score_weight`` weights.
 
         Args:
             input_shape: Shape tuple or list of shape tuples for ``[query, value, ...]``.
         """
+        _ = input_shape
         if self.built:
             return
         if self.use_scale:
@@ -276,12 +402,13 @@ class Attention(Layer):
 
     def call(
         self,
-        inputs: Sequence[TensorLike],
-        mask: TensorLike | None = None,
-        training: bool | None = None,
-        return_attention_scores: bool = False,
-        use_causal_mask: bool = False,
-        **kwargs: TensorLike,
+        inputs: NestedTensorLike,
+        mask: TensorLike | ConfigValue = None,
+        training: bool | ConfigValue | TensorLike | None = None,
+        return_attention_scores: bool | ConfigValue | TensorLike = False,
+        use_causal_mask: bool | ConfigValue | TensorLike = False,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Compute Luong-style dot-product or concat attention over ``inputs``.
 
@@ -291,16 +418,23 @@ class Attention(Layer):
             training: Whether the layer is executing in training mode.
             return_attention_scores: Whether to also return the softmax attention weights.
             use_causal_mask: Whether to apply a causal attention mask.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Attention output tensor, or ``(output, scores)`` tuple.
         """
-        query = _to_tensor(inputs[0])
-        value = _to_tensor(inputs[1])
-        key = _to_tensor(inputs[2]) if len(inputs) > 2 else value
-
-        from zero_keras.activations import softmax, tanh
+        _ = args, kwargs
+        seq: Sequence[NestedTensorLike] = (
+            inputs
+            if isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes))
+            else (inputs, inputs)
+        )
+        q_item = seq[0] if len(seq) > 0 else None
+        v_item = seq[1] if len(seq) > 1 else q_item
+        query = _as_eval_tensor(q_item)
+        value = _as_eval_tensor(v_item)
+        key = _as_eval_tensor(seq[2]) if len(seq) > 2 else value
 
         if self.score_mode == "concat":
             q_exp = ops.expand_dims(query, 2)
@@ -316,29 +450,31 @@ class Attention(Layer):
             if self.use_scale:
                 scores = ops.multiply(scores, _to_tensor(self.scale))
 
-        if use_causal_mask or self.causal:
-            seq_len_q = query.shape[-2]
-            seq_len_k = key.shape[-2]
+        if bool(use_causal_mask) or self.causal:
+            q_dims = parse_int_shape(query.shape)
+            k_dims = parse_int_shape(key.shape)
+            seq_len_q = q_dims[-2] if len(q_dims) >= 2 else 1
+            seq_len_k = k_dims[-2] if len(k_dims) >= 2 else 1
             causal_mask = ops.tril(ops.ones((seq_len_q, seq_len_k)))
             causal_mask = ops.cast(causal_mask, scores.dtype)
-            scores = ops.where(causal_mask > 0.5, scores, _to_tensor(-1e9))
+            scores = ops.where(ops.greater(causal_mask, 0.5), scores, _to_tensor(-1e9))
 
         if isinstance(mask, (list, tuple)) and len(mask) >= 2 and mask[1] is not None:
-            v_mask = ops.cast(_to_tensor(mask[1]), scores.dtype)
+            v_mask = ops.cast(_as_eval_tensor(mask[1]), scores.dtype)
             v_mask = ops.expand_dims(v_mask, axis=1)
-            scores = ops.where(v_mask > 0.5, scores, _to_tensor(-1e9))
+            scores = ops.where(ops.greater(v_mask, 0.5), scores, _to_tensor(-1e9))
 
         scores = _to_tensor(softmax(scores))
-        if training and self.dropout > 0.0:
+        if bool(training) and self.dropout > 0.0:
             scores = _to_tensor(ops.dropout(scores, self.dropout, seed=self.seed))
 
         out = ops.matmul(scores, value)
         if isinstance(mask, (list, tuple)) and len(mask) >= 1 and mask[0] is not None:
-            q_mask = ops.cast(_to_tensor(mask[0]), out.dtype)
+            q_mask = ops.cast(_as_eval_tensor(mask[0]), out.dtype)
             q_mask = ops.expand_dims(q_mask, axis=-1)
             out = ops.multiply(out, q_mask)
 
-        if return_attention_scores:
+        if bool(return_attention_scores):
             return _wrap(out), _wrap(scores)
         return _wrap(out)
 
@@ -429,14 +565,14 @@ class MultiHeadAttention(Layer):
 
     attention_axes: int | Sequence[int] | None = None
     dropout: float = 0.0
-    key_dense: TensorLike | None = None
+    key_dense: EinsumDense | None = None
     key_dim: int = 0
     num_heads: int = 0
-    output_dense: TensorLike | None = None
-    query_dense: TensorLike | None = None
+    output_dense: EinsumDense | None = None
+    query_dense: EinsumDense | None = None
     use_bias: bool = True
-    value_dense: TensorLike | None = None
-    value_dim: int | None = None
+    value_dense: EinsumDense | None = None
+    value_dim: int = 0
 
     def __init__(
         self,
@@ -458,7 +594,7 @@ class MultiHeadAttention(Layer):
         bias_constraint: ConstraintSpec = None,
         use_gate: bool = False,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the MultiHeadAttention layer.
 
@@ -485,7 +621,10 @@ class MultiHeadAttention(Layer):
         """
         _ = sliding_window, use_gate
         super().__init__(**kwargs)
-        self.head_dim = kwargs.get("head_dim")
+        raw_hd = kwargs.get("head_dim")
+        self.head_dim: int | None = (
+            int(raw_hd) if isinstance(raw_hd, int) and not isinstance(raw_hd, bool) else None
+        )
         self.num_heads = int(num_heads)
         self.key_dim = int(key_dim)
         self.value_dim = int(value_dim) if value_dim is not None else int(key_dim)
@@ -502,40 +641,21 @@ class MultiHeadAttention(Layer):
         self.kernel_constraint = kernel_constraint
         self.bias_constraint = bias_constraint
         self.seed = seed
-        self._query_dense: TensorLike | None = None
-        self._key_dense: TensorLike | None = None
-        self._value_dense: TensorLike | None = None
-        self._output_dense: TensorLike | None = None
+        self._query_dense: EinsumDense | None = None
+        self._key_dense: EinsumDense | None = None
+        self._value_dense: EinsumDense | None = None
+        self._output_dense: EinsumDense | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Build the query, key, value, and output ``EinsumDense`` projection layers.
 
         Args:
             input_shape: Shape tuple of the query tensor or tuple of input shape tuples.
         """
-        if (
-            isinstance(input_shape, (tuple, list))
-            and len(input_shape) > 0
-            and isinstance(input_shape[0], (tuple, list))
-        ):
-            q_shape = tuple(input_shape[0])
-            v_shape = (
-                tuple(input_shape[1])
-                if len(input_shape) > 1 and isinstance(input_shape[1], (tuple, list))
-                else q_shape
-            )
-            k_shape = (
-                tuple(input_shape[2])
-                if len(input_shape) > 2 and isinstance(input_shape[2], (tuple, list))
-                else v_shape
-            )
-        else:
-            q_shape = input_shape
-            v_shape = input_shape
-            k_shape = input_shape
+        q_shape, v_shape, k_shape = _extract_qvk_shapes(input_shape)
 
         out_dim = (
-            q_shape[-1]
+            (q_shape[-1] if len(q_shape) > 0 else None)
             if self.output_shape_tuple is None
             else (
                 self.output_shape_tuple[-1]
@@ -544,8 +664,7 @@ class MultiHeadAttention(Layer):
             )
         )
 
-        # EinsumDense strings
-        self._query_dense = EinsumDense(
+        query_dense = EinsumDense(
             equation="...X,XHD->...HD",
             output_shape=(self.num_heads, self.key_dim),
             bias_axes="HD" if self.use_bias else None,
@@ -557,7 +676,7 @@ class MultiHeadAttention(Layer):
             bias_constraint=self.bias_constraint,
             name="query",
         )
-        self._key_dense = EinsumDense(
+        key_dense = EinsumDense(
             equation="...X,XHD->...HD",
             output_shape=(self.num_heads, self.key_dim),
             bias_axes="HD" if self.use_bias else None,
@@ -569,7 +688,7 @@ class MultiHeadAttention(Layer):
             bias_constraint=self.bias_constraint,
             name="key",
         )
-        self._value_dense = EinsumDense(
+        value_dense = EinsumDense(
             equation="...X,XHD->...HD",
             output_shape=(self.num_heads, self.value_dim),
             bias_axes="HD" if self.use_bias else None,
@@ -581,7 +700,7 @@ class MultiHeadAttention(Layer):
             bias_constraint=self.bias_constraint,
             name="value",
         )
-        self._output_dense = EinsumDense(
+        output_dense = EinsumDense(
             equation="...HD,HDO->...O",
             output_shape=(out_dim,),
             bias_axes="O" if self.use_bias else None,
@@ -593,29 +712,34 @@ class MultiHeadAttention(Layer):
             bias_constraint=self.bias_constraint,
             name="attention_output",
         )
-        self._query_dense.build(q_shape)
-        self._key_dense.build(k_shape)
-        self._value_dense.build(v_shape)
+        query_dense.build(q_shape)
+        key_dense.build(k_shape)
+        value_dense.build(v_shape)
 
-        # Output dense input shape is ...HD
-        out_shape_input = tuple(q_shape[:-1]) + (self.num_heads, self.value_dim)
-        self._output_dense.build(out_shape_input)
-        self.query_dense = self._query_dense
-        self.key_dense = self._key_dense
-        self.value_dense = self._value_dense
-        self.output_dense = self._output_dense
+        out_shape_input: ShapeTuple = tuple(q_shape[:-1]) + (self.num_heads, self.value_dim)
+        output_dense.build(out_shape_input)
+        self._query_dense = query_dense
+        self._key_dense = key_dense
+        self._value_dense = value_dense
+        self._output_dense = output_dense
+        self.query_dense = query_dense
+        self.key_dense = key_dense
+        self.value_dense = value_dense
+        self.output_dense = output_dense
         self.built = True
 
     def call(
         self,
-        query: TensorLike,
-        value: TensorLike,
-        key: TensorLike | None = None,
-        attention_mask: TensorLike | None = None,
-        return_attention_scores: bool = False,
-        training: bool | None = False,
-        use_causal_mask: bool = False,
-        **kwargs: TensorLike,
+        query: NestedTensorLike = None,
+        /,
+        value: TensorLike | ConfigValue = None,
+        key: TensorLike | ConfigValue = None,
+        attention_mask: TensorLike | ConfigValue = None,
+        return_attention_scores: bool | ConfigValue | TensorLike = False,
+        training: bool | ConfigValue | TensorLike | None = False,
+        use_causal_mask: bool | ConfigValue | TensorLike = False,
+        *args: TensorLike,
+        **kwargs: NestedTensorLike | ConfigValue,
     ) -> TensorLike:
         """Compute scaled dot-product multi-head attention.
 
@@ -627,59 +751,67 @@ class MultiHeadAttention(Layer):
             return_attention_scores: Whether to also return attention weight scores.
             training: Whether the layer is executing in training mode.
             use_causal_mask: Whether to apply a lower-triangular causal mask.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Attention output tensor, or ``(attention_output, attention_scores)``.
         """
-        query = _to_tensor(query)
-        value = _to_tensor(value)
-        key = value if key is None else _to_tensor(key)
+        _ = args
+        q_raw = kwargs.get("query", kwargs.get("inputs")) if query is None else query
+        q_t = _as_eval_tensor(q_raw)
+        v_t = q_t if value is None else _as_eval_tensor(value)
+        k_t = v_t if key is None else _as_eval_tensor(key)
 
-        query = _to_tensor(self._query_dense(query))
-        key = _to_tensor(self._key_dense(key))
-        value = _to_tensor(self._value_dense(value))
-
-        import math
-        import string
-
-        from zero_keras import ops
+        q_proj = _to_tensor(self._query_dense(q_t)) if self._query_dense is not None else q_t
+        k_proj = _to_tensor(self._key_dense(k_t)) if self._key_dense is not None else k_t
+        v_proj = _to_tensor(self._value_dense(v_t)) if self._value_dense is not None else v_t
 
         letters = string.ascii_lowercase
-        b_dims = len(query.shape) - 3
+        b_dims = len(parse_shape(q_proj.shape)) - 3
         b_str = letters[:b_dims]
         nxt = letters[b_dims:]
         t_str, h_str, d_str, s_str = nxt[0], nxt[1], nxt[2], nxt[3]
 
-        eq_scores = f"{b_str}{t_str}{h_str}{d_str},{b_str}{s_str}{h_str}{d_str}->{b_str}{h_str}{t_str}{s_str}"
-        attention_scores = ops.einsum(eq_scores, query, key)
+        eq_scores = (
+            f"{b_str}{t_str}{h_str}{d_str},{b_str}{s_str}{h_str}{d_str}"
+            f"->{b_str}{h_str}{t_str}{s_str}"
+        )
+        attention_scores = ops.einsum(eq_scores, q_proj, k_proj)
         attention_scores = ops.multiply(
             attention_scores, _to_tensor(1.0 / math.sqrt(float(self.key_dim)))
         )
 
-        if use_causal_mask:
-            seq_len_q = query.shape[-3]
-            seq_len_k = key.shape[-3]
+        if bool(use_causal_mask):
+            q_dims = parse_int_shape(q_proj.shape)
+            k_dims = parse_int_shape(k_proj.shape)
+            seq_len_q = q_dims[-3] if len(q_dims) >= 3 else 1
+            seq_len_k = k_dims[-3] if len(k_dims) >= 3 else 1
             causal_mask = ops.tril(ops.ones((seq_len_q, seq_len_k)))
             causal_mask = ops.cast(causal_mask, attention_scores.dtype)
-            attention_scores = ops.where(causal_mask > 0.5, attention_scores, _to_tensor(-1e9))
+            attention_scores = ops.where(
+                ops.greater(causal_mask, 0.5), attention_scores, _to_tensor(-1e9)
+            )
 
         if attention_mask is not None:
-            attention_mask = _to_tensor(attention_mask)
-            attention_scores = ops.add(attention_scores, attention_mask)
+            att_mask_t = _as_eval_tensor(attention_mask)
+            attention_scores = ops.add(attention_scores, att_mask_t)
 
-        from zero_keras.ops import softmax
-
-        attention_scores = softmax(attention_scores, axis=-1)
-        if training and self.dropout > 0.0:
+        attention_scores = ops.softmax(attention_scores, axis=-1)
+        if bool(training) and self.dropout > 0.0:
             attention_scores = ops.dropout(attention_scores, self.dropout, seed=self.seed)
 
-        eq_out = f"{b_str}{h_str}{t_str}{s_str},{b_str}{s_str}{h_str}{d_str}->{b_str}{t_str}{h_str}{d_str}"
-        attention_output = ops.einsum(eq_out, attention_scores, value)
+        eq_out = (
+            f"{b_str}{h_str}{t_str}{s_str},{b_str}{s_str}{h_str}{d_str}"
+            f"->{b_str}{t_str}{h_str}{d_str}"
+        )
+        att_inter = ops.einsum(eq_out, attention_scores, v_proj)
 
-        attention_output = self._output_dense(attention_output)
+        attention_output = (
+            self._output_dense(att_inter) if self._output_dense is not None else att_inter
+        )
 
-        if return_attention_scores:
+        if bool(return_attention_scores):
             return _wrap(attention_output), _wrap(attention_scores)
         return _wrap(attention_output)
 
@@ -710,7 +842,7 @@ class GroupQueryAttention(MultiHeadAttention):
         value_dim: int | None = None,
         output_shape: ShapeTuple | int | None = None,
         attention_axes: int | Sequence[int] | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GroupQueryAttention layer.
 
@@ -769,7 +901,7 @@ class GroupQueryAttention(MultiHeadAttention):
                 f"num_heads ({self.num_heads}) must be divisible by num_key_value_heads ({self.num_key_value_heads})"
             )
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Build the grouped query, key, value, and output ``EinsumDense`` projection layers.
 
         Args:
@@ -777,19 +909,10 @@ class GroupQueryAttention(MultiHeadAttention):
         """
         if input_shape is None:
             return
-        if (
-            isinstance(input_shape, tuple)
-            and isinstance(input_shape[0], tuple)
-            or isinstance(input_shape, list)
-            and isinstance(input_shape[0], tuple)
-        ):
-            q_shape = input_shape[0]
-
-        else:
-            q_shape = input_shape
+        q_shape, v_shape, k_shape = _extract_qvk_shapes(input_shape)
 
         out_dim = (
-            (q_shape[-1] if q_shape is not None else None)
+            (q_shape[-1] if len(q_shape) > 0 else None)
             if self.output_shape_tuple is None
             else (
                 self.output_shape_tuple[-1]
@@ -798,9 +921,7 @@ class GroupQueryAttention(MultiHeadAttention):
             )
         )
 
-        from zero_keras.layers.misc import EinsumDense
-
-        self._query_dense = EinsumDense(
+        query_dense = EinsumDense(
             equation="...X,XHD->...HD",
             output_shape=(self.num_heads, self.key_dim),
             bias_axes="HD" if self.use_bias else None,
@@ -812,7 +933,7 @@ class GroupQueryAttention(MultiHeadAttention):
             bias_constraint=self.bias_constraint,
             name="query",
         )
-        self._key_dense = EinsumDense(
+        key_dense = EinsumDense(
             equation="...X,XHD->...HD",
             output_shape=(self.num_key_value_heads, self.key_dim),
             bias_axes="HD" if self.use_bias else None,
@@ -824,7 +945,7 @@ class GroupQueryAttention(MultiHeadAttention):
             bias_constraint=self.bias_constraint,
             name="key",
         )
-        self._value_dense = EinsumDense(
+        value_dense = EinsumDense(
             equation="...X,XHD->...HD",
             output_shape=(self.num_key_value_heads, self.value_dim),
             bias_axes="HD" if self.use_bias else None,
@@ -836,7 +957,7 @@ class GroupQueryAttention(MultiHeadAttention):
             bias_constraint=self.bias_constraint,
             name="value",
         )
-        self._output_dense = EinsumDense(
+        output_dense = EinsumDense(
             equation="...HD,HDO->...O",
             output_shape=(out_dim,),
             bias_axes="O" if self.use_bias else None,
@@ -848,42 +969,39 @@ class GroupQueryAttention(MultiHeadAttention):
             bias_constraint=self.bias_constraint,
             name="attention_output",
         )
-        self._query_dense.build(q_shape)
+        query_dense.build(q_shape)
         if (
             isinstance(input_shape, (tuple, list))
             and len(input_shape) > 1
             and isinstance(input_shape[1], (tuple, list))
         ):
-            v_shape = tuple(input_shape[1])
-            k_shape = (
-                tuple(input_shape[2])
-                if len(input_shape) > 2 and isinstance(input_shape[2], (tuple, list))
-                else v_shape
-            )
-            self._key_dense.build(k_shape)
-            self._value_dense.build(v_shape)
+            key_dense.build(k_shape)
+            value_dense.build(v_shape)
 
-        out_shape_input = (
-            (tuple(q_shape[:-1]) + (self.num_heads, self.value_dim))
-            if q_shape is not None
-            else None
-        )
-        self._output_dense.build(out_shape_input)
-        self.query_dense = self._query_dense
-        self.key_dense = self._key_dense
-        self.value_dense = self._value_dense
-        self.output_dense = self._output_dense
+        out_shape_input: ShapeTuple = tuple(q_shape[:-1]) + (self.num_heads, self.value_dim)
+        output_dense.build(out_shape_input)
+        self._query_dense = query_dense
+        self._key_dense = key_dense
+        self._value_dense = value_dense
+        self._output_dense = output_dense
+        self.query_dense = query_dense
+        self.key_dense = key_dense
+        self.value_dense = value_dense
+        self.output_dense = output_dense
         self.built = True
 
     def call(
         self,
-        query: TensorLike,
-        value: TensorLike,
-        key: TensorLike | None = None,
-        attention_mask: TensorLike | None = None,
-        return_attention_scores: bool = False,
-        training: bool | None = False,
-        use_causal_mask: bool = False,
+        query: NestedTensorLike = None,
+        /,
+        value: TensorLike | ConfigValue = None,
+        key: TensorLike | ConfigValue = None,
+        attention_mask: TensorLike | ConfigValue = None,
+        return_attention_scores: bool | ConfigValue | TensorLike = False,
+        training: bool | ConfigValue | TensorLike | None = False,
+        use_causal_mask: bool | ConfigValue | TensorLike = False,
+        *args: TensorLike,
+        **kwargs: NestedTensorLike | ConfigValue,
     ) -> TensorLike:
         """Compute grouped-query scaled dot-product attention.
 
@@ -895,64 +1013,78 @@ class GroupQueryAttention(MultiHeadAttention):
             return_attention_scores: Whether to also return attention weight scores.
             training: Whether the layer is executing in training mode.
             use_causal_mask: Whether to apply a lower-triangular causal mask.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Attention output tensor, or ``(attention_output, attention_scores)``.
         """
-        if query is None:
-            return (None, None) if return_attention_scores else None
+        _ = args
+        q_raw = kwargs.get("query", kwargs.get("inputs")) if query is None else query
+        if q_raw is None:
+            zero_t = as_eager_tensor(0.0)
+            return (zero_t, zero_t) if bool(return_attention_scores) else zero_t
 
-        if key is None:
-            key = value
+        q_t = _as_eval_tensor(q_raw)
+        v_t = q_t if value is None else _as_eval_tensor(value)
+        k_t = v_t if key is None else _as_eval_tensor(key)
 
-        query = self._query_dense(query)
-        key = self._key_dense(key)
-        value = self._value_dense(value)
-
-        from zero_keras import ops
-        from zero_keras.types import ShapeCarrierProtocol
+        q_proj = _to_tensor(self._query_dense(q_t)) if self._query_dense is not None else q_t
+        k_proj = _to_tensor(self._key_dense(k_t)) if self._key_dense is not None else k_t
+        v_proj = _to_tensor(self._value_dense(v_t)) if self._value_dense is not None else v_t
 
         num_repeats = self.num_heads // self.num_key_value_heads
         if num_repeats > 1:
-            key = ops.repeat(key, num_repeats, axis=-2)
-            value = ops.repeat(value, num_repeats, axis=-2)
-
-        import math
+            k_proj = ops.repeat(k_proj, num_repeats, axis=-2)
+            v_proj = ops.repeat(v_proj, num_repeats, axis=-2)
 
         scale = 1.0 / math.sqrt(float(self.key_dim))
 
-        import string
-
         letters = string.ascii_lowercase
-        q_dims = query.shape if isinstance(query, ShapeCarrierProtocol) else (1, 1, 1, 1)
+        q_dims = parse_shape(q_proj.shape)
         b_dims = len(q_dims) - 3
         b_str = letters[:b_dims]
         nxt = letters[b_dims:]
         t_str, h_str, d_str, s_str = nxt[0], nxt[1], nxt[2], nxt[3]
-        eq_scores = f"{b_str}{t_str}{h_str}{d_str},{b_str}{s_str}{h_str}{d_str}->{b_str}{h_str}{t_str}{s_str}"
-        attention_scores = ops.einsum(eq_scores, query, key)
+        eq_scores = (
+            f"{b_str}{t_str}{h_str}{d_str},{b_str}{s_str}{h_str}{d_str}"
+            f"->{b_str}{h_str}{t_str}{s_str}"
+        )
+        attention_scores = ops.einsum(eq_scores, q_proj, k_proj)
         attention_scores = ops.multiply(attention_scores, scale)
 
         if attention_mask is not None:
-            mask = ops.cast(attention_mask, "float32")
-            attention_scores -= 1e9 * (1.0 - mask)
+            mask = ops.cast(_as_eval_tensor(attention_mask), "float32")
+            attention_scores = ops.subtract(
+                attention_scores,
+                ops.multiply(1e9, ops.subtract(1.0, mask)),
+            )
 
-        if use_causal_mask:
-            seq_len = (query.shape if isinstance(query, ShapeCarrierProtocol) else (0, 0, 0))[-3]
+        if bool(use_causal_mask):
+            q_int_dims = parse_int_shape(q_proj.shape)
+            seq_len = q_int_dims[-3] if len(q_int_dims) >= 3 else 1
             idx = ops.arange(seq_len)
-            mask = idx[:, None] >= idx[None, :]
+            mask = ops.greater_equal(ops.expand_dims(idx, 1), ops.expand_dims(idx, 0))
             mask = ops.cast(mask, "float32")
-            attention_scores -= 1e9 * (1.0 - mask)
+            attention_scores = ops.subtract(
+                attention_scores,
+                ops.multiply(1e9, ops.subtract(1.0, mask)),
+            )
 
         attention_scores = ops.softmax(attention_scores, axis=-1)
 
-        if training and self.dropout > 0.0:
+        if bool(training) and self.dropout > 0.0:
             attention_scores = ops.dropout(attention_scores, self.dropout)
 
-        eq_out = f"{b_str}{h_str}{t_str}{s_str},{b_str}{s_str}{h_str}{d_str}->{b_str}{t_str}{h_str}{d_str}"
-        attention_output = ops.einsum(eq_out, attention_scores, value)
-        attention_output = self._output_dense(attention_output)
+        eq_out = (
+            f"{b_str}{h_str}{t_str}{s_str},{b_str}{s_str}{h_str}{d_str}"
+            f"->{b_str}{t_str}{h_str}{d_str}"
+        )
+        att_inter = ops.einsum(eq_out, attention_scores, v_proj)
+        attention_output = (
+            self._output_dense(att_inter) if self._output_dense is not None else att_inter
+        )
 
-        if return_attention_scores:
+        if bool(return_attention_scores):
             return attention_output, attention_scores
         return attention_output

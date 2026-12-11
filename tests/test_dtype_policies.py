@@ -44,13 +44,14 @@ def test_dtype_policies() -> None:
     assert dtype_policies.get("test") == "test"
     assert dtype_policies.serialize("test") == "test"
 
-    for inst in [
+    policies: list[dtype_policies.DTypePolicy | dtype_policies.DTypePolicyMap] = [
         p_mixed16,
         dtype_policies.FloatDTypePolicy("float32"),
         dtype_policies.QuantizedDTypePolicy("int8"),
         dtype_policies.QuantizedFloat8DTypePolicy("float8"),
         dtype_policies.DTypePolicyMap(name="map1"),
-    ]:
+    ]
+    for inst in policies:
         ser = dtype_policies.serialize(inst)
         assert isinstance(ser, dict)
         deser = dtype_policies.get(ser)

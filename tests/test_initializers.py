@@ -5,8 +5,22 @@ from __future__ import annotations
 import pytest
 
 from zero_keras import initializers, ops
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import ShapeTuple, TensorLike, parse_shape
 
 from .conftest import assert_allclose_zero
+
+
+def _shape(x: TensorLike) -> ShapeTuple:
+    """Extract normalized shape tuple from an initializer output tensor.
+
+    Args:
+        x: Initializer output tensor.
+
+    Returns:
+        ShapeTuple: Normalized shape dimensions.
+    """
+    return parse_shape(as_eager_tensor(x).shape)
 
 
 def test_all_initializers_unit() -> None:
@@ -26,64 +40,78 @@ def test_all_initializers_unit() -> None:
     assert_allclose_zero(initializers.Identity(gain=2.0)(shape=shape), ops.eye(4) * 2.0)
     assert_allclose_zero(initializers.identity(gain=0.5)(shape=shape), ops.eye(4) * 0.5)
 
-    assert initializers.Orthogonal(gain=1.5, seed=42)(shape=shape).shape == shape
-    assert initializers.orthogonal(gain=1.0, seed=123)(shape=shape).shape == shape
+    assert _shape(initializers.Orthogonal(gain=1.5, seed=42)(shape=shape)) == shape
+    assert _shape(initializers.orthogonal(gain=1.0, seed=123)(shape=shape)) == shape
 
-    assert initializers.RandomNormal(mean=0.5, stddev=0.1, seed=42)(shape=shape).shape == shape
-    assert initializers.random_normal(mean=-0.5, stddev=2.0, seed=123)(shape=shape).shape == shape
-
-    assert initializers.RandomUniform(minval=-1.0, maxval=1.0, seed=42)(shape=shape).shape == shape
-    assert initializers.random_uniform(minval=0.0, maxval=5.0, seed=123)(shape=shape).shape == shape
-
-    assert initializers.TruncatedNormal(mean=0.0, stddev=1.0, seed=42)(shape=shape).shape == shape
-    assert initializers.truncated_normal(mean=1.0, stddev=0.5, seed=123)(shape=shape).shape == shape
+    assert _shape(initializers.RandomNormal(mean=0.5, stddev=0.1, seed=42)(shape=shape)) == shape
+    assert _shape(initializers.random_normal(mean=-0.5, stddev=2.0, seed=123)(shape=shape)) == shape
 
     assert (
-        initializers.VarianceScaling(
-            scale=2.0, mode="fan_in", distribution="truncated_normal", seed=42
-        )(shape=shape).shape
+        _shape(initializers.RandomUniform(minval=-1.0, maxval=1.0, seed=42)(shape=shape)) == shape
+    )
+    assert (
+        _shape(initializers.random_uniform(minval=0.0, maxval=5.0, seed=123)(shape=shape)) == shape
+    )
+
+    assert _shape(initializers.TruncatedNormal(mean=0.0, stddev=1.0, seed=42)(shape=shape)) == shape
+    assert (
+        _shape(initializers.truncated_normal(mean=1.0, stddev=0.5, seed=123)(shape=shape)) == shape
+    )
+
+    assert (
+        _shape(
+            initializers.VarianceScaling(
+                scale=2.0, mode="fan_in", distribution="truncated_normal", seed=42
+            )(shape=shape)
+        )
         == shape
     )
     assert (
-        initializers.variance_scaling(scale=1.0, mode="fan_out", distribution="uniform", seed=123)(
-            shape=shape
-        ).shape
+        _shape(
+            initializers.variance_scaling(
+                scale=1.0, mode="fan_out", distribution="uniform", seed=123
+            )(shape=shape)
+        )
         == shape
     )
     assert (
+        _shape(
+            initializers.VarianceScaling(
+                scale=1.0, mode="fan_avg", distribution="untruncated_normal", seed=123
+            )(shape=shape)
+        )
+        == shape
+    )
+    assert _shape(
         initializers.VarianceScaling(
             scale=1.0, mode="fan_avg", distribution="untruncated_normal", seed=123
-        )(shape=shape).shape
-        == shape
-    )
-    assert initializers.VarianceScaling(
-        scale=1.0, mode="fan_avg", distribution="untruncated_normal", seed=123
-    )(shape=(10,)).shape == (10,)
+        )(shape=(10,))
+    ) == (10,)
 
-    assert initializers.GlorotNormal(seed=42)(shape=shape).shape == shape
-    assert initializers.glorot_normal(seed=123)(shape=shape).shape == shape
-    assert initializers.GlorotUniform(seed=42)(shape=shape).shape == shape
-    assert initializers.glorot_uniform(seed=123)(shape=shape).shape == shape
-    assert initializers.HeNormal(seed=42)(shape=shape).shape == shape
-    assert initializers.he_normal(seed=123)(shape=shape).shape == shape
-    assert initializers.HeUniform(seed=42)(shape=shape).shape == shape
-    assert initializers.he_uniform(seed=123)(shape=shape).shape == shape
-    assert initializers.LecunNormal(seed=42)(shape=shape).shape == shape
-    assert initializers.lecun_normal(seed=123)(shape=shape).shape == shape
-    assert initializers.LecunUniform(seed=42)(shape=shape).shape == shape
-    assert initializers.lecun_uniform(seed=123)(shape=shape).shape == shape
+    assert _shape(initializers.GlorotNormal(seed=42)(shape=shape)) == shape
+    assert _shape(initializers.glorot_normal(seed=123)(shape=shape)) == shape
+    assert _shape(initializers.GlorotUniform(seed=42)(shape=shape)) == shape
+    assert _shape(initializers.glorot_uniform(seed=123)(shape=shape)) == shape
+    assert _shape(initializers.HeNormal(seed=42)(shape=shape)) == shape
+    assert _shape(initializers.he_normal(seed=123)(shape=shape)) == shape
+    assert _shape(initializers.HeUniform(seed=42)(shape=shape)) == shape
+    assert _shape(initializers.he_uniform(seed=123)(shape=shape)) == shape
+    assert _shape(initializers.LecunNormal(seed=42)(shape=shape)) == shape
+    assert _shape(initializers.lecun_normal(seed=123)(shape=shape)) == shape
+    assert _shape(initializers.LecunUniform(seed=42)(shape=shape)) == shape
+    assert _shape(initializers.lecun_uniform(seed=123)(shape=shape)) == shape
 
 
 def test_initializer_STFT() -> None:
     """Verify ``initializers.STFT`` produces the requested shape."""
     init = initializers.STFT()
-    assert init(shape=(2, 2)).shape == (2, 2)
+    assert _shape(init(shape=(2, 2))) == (2, 2)
 
 
 def test_initializer_Initializer() -> None:
     """Verify ``initializers.Initializer`` base fallback."""
     init = initializers.Initializer()
-    assert init(shape=(2, 2)).shape == (2, 2)
+    assert _shape(init(shape=(2, 2))) == (2, 2)
 
 
 def test_initializers_exceptions_and_branches() -> None:

@@ -2,115 +2,161 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from zero_keras import ops
 from zero_keras.types import TensorLike
 
-from .conftest import assert_allclose_zero
+from .conftest import assert_allclose_zero, to_flat_floats
+
+
+class _TensorCallable:
+    """Callable wrapper implementing ``SupportsShapeAndDType`` for higher-order ``ops``."""
+
+    def __init__(self, fn: Callable[..., TensorLike]) -> None:
+        """Initialize the callable wrapper.
+
+        Args:
+            fn: Underlying function invoked on call.
+        """
+        self._fn = fn
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Return an empty shape tuple for ``SupportsShapeAndDType``.
+
+        Returns:
+            tuple[int, ...]: Empty shape tuple.
+        """
+        return ()
+
+    @property
+    def dtype(self) -> str:
+        """Return a placeholder dtype string for ``SupportsShapeAndDType``.
+
+        Returns:
+            str: Placeholder ``float32`` dtype string.
+        """
+        return "float32"
+
+    def __call__(self, *args: TensorLike) -> TensorLike:
+        """Forward positional arguments to the wrapped callable.
+
+        Args:
+            *args: Positional tensor arguments.
+
+        Returns:
+            TensorLike: Evaluated tensor result from ``self._fn``.
+        """
+        return self._fn(*args)
 
 
 def test_cond() -> None:
     """Test cond."""
 
     def true_fn() -> TensorLike:
-        """Execute test helper ``true_fn`` in ``test_ops_missing``.
+        """Return scalar ``1.0`` for the true branch of ``ops.cond``.
 
         Returns:
-            TensorLike: Result from `true_fn`.
+            TensorLike: Scalar ``1.0`` tensor.
         """
         return ops.array(1.0)
 
     def false_fn() -> TensorLike:
-        """Execute test helper ``false_fn`` in ``test_ops_missing``.
+        """Return scalar ``0.0`` for the false branch of ``ops.cond``.
 
         Returns:
-            TensorLike: Result from `false_fn`.
+            TensorLike: Scalar ``0.0`` tensor.
         """
         return ops.array(0.0)
 
-    res1 = ops.cond(ops.array(True), true_fn, false_fn)
-    res2 = ops.cond(ops.array(False), true_fn, false_fn)
-    assert float(ops.convert_to_numpy(res1)) == 1.0
-    assert float(ops.convert_to_numpy(res2)) == 0.0
+    res1 = ops.cond(ops.array(True), _TensorCallable(true_fn), _TensorCallable(false_fn))
+    res2 = ops.cond(ops.array(False), _TensorCallable(true_fn), _TensorCallable(false_fn))
+    assert to_flat_floats(res1)[0] == 1.0
+    assert to_flat_floats(res2)[0] == 0.0
 
 
 def test_switch() -> None:
     """Test switch."""
-    branches = {
-        0: lambda: ops.array(0.0),
-        1: lambda: ops.array(1.0),
-    }
-    res0 = ops.switch(ops.array(0, dtype="int32"), list(branches.values()))
-    res1 = ops.switch(ops.array(1, dtype="int32"), list(branches.values()))
-    assert float(ops.convert_to_numpy(res0)) == 0.0
-    assert float(ops.convert_to_numpy(res1)) == 1.0
+    branch_list: list[TensorLike] = [
+        _TensorCallable(lambda: ops.array(0.0)),
+        _TensorCallable(lambda: ops.array(1.0)),
+    ]
+    res0 = ops.switch(ops.array(0, dtype="int32"), branch_list)
+    res1 = ops.switch(ops.array(1, dtype="int32"), branch_list)
+    assert to_flat_floats(res0)[0] == 0.0
+    assert to_flat_floats(res1)[0] == 1.0
 
 
 def test_while_loop() -> None:
     """Test while loop."""
 
-    def cond(val: TensorLike) -> TensorLike:
-        """Execute test helper ``cond`` in ``test_ops_missing``.
+    def cond(val: tuple[TensorLike, TensorLike]) -> TensorLike:
+        """Check whether the loop iteration index remains below 5.
 
         Args:
-            val: Input tensor or scalar value.
+            val: Loop carry pair ``(i, x)``.
 
         Returns:
-            TensorLike: Result from `cond`.
+            TensorLike: Boolean predicate tensor ``i < 5``.
         """
         i, _x = val
-        return i < 5
+        return ops.less(i, 5)
 
-    def body(val: TensorLike) -> TensorLike:
-        """Execute test helper ``body`` in ``test_ops_missing``.
+    def body(val: tuple[TensorLike, TensorLike]) -> TensorLike:
+        """Increment loop index and accumulator by 1.
 
         Args:
-            val: Input tensor or scalar value.
+            val: Loop carry pair ``(i, x)``.
 
         Returns:
-            TensorLike: Result from `body`.
+            TensorLike: Updated carry pair ``(i + 1, x + 1.0)``.
         """
         i, x = val
-        return i + 1, x + 1.0
+        return ops.add(i, 1), ops.add(x, 1.0)
 
-    i, x = ops.while_loop(cond, body, (ops.array(0), ops.array(0.0)))
-    assert float(ops.convert_to_numpy(i)) == 5.0
-    assert float(ops.convert_to_numpy(x)) == 5.0
+    loop_out = ops.while_loop(
+        _TensorCallable(cond), _TensorCallable(body), (ops.array(0), ops.array(0.0))
+    )
+    assert isinstance(loop_out, (tuple, list)) and len(loop_out) == 2
+    assert to_flat_floats(loop_out[0])[0] == 5.0
+    assert to_flat_floats(loop_out[1])[0] == 5.0
 
 
 def test_fori_loop() -> None:
     """Test fori loop."""
 
     def body(i: TensorLike, x: TensorLike) -> TensorLike:
-        """Execute test helper ``body`` in ``test_ops_missing``.
+        """Accumulate loop counter ``i`` into ``x``.
 
         Args:
             i: Loop iteration or step index.
             x: Input tensor or feature array.
 
         Returns:
-            TensorLike: Result from `body`.
+            TensorLike: Updated accumulated sum tensor.
         """
-        return x + ops.cast(i, "float32")
+        return ops.add(x, ops.cast(i, "float32"))
 
-    x = ops.fori_loop(0, 5, body, ops.array(0.0))
-    assert float(ops.convert_to_numpy(x)) == 10.0
+    x = ops.fori_loop(0, 5, _TensorCallable(body), ops.array(0.0))
+    assert to_flat_floats(x)[0] == 10.0
 
 
 def test_map() -> None:
     """Test map."""
 
     def fn(x: TensorLike) -> TensorLike:
-        """Execute test helper ``fn`` in ``test_ops_missing``.
+        """Double the input element ``x``.
 
         Args:
             x: Input tensor or feature array.
 
         Returns:
-            TensorLike: Result from `fn`.
+            TensorLike: Scaled tensor ``2 * x``.
         """
-        return x * 2.0
+        return ops.multiply(x, 2.0)
 
-    res = ops.map(fn, ops.array([1.0, 2.0, 3.0]))
+    res = ops.map(_TensorCallable(fn), ops.array([1.0, 2.0, 3.0]))
     assert_allclose_zero(ops.convert_to_numpy(res), [2.0, 4.0, 6.0])
 
 
@@ -118,17 +164,17 @@ def test_vectorized_map() -> None:
     """Test vectorized map."""
 
     def fn(x: TensorLike) -> TensorLike:
-        """Execute test helper ``fn`` in ``test_ops_missing``.
+        """Double the input element ``x`` for vectorized map.
 
         Args:
             x: Input tensor or feature array.
 
         Returns:
-            TensorLike: Result from `fn`.
+            TensorLike: Scaled tensor ``2 * x``.
         """
-        return x * 2.0
+        return ops.multiply(x, 2.0)
 
-    res = ops.vectorized_map(fn, ops.array([1.0, 2.0, 3.0]))
+    res = ops.vectorized_map(_TensorCallable(fn), ops.array([1.0, 2.0, 3.0]))
     assert_allclose_zero(ops.convert_to_numpy(res), [2.0, 4.0, 6.0])
 
 
@@ -154,33 +200,34 @@ def test_custom_gradient() -> None:
             Returns:
                 TensorLike: Scaled gradient tensor.
             """
-            return dy * 2.0
+            return ops.multiply(dy, 2.0)
 
-        return x * x, grad
+        return ops.multiply(x, x), _TensorCallable(grad)
 
     wrapped_fn = ops.custom_gradient(fn)
+    assert callable(wrapped_fn)
     res = wrapped_fn(ops.array(2.0))
-    assert float(ops.convert_to_numpy(res)) == 4.0
+    assert to_flat_floats(res)[0] == 4.0
 
 
 def test_stop_gradient() -> None:
     """Test stop gradient."""
     x = ops.stop_gradient(ops.array(1.0))
-    assert float(ops.convert_to_numpy(x)) == 1.0
+    assert to_flat_floats(x)[0] == 1.0
 
 
 def test_fft2() -> None:
     """Test fft2."""
     x = ops.array(ops.ones((2, 2)), dtype="complex64")
     res = ops.fft2(x)
-    assert res.shape == (2, 2)
+    assert ops.shape(res) == (2, 2)
 
 
 def test_ifft2() -> None:
     """Test ifft2."""
     x = ops.array(ops.ones((2, 2)), dtype="complex64")
     res = ops.ifft2(x)
-    assert res.shape == (2, 2)
+    assert ops.shape(res) == (2, 2)
 
 
 def test_irfft() -> None:

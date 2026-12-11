@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import ItemsView, Iterator, KeysView, ValuesView
-from typing import Union
+from collections.abc import ItemsView, Iterator, KeysView, Mapping, ValuesView
+from typing import TypeVar, Union
 
 from zero_keras import ops
-from zero_keras.types import ConfigDict, ConfigValue, DTypeLike, TensorLike
+from zero_keras.types import ConfigDict, ConfigValue, DTypeLike, TensorLike, parse_dtype_str
+
+_PolicySelfT = TypeVar("_PolicySelfT", bound="DTypePolicy")
+_FloatPolicySelfT = TypeVar("_FloatPolicySelfT", bound="FloatDTypePolicy")
+_PolicyMapSelfT = TypeVar("_PolicyMapSelfT", bound="DTypePolicyMap")
+_QuantPolicySelfT = TypeVar("_QuantPolicySelfT", bound="QuantizedDTypePolicy")
 
 
 def _parse_policy_dtypes(name: str | None) -> tuple[str | None, str | None, str | None]:
@@ -121,7 +126,7 @@ class DTypePolicy:
         _ = exact
         if isinstance(x, (int, float, bool, str)):
             return x
-        target = str(dtype) if dtype is not None else self._compute_dtype
+        target = parse_dtype_str(dtype) if dtype is not None else self._compute_dtype
         if target is not None:
             return ops.cast(x, target)
         return x
@@ -135,14 +140,14 @@ class DTypePolicy:
         return {"name": self._name}
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> DTypePolicy:
+    def from_config(cls: type[_PolicySelfT], config: ConfigDict) -> _PolicySelfT:
         """Instantiate a DTypePolicy from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            DTypePolicy: Reconstructed policy instance.
+            _PolicySelfT: Reconstructed policy instance.
         """
         name_val = config.get("name")
         name = str(name_val) if isinstance(name_val, str) else None
@@ -183,14 +188,14 @@ class FloatDTypePolicy(DTypePolicy):
         return self._variable_dtype or "float32"
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> FloatDTypePolicy:
+    def from_config(cls: type[_FloatPolicySelfT], config: ConfigDict) -> _FloatPolicySelfT:
         """Instantiate a FloatDTypePolicy from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            FloatDTypePolicy: Reconstructed policy instance.
+            _FloatPolicySelfT: Reconstructed policy instance.
         """
         name_val = config.get("name")
         name = str(name_val) if isinstance(name_val, str) else None
@@ -288,20 +293,26 @@ class DTypePolicyMap:
         """
         _ = exact
         if dtype is not None:
-            return ops.cast(x, str(dtype))
+            return ops.cast(x, parse_dtype_str(dtype))
         return ops.cast(x, self.compute_dtype)
 
     @classmethod
-    def from_config(cls, config: dict[str, PolicyValue]) -> DTypePolicyMap:
+    def from_config(
+        cls: type[_PolicyMapSelfT],
+        config: Mapping[str, PolicyValue | ConfigValue],
+    ) -> _PolicyMapSelfT:
         """Instantiate a DTypePolicyMap from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            DTypePolicyMap: Reconstructed policy map.
+            _PolicyMapSelfT: Reconstructed policy map.
         """
-        default_policy = config.get("default_policy")
+        raw_dp = config.get("default_policy")
+        default_policy: PolicyValue = (
+            raw_dp if isinstance(raw_dp, (DTypePolicy, str, dict)) else None
+        )
         name_val = config.get("name")
         name = str(name_val) if isinstance(name_val, str) else None
         return cls(default_policy=default_policy, name=name)
@@ -473,18 +484,18 @@ class QuantizedDTypePolicy(DTypePolicy):
         """
         _ = exact
         if dtype is not None:
-            return ops.cast(x, str(dtype))
+            return ops.cast(x, parse_dtype_str(dtype))
         return ops.cast(x, self.compute_dtype)
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> QuantizedDTypePolicy:
+    def from_config(cls: type[_QuantPolicySelfT], config: ConfigDict) -> _QuantPolicySelfT:
         """Instantiate a QuantizedDTypePolicy from config.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            QuantizedDTypePolicy: Reconstructed policy.
+            _QuantPolicySelfT: Reconstructed policy.
         """
         name_val = config.get("name")
         name = str(name_val) if isinstance(name_val, str) else None
@@ -497,15 +508,6 @@ class QuantizedDTypePolicy(DTypePolicy):
             ConfigDict: Configuration dictionary.
         """
         return {"name": self.name}
-
-    @property
-    def name(self) -> str | None:
-        """Return the policy name.
-
-        Returns:
-            str | None: Policy name.
-        """
-        return self._name
 
     @property
     def quantization_mode(self) -> str | None:

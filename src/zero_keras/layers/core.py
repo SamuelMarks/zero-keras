@@ -2,19 +2,90 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from zero_keras import ops
-from zero_keras.activations import _to_tensor, _wrap
+from zero_keras.activations import ActivationCallable, _to_tensor, _wrap, linear
 from zero_keras.activations import get as get_activation
-from zero_keras.core_layers import Layer as BaseLayer
+from zero_keras.core_layers import (
+    DTypePolicy,
+    KerasTensor,
+    Layer as BaseLayer,
+    NestedShapeLike,
+    NestedTensorLike,
+)
 from zero_keras.types import (
     ActivationSpec,
     ConfigDict,
+    ConfigValue,
     DataFormatSpec,
+    EvaluatedTensor,
+    InitializerSpec,
+    ShapeCarrierProtocol,
     ShapeTuple,
     SupportsCall,
     TensorLike,
+    parse_int_shape,
+    parse_shape,
 )
+
+
+def _as_eval_tensor(inputs: NestedTensorLike) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor passed to a core layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return _to_tensor(None if isinstance(inputs, Mapping) else inputs)
+
+
+def _narrow_tensor_input(inputs: NestedTensorLike) -> TensorLike:
+    """Narrow ``NestedTensorLike`` input to a ``TensorLike`` value.
+
+    Args:
+        inputs: Input tensor or nested structure.
+
+    Returns:
+        TensorLike: Narrowed tensor value.
+    """
+    return 0.0 if isinstance(inputs, Mapping) or inputs is None else inputs
+
+
+def _parse_nested_shape(input_shape: NestedShapeLike) -> ShapeTuple:
+    """Normalize ``NestedShapeLike`` into a flat ``ShapeTuple``.
+
+    Args:
+        input_shape: Input shape specification passed to ``build``.
+
+    Returns:
+        ShapeTuple: Normalized tuple of ``int | None`` dimensions.
+    """
+    return (
+        (input_shape,)
+        if isinstance(input_shape, int) and not isinstance(input_shape, bool)
+        else (
+            tuple(
+                d if isinstance(d, int) and not isinstance(d, bool) else None for d in input_shape
+            )
+            if isinstance(input_shape, Sequence) and not isinstance(input_shape, (str, bytes))
+            else ()
+        )
+    )
+
+
+def _resolve_activation(spec: ActivationSpec) -> ActivationCallable | None:
+    """Resolve an ``ActivationSpec`` into a callable activation function.
+
+    Args:
+        spec: Activation identifier string, callable, or ``None``.
+
+    Returns:
+        ActivationCallable | None: Resolved callable activation.
+    """
+    resolved = get_activation(spec)
+    return resolved if callable(resolved) else linear
 
 
 class Layer(BaseLayer):
@@ -146,7 +217,7 @@ class Layer(BaseLayer):
     class ComputeSum(Layer):
 
       def __init__(self, input_dim):
-          super(ComputeSum, self).__init__()
+          super().__init__()
           # Create a non-trainable weight.
           self.total = self.add_weight(
             shape=(),
@@ -171,7 +242,7 @@ class Layer(BaseLayer):
 
     """
 
-    def __init__(self, **kwargs: TensorLike) -> None:
+    def __init__(self, **kwargs: ConfigValue | TensorLike | DTypePolicy) -> None:
         """Initialize the base Layer wrapper.
 
         Args:
@@ -179,17 +250,23 @@ class Layer(BaseLayer):
         """
         super().__init__(**kwargs)
 
-    def call(self, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Return the first positional input tensor unchanged.
 
         Args:
+            inputs: Primary input tensor or nested structure.
             *args: Positional input tensors.
             **kwargs: Additional keyword arguments.
 
         Returns:
-            TensorLike: First positional argument or ``None``.
+            TensorLike: First positional argument or zero fallback tensor.
         """
-        return args[0] if args else None
+        return super().call(inputs, *args, **kwargs)
 
 
 class Dense(Layer):
@@ -261,8 +338,8 @@ class Dense(Layer):
         units: int,
         activation: ActivationSpec = None,
         use_bias: bool = True,
-        kernel_initializer: str | TensorLike = "glorot_uniform",
-        bias_initializer: str | TensorLike = "zeros",
+        kernel_initializer: InitializerSpec | TensorLike = "glorot_uniform",
+        bias_initializer: InitializerSpec | TensorLike = "zeros",
         kernel_regularizer: TensorLike | None = None,
         bias_regularizer: TensorLike | None = None,
         activity_regularizer: TensorLike | None = None,
@@ -271,7 +348,7 @@ class Dense(Layer):
         lora_rank: int | None = None,
         lora_alpha: float | None = None,
         quantization_config: TensorLike | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Dense layer.
 
@@ -292,8 +369,6 @@ class Dense(Layer):
             **kwargs: Additional base layer keyword arguments.
         """
         _ = (
-            kernel_initializer,
-            bias_initializer,
             kernel_regularizer,
             bias_regularizer,
             activity_regularizer,
@@ -303,8 +378,10 @@ class Dense(Layer):
         )
         super().__init__(**kwargs)
         self.units = int(units)
-        self.activation = get_activation(activation)
+        self.activation: ActivationCallable | None = _resolve_activation(activation)
         self.use_bias = bool(use_bias)
+        self.kernel_initializer: InitializerSpec | TensorLike = kernel_initializer
+        self.bias_initializer: InitializerSpec | TensorLike = bias_initializer
         self.kernel: TensorLike | None = None
         self.bias: TensorLike | None = None
         self.lora_rank: int | None = int(lora_rank) if lora_rank is not None else None
@@ -324,7 +401,12 @@ class Dense(Layer):
         self.lora_alpha = float(lora_alpha) if lora_alpha is not None else float(rank)
         self.lora_enabled = True
         if self.built:
-            in_dim = self.kernel.shape[0]
+            k_shape = (
+                parse_shape(self.kernel.shape)
+                if isinstance(self.kernel, ShapeCarrierProtocol)
+                else ()
+            )
+            in_dim = k_shape[0] if k_shape else None
             self.lora_kernel_a = self.add_weight(
                 name="lora_kernel_a",
                 shape=(in_dim, self.lora_rank),
@@ -338,7 +420,7 @@ class Dense(Layer):
                 trainable=True,
             )
 
-    def compute_output_shape(self, input_shape: ShapeTuple) -> ShapeTuple:
+    def compute_output_shape(self, input_shape: NestedShapeLike) -> ShapeTuple:
         """Compute the output shape given ``input_shape``.
 
         Args:
@@ -347,8 +429,8 @@ class Dense(Layer):
         Returns:
             ShapeTuple: Output shape tuple with trailing dimension ``units``.
         """
-        input_shape = tuple(input_shape)
-        return input_shape[:-1] + (self.units,)
+        parsed = _parse_nested_shape(input_shape)
+        return parsed[:-1] + (self.units,)
 
     def get_config(self) -> ConfigDict:
         """Return the serializable configuration of the Dense layer.
@@ -370,7 +452,7 @@ class Dense(Layer):
         )
         return config
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create the kernel, optional bias, and optional LoRA weights.
 
         Args:
@@ -378,26 +460,32 @@ class Dense(Layer):
         """
         if self.built:
             return
-        in_dim = input_shape[-1]
+        parsed = _parse_nested_shape(input_shape)
+        in_dim = parsed[-1] if parsed else None
         if self.kernel is None:
             self.kernel = self.add_weight(
                 name="kernel",
                 shape=(in_dim, self.units),
-                initializer=self._kwargs.get("kernel_initializer", "glorot_uniform"),
+                initializer=self.kernel_initializer,
                 trainable=True,
             )
         if self.use_bias and self.bias is None:
             self.bias = self.add_weight(
                 name="bias",
                 shape=(self.units,),
-                initializer=self._kwargs.get("bias_initializer", "zeros"),
+                initializer=self.bias_initializer,
                 trainable=True,
             )
         self.built = True
         if self.lora_rank is not None:
             self.enable_lora(self.lora_rank, self.lora_alpha)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply the dense linear transformation and activation to ``inputs``.
 
         Args:
@@ -408,9 +496,10 @@ class Dense(Layer):
         Returns:
             TensorLike: Transformed output tensor of shape ``(..., units)``.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
         if not self.built:
-            self.build(inputs.shape)
+            self.build(parse_shape(inputs_t.shape))
 
         kernel = _to_tensor(self.kernel)
         if self.lora_enabled and self.lora_kernel_a is not None and self.lora_kernel_b is not None:
@@ -421,12 +510,12 @@ class Dense(Layer):
             )
             kernel = ops.add(kernel, delta)
 
-        out = ops.matmul(inputs, kernel)
+        out = ops.matmul(inputs_t, kernel)
         if self.use_bias:
-            out = ops.add(out, self.bias)
+            out = ops.add(out, _to_tensor(self.bias))
 
         if self.activation is not None:
-            out = self.activation(out)
+            out = _to_tensor(self.activation(out))
         return _wrap(out)
 
 
@@ -470,7 +559,7 @@ class Dropout(Layer):
         rate: float,
         noise_shape: ShapeTuple | None = None,
         seed: int | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Dropout layer.
 
@@ -496,32 +585,37 @@ class Dropout(Layer):
         return cfg
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply random dropout masking during training.
 
         Args:
             inputs: Input tensor of any rank.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Masked and rescaled tensor during training, or unchanged input during inference.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
         if training or training is None:
             from ml_switcheroo_compiler import random
 
             key = "42"
-            from zero_keras.core_layers import KerasTensor
-
-            if isinstance(inputs, KerasTensor):
-                return _wrap(inputs)
+            if isinstance(inputs_t, KerasTensor):
+                return _wrap(inputs_t)
             mask_t = ops.cast(
-                random.bernoulli(key, 1.0 - self.rate, inputs.shape), dtype=inputs.dtype
+                random.bernoulli(key, 1.0 - self.rate, parse_int_shape(inputs_t.shape)),
+                dtype=inputs_t.dtype,
             ) / (1.0 - self.rate)
-            return _wrap(ops.multiply(inputs, mask_t))
-        return _wrap(inputs)
+            return _wrap(ops.multiply(inputs_t, mask_t))
+        return _wrap(inputs_t)
 
 
 class Flatten(Layer):
@@ -548,7 +642,11 @@ class Flatten(Layer):
 
     """
 
-    def __init__(self, data_format: DataFormatSpec = None, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        data_format: DataFormatSpec = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Flatten layer.
 
         Args:
@@ -558,25 +656,33 @@ class Flatten(Layer):
         super().__init__(**kwargs)
         self.data_format = data_format
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Flatten all non-batch dimensions of ``inputs`` into a single feature axis.
 
         Args:
             inputs: Input tensor of rank >= 1.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: 2D flattened tensor of shape ``(batch_size, prod(dims))``.
         """
-        inputs = _to_tensor(inputs)
-        shape = inputs.shape
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        shape = parse_shape(inputs_t.shape)
         if len(shape) <= 1:
-            return _wrap(inputs)
+            return _wrap(inputs_t)
 
         new_dim = 1
         for d in shape[1:]:
-            new_dim *= d
-        return _wrap(ops.reshape(inputs, (shape[0], int(new_dim))))
+            new_dim *= d if d is not None else 1
+        batch_dim = shape[0] if shape[0] is not None else -1
+        return _wrap(ops.reshape(inputs_t, (batch_dim, int(new_dim))))
 
 
 class Reshape(Layer):
@@ -608,7 +714,11 @@ class Reshape(Layer):
 
     """
 
-    def __init__(self, target_shape: Sequence[int], **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        target_shape: Sequence[int],
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Reshape layer.
 
         Args:
@@ -618,19 +728,28 @@ class Reshape(Layer):
         super().__init__(**kwargs)
         self.target_shape: tuple[int, ...] = tuple(int(d) for d in target_shape)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Reshape ``inputs`` to ``(batch_size, *target_shape)``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Reshaped tensor.
         """
-        inputs = _to_tensor(inputs)
-        shape = (inputs.shape[0],) + self.target_shape
-        return _wrap(ops.reshape(inputs, shape))
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        in_shape = parse_shape(inputs_t.shape)
+        batch_dim = in_shape[0] if in_shape and in_shape[0] is not None else -1
+        shape: tuple[int, ...] = (batch_dim,) + self.target_shape
+        return _wrap(ops.reshape(inputs_t, shape))
 
 
 class Permute(Layer):
@@ -659,7 +778,11 @@ class Permute(Layer):
 
     """
 
-    def __init__(self, dims: Sequence[int], **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        dims: Sequence[int],
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Permute layer.
 
         Args:
@@ -669,19 +792,26 @@ class Permute(Layer):
         super().__init__(**kwargs)
         self.dims: tuple[int, ...] = tuple(int(d) for d in dims)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Permute dimensions of ``inputs`` according to ``self.dims``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Permuted tensor.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
         perm = [0] + [d for d in self.dims]
-        return _wrap(ops.permute(inputs, perm))
+        return _wrap(ops.permute(inputs_t, perm))
 
 
 class RepeatVector(Layer):
@@ -704,7 +834,11 @@ class RepeatVector(Layer):
 
     """
 
-    def __init__(self, n: int, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        n: int,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the RepeatVector layer.
 
         Args:
@@ -714,18 +848,25 @@ class RepeatVector(Layer):
         super().__init__(**kwargs)
         self.n = int(n)
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Repeat 2D ``inputs`` ``n`` times along a new time axis.
 
         Args:
             inputs: 2D input tensor of shape ``(batch_size, features)``.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: 3D tensor of shape ``(batch_size, n, features)``.
         """
-        inputs = _to_tensor(inputs)
-        expanded = ops.expand_dims(inputs, 1)
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        expanded = ops.expand_dims(inputs_t, 1)
         repeats = [1, self.n, 1]
         return _wrap(ops.tile(expanded, repeats))
 
@@ -768,7 +909,11 @@ class Masking(Layer):
 
     """
 
-    def __init__(self, mask_value: float = 0.0, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        mask_value: float = 0.0,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Masking layer.
 
         Args:
@@ -778,17 +923,24 @@ class Masking(Layer):
         super().__init__(**kwargs)
         self.mask_value = mask_value
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Pass ``inputs`` through while propagating the mask configuration.
 
         Args:
             inputs: Sequence tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Wrapped input tensor.
         """
-        return _wrap(_to_tensor(inputs))
+        _ = args, kwargs
+        return _wrap(_as_eval_tensor(inputs))
 
 
 class Lambda(Layer):
@@ -842,11 +994,11 @@ class Lambda(Layer):
 
     def __init__(
         self,
-        function: SupportsCall,
+        function: SupportsCall | Callable[..., TensorLike],
         output_shape: ShapeTuple | None = None,
         mask: TensorLike | None = None,
         arguments: dict[str, TensorLike] | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the Lambda layer.
 
@@ -859,19 +1011,25 @@ class Lambda(Layer):
         """
         _ = output_shape, mask, arguments
         super().__init__(**kwargs)
-        self.function = function
+        self.function: Callable[..., TensorLike] = function
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Invoke ``self.function`` on ``inputs``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments forwarded to ``self.function``.
             **kwargs: Additional keyword arguments forwarded to ``self.function``.
 
         Returns:
             TensorLike: Output of ``self.function``.
         """
-        return self.function(inputs, **kwargs)
+        return self.function(inputs, *args, **kwargs)
 
 
 class Identity(Layer):
@@ -881,18 +1039,24 @@ class Identity(Layer):
     performed. The layer just returns its `inputs` argument as output.
     """
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Return ``inputs`` unchanged.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Wrapped input tensor.
         """
-        inputs = _to_tensor(inputs)
-        return _wrap(inputs)
+        _ = args, kwargs
+        return _wrap(_as_eval_tensor(inputs))
 
 
 class InputLayer(Layer):
@@ -1024,7 +1188,7 @@ class InputLayer(Layer):
     class ComputeSum(Layer):
 
       def __init__(self, input_dim):
-          super(ComputeSum, self).__init__()
+          super().__init__()
           # Create a non-trainable weight.
           self.total = self.add_weight(
             shape=(),
@@ -1064,7 +1228,7 @@ class InputLayer(Layer):
         name: str | None = None,
         input_shape: ShapeTuple | None = None,
         batch_input_shape: ShapeTuple | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the InputLayer entry point.
 
@@ -1087,6 +1251,7 @@ class InputLayer(Layer):
         resolved_shape = shape if shape is not None else input_shape
         resolved_batch_shape = batch_shape if batch_shape is not None else batch_input_shape
 
+        self.batch_input_shape: ShapeTuple | None
         if resolved_shape is not None and batch_size is not None:
             self.batch_input_shape = (batch_size,) + tuple(resolved_shape)
 
@@ -1101,9 +1266,8 @@ class InputLayer(Layer):
 
         self.sparse = sparse or False
 
+        self.input_tensor: TensorLike | None
         if input_tensor is None and self.batch_input_shape is not None:
-            from zero_keras.core_layers import KerasTensor
-
             self.input_tensor = KerasTensor(
                 self.batch_input_shape,
                 self.dtype,
@@ -1113,17 +1277,24 @@ class InputLayer(Layer):
         else:
             self.input_tensor = input_tensor
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Return ``inputs`` unchanged.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Input tensor unchanged.
         """
-        return inputs
+        _ = args, kwargs
+        return _narrow_tensor_input(inputs)
 
 
 class InputSpec:
@@ -1213,11 +1384,11 @@ class InputSpec:
 
         self.optional = optional
 
-    def get_config(self) -> dict[str, TensorLike]:
+    def get_config(self) -> dict[str, ConfigValue | dict[int, int]]:
         """Return the configuration dictionary for this ``InputSpec``.
 
         Returns:
-            dict[str, TensorLike]: Dictionary of ``InputSpec`` attributes.
+            dict[str, ConfigValue | dict[int, int]]: Dictionary of ``InputSpec`` attributes.
         """
         return {
             "dtype": self.dtype,
@@ -1232,7 +1403,10 @@ class InputSpec:
         }
 
     @classmethod
-    def from_config(cls, config: dict[str, TensorLike]) -> InputSpec:
+    def from_config(
+        cls,
+        config: Mapping[str, ConfigValue | dict[int, int]],
+    ) -> InputSpec:
         """Instantiate an ``InputSpec`` from its configuration dictionary.
 
         Args:
@@ -1241,7 +1415,53 @@ class InputSpec:
         Returns:
             InputSpec: Reconstructed ``InputSpec`` instance.
         """
-        return cls(**config)
+        raw_dtype = config.get("dtype")
+        raw_shape = config.get("shape")
+        raw_ndim = config.get("ndim")
+        raw_max_ndim = config.get("max_ndim")
+        raw_min_ndim = config.get("min_ndim")
+        raw_axes = config.get("axes")
+        raw_name = config.get("name")
+        parsed_shape: ShapeTuple | None = (
+            tuple(d if isinstance(d, int) and not isinstance(d, bool) else None for d in raw_shape)
+            if isinstance(raw_shape, (list, tuple))
+            else (
+                (raw_shape,)
+                if isinstance(raw_shape, int) and not isinstance(raw_shape, bool)
+                else None
+            )
+        )
+        return cls(
+            dtype=raw_dtype if isinstance(raw_dtype, str) else None,
+            shape=parsed_shape,
+            ndim=(
+                int(raw_ndim)
+                if isinstance(raw_ndim, int) and not isinstance(raw_ndim, bool)
+                else None
+            ),
+            max_ndim=(
+                int(raw_max_ndim)
+                if isinstance(raw_max_ndim, int) and not isinstance(raw_max_ndim, bool)
+                else None
+            ),
+            min_ndim=(
+                int(raw_min_ndim)
+                if isinstance(raw_min_ndim, int) and not isinstance(raw_min_ndim, bool)
+                else None
+            ),
+            axes=(
+                {
+                    int(k): int(v)
+                    for k, v in raw_axes.items()
+                    if isinstance(k, (int, str)) and isinstance(v, int)
+                }
+                if isinstance(raw_axes, dict)
+                else None
+            ),
+            allow_last_axis_squeeze=bool(config.get("allow_last_axis_squeeze", False)),
+            name=raw_name if isinstance(raw_name, str) else None,
+            optional=bool(config.get("optional", False)),
+        )
 
 
 class Wrapper(Layer):
@@ -1256,18 +1476,22 @@ class Wrapper(Layer):
 
     """
 
-    def __init__(self, layer: Layer, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        layer: BaseLayer,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the Wrapper with a child ``layer``.
 
         Args:
             layer: Child layer to wrap.
             **kwargs: Base layer keyword arguments.
         """
-        super().__init__(layer=layer, **kwargs)
+        super().__init__(**kwargs)
 
-        self.layer = layer
+        self.layer: BaseLayer = layer
 
-    def build(self, input_shape: ShapeTuple | None = None) -> None:
+    def build(self, input_shape: NestedShapeLike = None) -> None:
         """Build the wrapped child layer if not yet built.
 
         Args:
@@ -1281,7 +1505,12 @@ class Wrapper(Layer):
 
         self.built = True
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Forward ``inputs`` through the wrapped child layer.
 
         Args:

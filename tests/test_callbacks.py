@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from zero_keras import ops
 from zero_keras.callbacks import Callback, CallbackList, EarlyStopping, History, ModelCheckpoint
 from zero_keras.constraints import Constraint, MaxNorm, MinMaxNorm, NonNeg, UnitNorm
-from zero_keras.types import TensorLike
 
 from .conftest import assert_allclose_zero, to_flat_floats
 
@@ -24,15 +25,16 @@ class MockModel:
 
         self.weights = [W()]
 
-    def save(self, filepath: TensorLike) -> TensorLike:
+    def save(self, filepath: str | Path) -> None:
         """Save the ``MockModel`` state to ``filepath``.
 
         Args:
             filepath: Target file path for saving or loading.
         """
+        _ = filepath
 
 
-def test_callbacks(tmp_path: TensorLike) -> None:
+def test_callbacks(tmp_path: Path) -> None:
     """Test ``callbacks`` behavior and edge cases in ``test_callbacks``.
 
     Args:

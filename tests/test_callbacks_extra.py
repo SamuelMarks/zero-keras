@@ -1,7 +1,8 @@
 """Unit and behavioral tests for callbacks extra in zero_keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+from tests.conftest import ParamsCarrierProtocol
+from zero_keras.types import ConfigValue, TensorLike
 
 import csv
 import math
@@ -10,6 +11,7 @@ import tempfile
 
 from zero_keras import ops
 from zero_keras.callbacks import callbacks
+from zero_keras.callbacks.callbacks import _HasLearningRateProtocol
 
 
 def test_history() -> None:
@@ -33,56 +35,62 @@ def test_lambda_callback() -> None:
         "train_end": 0,
     }
 
-    def on_epoch_begin(epoch: TensorLike, logs: TensorLike) -> None:
+    def on_epoch_begin(epoch: int, logs: dict[str, TensorLike | str] | None) -> None:
         """Record callback hook invocation for ``on_epoch_begin``.
 
         Args:
             epoch: Zero-based training epoch index.
             logs: Dictionary of scalar metric and loss results.
         """
+        _ = epoch, logs
         call_counts["epoch_begin"] += 1
 
-    def on_epoch_end(epoch: TensorLike, logs: TensorLike) -> None:
+    def on_epoch_end(epoch: int, logs: dict[str, TensorLike | str] | None) -> None:
         """Record callback hook invocation for ``on_epoch_end``.
 
         Args:
             epoch: Zero-based training epoch index.
             logs: Dictionary of scalar metric and loss results.
         """
+        _ = epoch, logs
         call_counts["epoch_end"] += 1
 
-    def on_batch_begin(batch: TensorLike, logs: TensorLike) -> None:
+    def on_batch_begin(batch: int, logs: dict[str, TensorLike | str] | None) -> None:
         """Record callback hook invocation for ``on_batch_begin``.
 
         Args:
             batch: Zero-based batch index within the current epoch.
             logs: Dictionary of scalar metric and loss results.
         """
+        _ = batch, logs
         call_counts["batch_begin"] += 1
 
-    def on_batch_end(batch: TensorLike, logs: TensorLike) -> None:
+    def on_batch_end(batch: int, logs: dict[str, TensorLike | str] | None) -> None:
         """Record callback hook invocation for ``on_batch_end``.
 
         Args:
             batch: Zero-based batch index within the current epoch.
             logs: Dictionary of scalar metric and loss results.
         """
+        _ = batch, logs
         call_counts["batch_end"] += 1
 
-    def on_train_begin(logs: TensorLike) -> None:
+    def on_train_begin(logs: dict[str, TensorLike | str] | None) -> None:
         """Record callback hook invocation for ``on_train_begin``.
 
         Args:
             logs: Dictionary of scalar metric and loss results.
         """
+        _ = logs
         call_counts["train_begin"] += 1
 
-    def on_train_end(logs: TensorLike) -> None:
+    def on_train_end(logs: dict[str, TensorLike | str] | None) -> None:
         """Record callback hook invocation for ``on_train_end``.
 
         Args:
             logs: Dictionary of scalar metric and loss results.
         """
+        _ = logs
         call_counts["train_end"] += 1
 
     cb = callbacks.LambdaCallback(
@@ -111,35 +119,61 @@ def test_learning_rate_scheduler() -> None:
 
         def __init__(self) -> None:
             """Initialize the ``DummyOptimizer`` test helper instance."""
-            self.learning_rate = 0.1
+            self.learning_rate: TensorLike = 0.1
 
     class DummyModel:
         """Test helper class `DummyModel` for callbacks extra."""
 
-        def __init__(self) -> None:
-            """Initialize the ``DummyModel`` test helper instance."""
-            self.optimizer = DummyOptimizer()
+        def __init__(self, opt: DummyOptimizer) -> None:
+            """Initialize the ``DummyModel`` test helper instance.
 
-    def schedule(epoch: TensorLike, lr: TensorLike) -> TensorLike:
-        """Execute test helper ``schedule`` in ``test_callbacks_extra``.
+            Args:
+                opt: Optimizer stub attached to the model.
+            """
+            self.optimizer: _HasLearningRateProtocol | TensorLike | ConfigValue = opt
+
+    def schedule(epoch: int, lr: TensorLike) -> TensorLike:
+        """Halve the learning rate on each epoch.
 
         Args:
             epoch: Zero-based training epoch index.
             lr: Current scalar learning rate value.
 
         Returns:
-            TensorLike: Result from `schedule`.
+            TensorLike: Halved learning rate value.
         """
-        return lr * 0.5
+        _ = epoch
+        if isinstance(lr, (int, float)):
+            return float(lr) * 0.5
+        return ops.multiply(lr, 0.5)
 
+    dummy_opt = DummyOptimizer()
     cb = callbacks.LearningRateScheduler(schedule)
-    cb.model = DummyModel()
+    cb.model = DummyModel(dummy_opt)
     cb.on_epoch_begin(0)
-    assert cb.model.optimizer.learning_rate == 0.05
+    assert dummy_opt.learning_rate == 0.05
 
     # Test without optimizer
     class DummyNoOptModel:
         """Dummy model without an optimizer attribute."""
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return an empty shape tuple for ``SupportsShapeAndDType``.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return placeholder dtype string for ``SupportsShapeAndDType``.
+
+            Returns:
+                str: Placeholder ``float32`` dtype string.
+            """
+            return "float32"
 
     cb2 = callbacks.LearningRateScheduler(schedule)
     cb2.model = DummyNoOptModel()
@@ -204,30 +238,35 @@ def test_reduce_lr_on_plateau() -> None:
 
         def __init__(self) -> None:
             """Initialize the ``DummyOptimizer`` test helper instance."""
-            self.learning_rate = 0.1
+            self.learning_rate: TensorLike = 0.1
 
     class DummyModel:
         """Test helper class `DummyModel` for callbacks extra."""
 
-        def __init__(self) -> None:
-            """Initialize the ``DummyModel`` test helper instance."""
-            self.optimizer = DummyOptimizer()
+        def __init__(self, opt: DummyOptimizer) -> None:
+            """Initialize the ``DummyModel`` test helper instance.
 
+            Args:
+                opt: Optimizer stub attached to the model.
+            """
+            self.optimizer: _HasLearningRateProtocol | TensorLike | ConfigValue = opt
+
+    dummy_opt = DummyOptimizer()
     cb = callbacks.ReduceLROnPlateau(patience=2, factor=0.5, cooldown=1)
-    cb.model = DummyModel()
+    cb.model = DummyModel(dummy_opt)
     cb.on_train_begin()
 
     # Epoch 1: val_loss=1.0 (best)
     cb.on_epoch_end(0, {"val_loss": 1.0})
-    assert cb.model.optimizer.learning_rate == 0.1
+    assert dummy_opt.learning_rate == 0.1
 
     # Epoch 2: val_loss=1.0 (wait=1)
     cb.on_epoch_end(1, {"val_loss": 1.0})
-    assert cb.model.optimizer.learning_rate == 0.1
+    assert dummy_opt.learning_rate == 0.1
 
     # Epoch 3: val_loss=1.0 (wait=2 -> reduce LR)
     cb.on_epoch_end(2, {"val_loss": 1.0})
-    assert cb.model.optimizer.learning_rate == 0.05
+    assert dummy_opt.learning_rate == 0.05
     assert cb.in_cooldown()
 
     # Epoch 4: in cooldown
@@ -269,12 +308,32 @@ def test_learning_rate_scheduler_missing_lr() -> None:
     class DummyOptimizerMissingLR:
         """Test helper class `DummyOptimizerMissingLR` for callbacks extra."""
 
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return an empty shape tuple for ``SupportsShapeAndDType``.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return placeholder dtype string for ``SupportsShapeAndDType``.
+
+            Returns:
+                str: Placeholder ``float32`` dtype string.
+            """
+            return "float32"
+
     class DummyModelMissingLR:
         """Test helper class `DummyModelMissingLR` for callbacks extra."""
 
         def __init__(self) -> None:
             """Initialize the ``DummyModelMissingLR`` test helper instance."""
-            self.optimizer = DummyOptimizerMissingLR()
+            self.optimizer: _HasLearningRateProtocol | TensorLike | ConfigValue = (
+                DummyOptimizerMissingLR()
+            )
 
     cb = callbacks.LearningRateScheduler(lambda e, lr: lr)
     cb.model = DummyModelMissingLR()
@@ -287,19 +346,38 @@ def test_learning_rate_scheduler_type_error() -> None:
     class TypeErrorFloat:
         """Test helper class `TypeErrorFloat` for callbacks extra."""
 
-        def __float__(self) -> TensorLike:
-            """Convert ``TypeErrorFloat`` to a Python ``float``."""
-            raise TypeError()
-
-        def __mul__(self, other: TensorLike) -> TensorLike:
-            """Return the elementwise product for ``TypeErrorFloat``.
-
-            Args:
-                other: Right-hand operand for binary arithmetic.
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return an empty shape tuple for ``SupportsShapeAndDType``.
 
             Returns:
-                TensorLike: Result from `__mul__`.
+                tuple[int, ...]: Empty shape tuple.
             """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return placeholder dtype string for ``SupportsShapeAndDType``.
+
+            Returns:
+                str: Placeholder ``float32`` dtype string.
+            """
+            return "float32"
+
+        def __float__(self) -> float:
+            """Raise ``TypeError`` when coerced to ``float``."""
+            raise TypeError()
+
+        def __mul__(self, other: float) -> float:
+            """Return ``0.05`` for product calculation on ``TypeErrorFloat``.
+
+            Args:
+                other: Right-hand scalar multiplier.
+
+            Returns:
+                float: Constant product ``0.05``.
+            """
+            _ = other
             return 0.05
 
     class DummyOptimizerTypeError:
@@ -307,19 +385,39 @@ def test_learning_rate_scheduler_type_error() -> None:
 
         def __init__(self) -> None:
             """Initialize the ``DummyOptimizerTypeError`` test helper instance."""
-            self.learning_rate = TypeErrorFloat()
+            self.learning_rate: TensorLike = TypeErrorFloat()
 
     class DummyModelTypeError:
         """Test helper class `DummyModelTypeError` for callbacks extra."""
 
-        def __init__(self) -> None:
-            """Initialize the ``DummyModelTypeError`` test helper instance."""
-            self.optimizer = DummyOptimizerTypeError()
+        def __init__(self, opt: DummyOptimizerTypeError) -> None:
+            """Initialize the ``DummyModelTypeError`` test helper instance.
 
-    cb = callbacks.LearningRateScheduler(lambda e, lr: lr * 0.5)
-    cb.model = DummyModelTypeError()
+            Args:
+                opt: Optimizer stub whose learning rate raises ``TypeError`` on ``float()``.
+            """
+            self.optimizer: _HasLearningRateProtocol | TensorLike | ConfigValue = opt
+
+    def schedule_te(epoch: int, lr: TensorLike) -> TensorLike:
+        """Multiply ``lr`` by ``0.5`` supporting ``TypeErrorFloat`` instances.
+
+        Args:
+            epoch: Zero-based epoch index.
+            lr: Current learning rate object.
+
+        Returns:
+            TensorLike: Updated learning rate value.
+        """
+        _ = epoch
+        if isinstance(lr, TypeErrorFloat):
+            return lr * 0.5
+        return ops.multiply(lr, 0.5)
+
+    dummy_opt = DummyOptimizerTypeError()
+    cb = callbacks.LearningRateScheduler(schedule_te)
+    cb.model = DummyModelTypeError(dummy_opt)
     cb.on_epoch_begin(0)
-    assert cb.model.optimizer.learning_rate == 0.05
+    assert dummy_opt.learning_rate == 0.05
 
 
 def test_csv_logger_append_new_file() -> None:
@@ -343,17 +441,22 @@ def test_reduce_lr_on_plateau_max_mode() -> None:
 
         def __init__(self) -> None:
             """Initialize the ``DummyOptimizer`` test helper instance."""
-            self.learning_rate = 0.1
+            self.learning_rate: TensorLike = 0.1
 
     class DummyModel:
         """Test helper class `DummyModel` for callbacks extra."""
 
-        def __init__(self) -> None:
-            """Initialize the ``DummyModel`` test helper instance."""
-            self.optimizer = DummyOptimizer()
+        def __init__(self, opt: DummyOptimizer) -> None:
+            """Initialize the ``DummyModel`` test helper instance.
 
+            Args:
+                opt: Optimizer stub attached to the model.
+            """
+            self.optimizer: _HasLearningRateProtocol | TensorLike | ConfigValue = opt
+
+    dummy_opt = DummyOptimizer()
     cb = callbacks.ReduceLROnPlateau(mode="max", patience=1, factor=0.5)
-    cb.model = DummyModel()
+    cb.model = DummyModel(dummy_opt)
     cb.on_train_begin()
     # current is None
     cb.on_epoch_end(0, {})
@@ -361,7 +464,7 @@ def test_reduce_lr_on_plateau_max_mode() -> None:
     cb.on_epoch_end(0, {"val_loss": 1.0})
     # Epoch 2: val_loss=1.0 (not better than 1.0 + min_delta)
     cb.on_epoch_end(1, {"val_loss": 1.0})
-    assert cb.model.optimizer.learning_rate == 0.05
+    assert dummy_opt.learning_rate == 0.05
 
 
 def test_backup_and_restore_create_dir() -> None:
@@ -400,7 +503,7 @@ def test_callback_methods_extra() -> None:
     cl.set_model("model")
     assert cl.model == "model"
     cl.set_params({})
-    assert hasattr(cl, "params")
+    assert isinstance(cl, ParamsCarrierProtocol)
 
     es = EarlyStopping(monitor="val_loss")
     assert es.get_monitor_value({"val_loss": 0.5}) == 0.5
@@ -441,126 +544,140 @@ def test_callback_list_coverage() -> None:
     class MyCB(Callback):
         """Keras ``MyCB`` class."""
 
-        def on_train_batch_begin(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_train_batch_begin(
+            self, batch: int, logs: dict[str, TensorLike | str] | None = None
+        ) -> None:
             """Handle the ``on_train_batch_begin`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
-        def on_train_batch_end(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_train_batch_end(
+            self, batch: int, logs: dict[str, TensorLike | str] | None = None
+        ) -> None:
             """Handle the ``on_train_batch_end`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
-        def on_test_batch_begin(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_test_batch_begin(
+            self, batch: int, logs: dict[str, TensorLike | str] | None = None
+        ) -> None:
             """Handle the ``on_test_batch_begin`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
-        def on_test_batch_end(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_test_batch_end(
+            self, batch: int, logs: dict[str, TensorLike | str] | None = None
+        ) -> None:
             """Handle the ``on_test_batch_end`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
-        def on_predict_batch_begin(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_predict_batch_begin(
+            self, batch: int, logs: dict[str, TensorLike | str] | None = None
+        ) -> None:
             """Handle the ``on_predict_batch_begin`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
-        def on_predict_batch_end(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_predict_batch_end(
+            self, batch: int, logs: dict[str, TensorLike | str] | None = None
+        ) -> None:
             """Handle the ``on_predict_batch_end`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
-        def on_epoch_end(self, epoch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_epoch_end`` lifecycle event on ``MyCB``.
 
             Args:
                 epoch: Zero-based training epoch index.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = epoch, logs
 
-        def on_train_end(self, logs: TensorLike | None = None) -> None:
+        def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_train_end`` lifecycle event on ``MyCB``.
 
             Args:
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = logs
 
-        def on_test_begin(self, logs: TensorLike | None = None) -> None:
+        def on_test_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_test_begin`` lifecycle event on ``MyCB``.
 
             Args:
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = logs
 
-        def on_test_end(self, logs: TensorLike | None = None) -> None:
+        def on_test_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_test_end`` lifecycle event on ``MyCB``.
 
             Args:
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = logs
 
-        def on_predict_begin(self, logs: TensorLike | None = None) -> None:
+        def on_predict_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_predict_begin`` lifecycle event on ``MyCB``.
 
             Args:
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = logs
 
-        def on_predict_end(self, logs: TensorLike | None = None) -> None:
+        def on_predict_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_predict_end`` lifecycle event on ``MyCB``.
 
             Args:
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = logs
 
-        def on_batch_begin(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_batch_begin(
+            self, batch: int, logs: dict[str, TensorLike | str] | None = None
+        ) -> None:
             """Handle the ``on_batch_begin`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
-        def on_batch_end(self, batch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_batch_end(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_batch_end`` lifecycle event on ``MyCB``.
 
             Args:
                 batch: Zero-based batch index within the current epoch.
                 logs: Dictionary of scalar metric and loss results.
             """
-            pass
+            _ = batch, logs
 
     cbl = CallbackList([MyCB()], model=None)
     cbl.on_train_begin()

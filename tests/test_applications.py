@@ -3,15 +3,34 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 
-from zero_keras import applications, random
+from zero_keras import applications, layers, random
+from zero_keras.models import Functional
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.tensors import KerasTensor
+from zero_keras.types import ConfigValue
+
+
+class _ApplicationFactoryProtocol(Protocol):
+    """Protocol for Keras application model constructor functions."""
+
+    def __call__(self, *, weights: str | None = "imagenet") -> Functional:
+        """Instantiate an application ``Functional`` model.
+
+        Args:
+            weights: Pretrained weight mode or ``None`` for random initialization.
+
+        Returns:
+            Functional: Constructed Functional model.
+        """
 
 
 def test_applications() -> None:
     """Test ``applications`` behavior and edge cases in ``test_applications``."""
-    funcs = [
+    funcs: list[_ApplicationFactoryProtocol] = [
         applications.convnext.ConvNeXtTiny,
         applications.convnext.ConvNeXtSmall,
         applications.convnext.ConvNeXtBase,
@@ -55,9 +74,12 @@ def test_applications() -> None:
     ]
     for fn in funcs:
         model = fn(weights=None)
+        assert isinstance(model.outputs, KerasTensor)
         assert model.outputs.shape == (None, 1000)
         if fn is applications.vgg16.VGG16:
-            assert model.get_layer("fc1").kernel.shape == (25088, 4096)
+            fc1 = model.get_layer("fc1")
+            assert isinstance(fc1, layers.Dense) and fc1.kernel is not None
+            assert as_eager_tensor(fc1.kernel).shape == (25088, 4096)
 
 
 def test_resnet50_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -77,10 +99,24 @@ def test_resnet50_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         json.dumps({str(i): [f"n{i:08d}", f"class_{i}"] for i in range(1000)}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(utils, "get_file", lambda *a, **kw: str(idx_file))
+
+    def _fake_get_file(*args: ConfigValue, **kwargs: ConfigValue) -> str:
+        """Return local class-index file path instead of downloading over the network.
+
+        Args:
+            *args: Positional ``get_file`` arguments.
+            **kwargs: Keyword ``get_file`` arguments.
+
+        Returns:
+            str: Local temporary file path to ``imagenet_class_index.json``.
+        """
+        _ = args, kwargs
+        return str(idx_file)
+
+    monkeypatch.setattr(utils, "get_file", _fake_get_file)
 
     assert resnet50.ResNet50(weights=None) is not None
     decoded = resnet50.decode_predictions(random.uniform((1, 1000)), top=3)
     assert len(decoded) == 1 and len(decoded[0]) == 3
     pre = resnet50.preprocess_input(random.uniform((1, 224, 224, 3)))
-    assert pre.shape == (1, 224, 224, 3)
+    assert as_eager_tensor(pre).shape == (1, 224, 224, 3)

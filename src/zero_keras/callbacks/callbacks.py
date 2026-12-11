@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import csv
 import math
 import os
 import shutil
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, SupportsFloat, TextIO, Union, runtime_checkable
 
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     ConfigValue,
-    EpochLogCallbackProtocol,
-    ScheduleFnProtocol,
     TensorLike,
 )
+
+if TYPE_CHECKING:
+    from zero_keras.models import Model
 
 
 @runtime_checkable
@@ -25,17 +27,59 @@ class _HasNdimProtocol(Protocol):
 
 
 @runtime_checkable
-class _HasOptimizerProtocol(Protocol):
-    """Protocol for model objects exposing an ``optimizer`` attribute."""
+class _HasLearningRateProtocol(Protocol):
+    """Protocol for optimizer objects exposing a mutable ``learning_rate`` attribute."""
 
-    optimizer: TensorLike
+    learning_rate: TensorLike
 
 
 @runtime_checkable
-class _HasLearningRateProtocol(Protocol):
-    """Protocol for optimizer objects exposing a ``learning_rate`` attribute."""
+class _HasOptimizerProtocol(Protocol):
+    """Protocol for model objects exposing an ``optimizer`` attribute."""
 
-    learning_rate: TensorLike
+    optimizer: _HasLearningRateProtocol | TensorLike | ConfigValue
+
+
+@runtime_checkable
+class _HasStopTrainingProtocol(Protocol):
+    """Protocol for model objects exposing a mutable ``stop_training`` flag."""
+
+    stop_training: bool
+
+
+@runtime_checkable
+class _MutableDataProtocol(Protocol):
+    """Protocol for weight containers exposing a mutable ``data`` attribute."""
+
+    data: TensorLike
+
+
+@runtime_checkable
+class _HasWeightsProtocol(Protocol):
+    """Protocol for model objects exposing a ``weights`` sequence."""
+
+    @property
+    def weights(self) -> Sequence[_MutableDataProtocol | TensorLike]:
+        """Return model weight objects.
+
+        Returns:
+            Sequence[_MutableDataProtocol | TensorLike]: Sequence of weight objects.
+        """
+
+
+@runtime_checkable
+class _HasSaveProtocol(Protocol):
+    """Protocol for model objects exposing ``save(filepath)``."""
+
+    def save(self, filepath: str) -> TensorLike | None:
+        """Save model to ``filepath``.
+
+        Args:
+            filepath: Target file path.
+
+        Returns:
+            TensorLike | None: Optional return value.
+        """
 
 
 @runtime_checkable
@@ -62,6 +106,42 @@ class _HasLoadWeightsProtocol(Protocol):
         """
 
 
+AttachedModelLike = Union[
+    "Model",
+    _HasStopTrainingProtocol,
+    _HasWeightsProtocol,
+    _HasSaveProtocol,
+    _HasSaveWeightsProtocol,
+    _HasLoadWeightsProtocol,
+    _HasOptimizerProtocol,
+    TensorLike,
+    ConfigValue,
+]
+
+LogDict = Mapping[str, Union[TensorLike, str]]
+EpochHookFn = Callable[
+    [int, Union[dict[str, Union[TensorLike, str]], None]], Union[TensorLike, None]
+]
+TrainHookFn = Callable[[Union[dict[str, Union[TensorLike, str]], None]], Union[TensorLike, None]]
+ScheduleCallable = Callable[[int, TensorLike], TensorLike]
+
+
+def _to_float(val: TensorLike | str) -> float:
+    """Convert a scalar metric or loss value into a Python ``float``.
+
+    Args:
+        val: Scalar numeric value, string representation, or tensor.
+
+    Returns:
+        float: Converted floating-point scalar.
+    """
+    return (
+        float(val)
+        if isinstance(val, (int, float, str, bytes, SupportsFloat))
+        else float(as_eager_tensor(val))
+    )
+
+
 class Callback:
     """Base class used to build new callbacks.
 
@@ -72,20 +152,20 @@ class Callback:
 
     def __init__(self) -> None:
         """Initialize the base Callback instance."""
-        self._model: TensorLike | None = None
+        self._model: AttachedModelLike = None
         self.params: dict[str, ConfigValue] | TensorLike = {}
 
     @property
-    def model(self) -> TensorLike:
+    def model(self) -> AttachedModelLike:
         """Return the reference to the Keras model being trained or evaluated.
 
         Returns:
-            TensorLike: Attached model instance or ``None``.
+            AttachedModelLike: Attached model instance or ``None``.
         """
         return self._model
 
     @model.setter
-    def model(self, value: TensorLike) -> None:
+    def model(self, value: AttachedModelLike) -> None:
         """Attach a Keras model instance to this callback.
 
         Args:
@@ -93,7 +173,9 @@ class Callback:
         """
         self._model = value
 
-    def on_predict_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Called at the beginning of a batch in ``predict`` methods.
 
         Args:
@@ -102,7 +184,9 @@ class Callback:
         """
         _ = batch, logs
 
-    def on_predict_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Called at the end of a batch in ``predict`` methods.
 
         Args:
@@ -111,7 +195,7 @@ class Callback:
         """
         _ = batch, logs
 
-    def on_predict_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the beginning of prediction.
 
         Args:
@@ -119,7 +203,7 @@ class Callback:
         """
         _ = logs
 
-    def on_predict_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the end of prediction.
 
         Args:
@@ -127,7 +211,9 @@ class Callback:
         """
         _ = logs
 
-    def on_test_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Called at the beginning of a batch in ``evaluate`` methods.
 
         Args:
@@ -136,7 +222,9 @@ class Callback:
         """
         _ = batch, logs
 
-    def on_test_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Called at the end of a batch in ``evaluate`` methods.
 
         Args:
@@ -145,7 +233,7 @@ class Callback:
         """
         _ = batch, logs
 
-    def on_test_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the beginning of evaluation or validation.
 
         Args:
@@ -153,7 +241,7 @@ class Callback:
         """
         _ = logs
 
-    def on_test_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the end of evaluation or validation.
 
         Args:
@@ -161,7 +249,9 @@ class Callback:
         """
         _ = logs
 
-    def on_train_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Called at the beginning of a training batch in ``fit`` methods.
 
         Args:
@@ -170,7 +260,9 @@ class Callback:
         """
         _ = batch, logs
 
-    def on_train_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Called at the end of a training batch in ``fit`` methods.
 
         Args:
@@ -179,7 +271,7 @@ class Callback:
         """
         _ = batch, logs
 
-    def set_model(self, model: TensorLike) -> None:
+    def set_model(self, model: AttachedModelLike) -> None:
         """Set the model reference tracked by this callback.
 
         Args:
@@ -195,7 +287,7 @@ class Callback:
         """
         self.params = params
 
-    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the start of an epoch during training.
 
         Args:
@@ -204,7 +296,7 @@ class Callback:
         """
         _ = epoch, logs
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the end of an epoch during training.
 
         Args:
@@ -213,7 +305,7 @@ class Callback:
         """
         _ = epoch, logs
 
-    def on_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_batch_begin(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Backwards-compatible alias for ``on_train_batch_begin``.
 
         Args:
@@ -222,7 +314,7 @@ class Callback:
         """
         _ = batch, logs
 
-    def on_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_batch_end(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Backwards-compatible alias for ``on_train_batch_end``.
 
         Args:
@@ -231,7 +323,7 @@ class Callback:
         """
         _ = batch, logs
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the beginning of model training.
 
         Args:
@@ -239,7 +331,7 @@ class Callback:
         """
         _ = logs
 
-    def on_train_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Called at the end of model training.
 
         Args:
@@ -251,14 +343,14 @@ class Callback:
 class EarlyStopping(Callback):
     """Stop training when a monitored metric has stopped improving."""
 
-    def get_monitor_value(self, logs: dict[str, TensorLike]) -> TensorLike:
+    def get_monitor_value(self, logs: LogDict) -> TensorLike | str | None:
         """Retrieve the monitored metric value from ``logs``.
 
         Args:
             logs: Epoch metric dictionary.
 
         Returns:
-            TensorLike: Monitored metric value or ``None``.
+            TensorLike | str | None: Monitored metric value or ``None``.
         """
         return logs.get(self.monitor)
 
@@ -303,7 +395,7 @@ class EarlyStopping(Callback):
         )
         self.best_weights: list[TensorLike] | None = None
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Reset wait counters at the beginning of training.
 
         Args:
@@ -313,7 +405,7 @@ class EarlyStopping(Callback):
         self.wait = 0
         self.stopped_epoch = 0
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Check monitored metric at epoch end and stop training if patience is exceeded.
 
         Args:
@@ -325,23 +417,30 @@ class EarlyStopping(Callback):
         if current is None:
             return
 
+        current_f = _to_float(current)
         if self.mode == "min" or (self.mode == "auto" and "acc" not in self.monitor):
-            improved = float(current) < self.best - self.min_delta
+            improved = current_f < self.best - self.min_delta
         else:
-            improved = float(current) > self.best + self.min_delta
+            improved = current_f > self.best + self.min_delta
 
         if improved:
-            self.best = float(current)
+            self.best = current_f
             self.wait = 0
             if self.restore_best_weights:
-                self.best_weights = [w.data for w in self.model.weights]
+                assert isinstance(self.model, _HasWeightsProtocol)
+                self.best_weights = [
+                    w.data if isinstance(w, _MutableDataProtocol) else w for w in self.model.weights
+                ]
         else:
             self.wait += 1
             if self.wait >= self.patience and epoch >= self.start_from_epoch:
                 self.stopped_epoch = epoch
+                assert isinstance(self.model, _HasStopTrainingProtocol)
                 self.model.stop_training = True
                 if self.restore_best_weights and self.best_weights is not None:
+                    assert isinstance(self.model, _HasWeightsProtocol)
                     for w, val in zip(self.model.weights, self.best_weights):
+                        assert isinstance(w, _MutableDataProtocol)
                         w.data = val
 
 
@@ -389,7 +488,7 @@ class ModelCheckpoint(Callback):
             )
         )
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Evaluate checkpoint criteria at the end of an epoch and save model or weights.
 
         Args:
@@ -403,13 +502,14 @@ class ModelCheckpoint(Callback):
         improved = False
         current = resolved_logs.get(self.monitor)
         if current is not None:
+            current_f = _to_float(current)
             if self.mode == "min" or (self.mode == "auto" and "acc" not in self.monitor):
-                improved = float(current) < self.best
+                improved = current_f < self.best
             else:
-                improved = float(current) > self.best
+                improved = current_f > self.best
 
             if improved:
-                self.best = float(current)
+                self.best = current_f
 
         if not self.save_best_only or (current is not None and improved):
             should_save = True
@@ -419,6 +519,7 @@ class ModelCheckpoint(Callback):
             if self.save_weights_only and isinstance(self.model, _HasSaveWeightsProtocol):
                 self.model.save_weights(filepath)
             else:
+                assert isinstance(self.model, _HasSaveProtocol)
                 self.model.save(filepath)
 
 
@@ -431,7 +532,7 @@ class History(Callback):
         self.history: dict[str, list[TensorLike]] = {}
         self.epoch: list[int] = []
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Reset recorded ``history`` and ``epoch`` lists at the start of training.
 
         Args:
@@ -441,7 +542,7 @@ class History(Callback):
         self.history = {}
         self.epoch = []
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Append epoch index and metric values from ``logs`` into ``self.history``.
 
         Args:
@@ -451,7 +552,8 @@ class History(Callback):
         resolved_logs = logs or {}
         self.epoch.append(epoch)
         for k, v in resolved_logs.items():
-            self.history.setdefault(k, []).append(v)
+            val_tl: TensorLike = _to_float(v) if isinstance(v, str) else v
+            self.history.setdefault(k, []).append(val_tl)
 
 
 class LambdaCallback(Callback):
@@ -459,12 +561,12 @@ class LambdaCallback(Callback):
 
     def __init__(
         self,
-        on_epoch_begin: EpochLogCallbackProtocol | None = None,
-        on_epoch_end: EpochLogCallbackProtocol | None = None,
-        on_batch_begin: EpochLogCallbackProtocol | None = None,
-        on_batch_end: EpochLogCallbackProtocol | None = None,
-        on_train_begin: EpochLogCallbackProtocol | None = None,
-        on_train_end: EpochLogCallbackProtocol | None = None,
+        on_epoch_begin: EpochHookFn | None = None,
+        on_epoch_end: EpochHookFn | None = None,
+        on_batch_begin: EpochHookFn | None = None,
+        on_batch_end: EpochHookFn | None = None,
+        on_train_begin: TrainHookFn | None = None,
+        on_train_end: TrainHookFn | None = None,
         **kwargs: ConfigValue,
     ) -> None:
         """Initialize LambdaCallback with optional hook callables.
@@ -487,7 +589,7 @@ class LambdaCallback(Callback):
         self._on_train_begin = on_train_begin
         self._on_train_end = on_train_end
 
-    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Invoke the ``on_epoch_begin`` callable if provided.
 
         Args:
@@ -497,7 +599,7 @@ class LambdaCallback(Callback):
         if self._on_epoch_begin is not None:
             self._on_epoch_begin(epoch, logs)
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Invoke the ``on_epoch_end`` callable if provided.
 
         Args:
@@ -507,7 +609,7 @@ class LambdaCallback(Callback):
         if self._on_epoch_end is not None:
             self._on_epoch_end(epoch, logs)
 
-    def on_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_batch_begin(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Invoke the ``on_batch_begin`` callable if provided.
 
         Args:
@@ -517,7 +619,7 @@ class LambdaCallback(Callback):
         if self._on_batch_begin is not None:
             self._on_batch_begin(batch, logs)
 
-    def on_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_batch_end(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Invoke the ``on_batch_end`` callable if provided.
 
         Args:
@@ -527,7 +629,7 @@ class LambdaCallback(Callback):
         if self._on_batch_end is not None:
             self._on_batch_end(batch, logs)
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Invoke the ``on_train_begin`` callable if provided.
 
         Args:
@@ -536,7 +638,7 @@ class LambdaCallback(Callback):
         if self._on_train_begin is not None:
             self._on_train_begin(logs)
 
-    def on_train_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Invoke the ``on_train_end`` callable if provided.
 
         Args:
@@ -549,7 +651,7 @@ class LambdaCallback(Callback):
 class LearningRateScheduler(Callback):
     """Learning rate scheduler callback."""
 
-    def __init__(self, schedule: ScheduleFnProtocol, verbose: int = 0) -> None:
+    def __init__(self, schedule: ScheduleCallable, verbose: int = 0) -> None:
         """Initialize LearningRateScheduler.
 
         Args:
@@ -560,7 +662,7 @@ class LearningRateScheduler(Callback):
         self.schedule = schedule
         self.verbose = int(verbose)
 
-    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Update the model optimizer's ``learning_rate`` at the start of ``epoch``.
 
         Args:
@@ -572,18 +674,19 @@ class LearningRateScheduler(Callback):
             self.model.optimizer, _HasLearningRateProtocol
         ):
             return
+        raw_lr = self.model.optimizer.learning_rate
         try:
-            lr: TensorLike = float(self.model.optimizer.learning_rate)
+            lr: TensorLike = _to_float(raw_lr)
         except TypeError:
-            lr = self.model.optimizer.learning_rate
-        lr = self.schedule(epoch, lr)
-        self.model.optimizer.learning_rate = lr
+            lr = raw_lr
+        new_lr = self.schedule(epoch, lr)
+        self.model.optimizer.learning_rate = new_lr
 
 
 class TerminateOnNaN(Callback):
     """Callback that terminates training when a ``NaN`` or ``Inf`` loss is encountered."""
 
-    def on_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_batch_end(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Inspect ``loss`` in ``logs`` and set ``model.stop_training = True`` if non-finite.
 
         Args:
@@ -593,7 +696,8 @@ class TerminateOnNaN(Callback):
         _ = batch
         resolved_logs = logs or {}
         loss = resolved_logs.get("loss")
-        if loss is not None and (math.isnan(float(loss)) or math.isinf(float(loss))):
+        if loss is not None and (math.isnan(_to_float(loss)) or math.isinf(_to_float(loss))):
+            assert isinstance(self.model, _HasStopTrainingProtocol)
             self.model.stop_training = True
 
 
@@ -617,12 +721,12 @@ class CSVLogger(Callback):
         self.filename = str(filename)
         self.separator = str(separator)
         self.append = bool(append)
-        self.csv_file: TensorLike | None = None
-        self.writer: TensorLike | None = None
+        self.csv_file: TextIO | None = None
+        self.writer: csv.DictWriter[str] | None = None
         self.keys: list[str] | None = None
         self.append_header = True
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Open the CSV file handle at the start of training.
 
         Args:
@@ -644,7 +748,7 @@ class CSVLogger(Callback):
             encoding="utf-8",
         )
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Write a row of epoch metrics to the open CSV file.
 
         Args:
@@ -652,17 +756,19 @@ class CSVLogger(Callback):
             logs: Dictionary of epoch metric results.
         """
         resolved_logs = logs or {}
+        assert self.csv_file is not None
 
-        def handle_value(k: TensorLike) -> TensorLike:
+        def handle_value(k: TensorLike | str) -> TensorLike | str:
             """Format a metric value ``k`` for CSV serialization.
 
             Args:
                 k: Metric value from ``logs``.
 
             Returns:
-                TensorLike: Formatted scalar or string value.
+                TensorLike | str: Formatted scalar or string value.
             """
-            is_zero_dim_ndarray = isinstance(k, _HasNdimProtocol) and k.ndim == 0
+            k_cand: TensorLike | str | _HasNdimProtocol = k
+            is_zero_dim_ndarray = isinstance(k_cand, _HasNdimProtocol) and k_cand.ndim == 0
             if isinstance(k, str):
                 return k
             if isinstance(k, Iterable) and not is_zero_dim_ndarray:
@@ -685,14 +791,15 @@ class CSVLogger(Callback):
             if self.append_header:
                 self.writer.writeheader()
 
-        row_dict: dict[str, TensorLike] = {"epoch": epoch}
+        assert self.writer is not None
+        row_dict: dict[str, TensorLike | str] = {"epoch": epoch}
         row_dict.update(
             (key, handle_value(resolved_logs[key])) for key in self.keys if key in resolved_logs
         )
         self.writer.writerow(row_dict)
         self.csv_file.flush()
 
-    def on_train_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Close the CSV file handle at the end of training.
 
         Args:
@@ -711,14 +818,14 @@ class CSVLogger(Callback):
 class ReduceLROnPlateau(Callback):
     """Reduce learning rate when a metric has stopped improving."""
 
-    def get_monitor_value(self, logs: dict[str, TensorLike]) -> TensorLike:
+    def get_monitor_value(self, logs: LogDict) -> TensorLike | str | None:
         """Retrieve the monitored metric value from ``logs``.
 
         Args:
             logs: Epoch metric dictionary.
 
         Returns:
-            TensorLike: Monitored metric value or ``None``.
+            TensorLike | str | None: Monitored metric value or ``None``.
         """
         return logs.get(self.monitor)
 
@@ -765,7 +872,7 @@ class ReduceLROnPlateau(Callback):
             self.monitor_op = lambda a, b: a > (b + self.min_delta)
             self.best = -float("inf")
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Reset wait and cooldown counters at the start of training.
 
         Args:
@@ -780,7 +887,7 @@ class ReduceLROnPlateau(Callback):
             else -float("inf")
         )
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Evaluate plateau criteria at epoch end and reduce learning rate if triggered.
 
         Args:
@@ -797,8 +904,9 @@ class ReduceLROnPlateau(Callback):
             self.cooldown_counter -= 1
             self.wait = 0
 
-        if self.monitor_op(float(current), self.best):
-            self.best = float(current)
+        current_f = _to_float(current)
+        if self.monitor_op(current_f, self.best):
+            self.best = current_f
             self.wait = 0
         elif not self.in_cooldown():
             self.wait += 1
@@ -806,7 +914,7 @@ class ReduceLROnPlateau(Callback):
                 if isinstance(self.model, _HasOptimizerProtocol) and isinstance(
                     self.model.optimizer, _HasLearningRateProtocol
                 ):
-                    old_lr = float(self.model.optimizer.learning_rate)
+                    old_lr = _to_float(self.model.optimizer.learning_rate)
                     if old_lr > self.min_lr:
                         new_lr = max(old_lr * self.factor, self.min_lr)
                         self.model.optimizer.learning_rate = new_lr
@@ -843,7 +951,7 @@ class BackupAndRestore(Callback):
         self.save_freq = save_freq
         self.delete_checkpoint = bool(delete_checkpoint)
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Ensure ``backup_dir`` exists at the beginning of training.
 
         Args:
@@ -853,7 +961,7 @@ class BackupAndRestore(Callback):
         if not os.path.exists(self.backup_dir):
             os.makedirs(self.backup_dir)
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Save backup checkpoint weights at the end of an epoch.
 
         Args:
@@ -865,7 +973,7 @@ class BackupAndRestore(Callback):
             ckpt_path = os.path.join(self.backup_dir, "checkpoint.weights.h5")
             self.model.save_weights(ckpt_path)
 
-    def on_train_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Remove ``backup_dir`` at the end of training when ``delete_checkpoint=True``.
 
         Args:
@@ -963,7 +1071,7 @@ class CallbackList:
     def __init__(
         self,
         callbacks: Sequence[Callback] | None = None,
-        model: TensorLike | None = None,
+        model: AttachedModelLike = None,
     ) -> None:
         """Initialize CallbackList with a sequence of ``Callback`` instances.
 
@@ -971,23 +1079,23 @@ class CallbackList:
             callbacks: Optional sequence of callbacks.
             model: Optional model instance to attach to all callbacks.
         """
-        self._model: TensorLike | None = model
+        self._model: AttachedModelLike = model
         self.params: dict[str, ConfigValue] | TensorLike = {}
         self.callbacks: list[Callback] = list(callbacks) if callbacks is not None else []
         for cb in self.callbacks:
             cb.model = model
 
     @property
-    def model(self) -> TensorLike:
+    def model(self) -> AttachedModelLike:
         """Return the model attached to this callback list.
 
         Returns:
-            TensorLike: Attached model instance or ``None``.
+            AttachedModelLike: Attached model instance or ``None``.
         """
         return self._model
 
     @model.setter
-    def model(self, value: TensorLike) -> None:
+    def model(self, value: AttachedModelLike) -> None:
         """Set the model reference on this list.
 
         Args:
@@ -995,7 +1103,7 @@ class CallbackList:
         """
         self._model = value
 
-    def set_model(self, model: TensorLike) -> None:
+    def set_model(self, model: AttachedModelLike) -> None:
         """Set the model reference on this list and all child callbacks.
 
         Args:
@@ -1011,7 +1119,7 @@ class CallbackList:
         """
         self.params = params
 
-    def on_train_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_train_begin`` to all callbacks.
 
         Args:
@@ -1020,7 +1128,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_train_begin(logs)
 
-    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_epoch_begin`` to all callbacks.
 
         Args:
@@ -1030,7 +1138,9 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_epoch_begin(epoch, logs)
 
-    def on_train_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Dispatch ``on_train_batch_begin`` to all callbacks.
 
         Args:
@@ -1040,7 +1150,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_train_batch_begin(batch, logs)
 
-    def on_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_batch_begin(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_batch_begin`` to all callbacks.
 
         Args:
@@ -1050,7 +1160,9 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_batch_begin(batch, logs)
 
-    def on_train_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Dispatch ``on_train_batch_end`` to all callbacks.
 
         Args:
@@ -1060,7 +1172,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_train_batch_end(batch, logs)
 
-    def on_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_batch_end(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_batch_end`` to all callbacks.
 
         Args:
@@ -1070,7 +1182,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_batch_end(batch, logs)
 
-    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_epoch_end`` to all callbacks.
 
         Args:
@@ -1080,7 +1192,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_epoch_end(epoch, logs)
 
-    def on_train_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_train_end`` to all callbacks.
 
         Args:
@@ -1089,7 +1201,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_train_end(logs)
 
-    def on_test_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_test_begin`` to all callbacks.
 
         Args:
@@ -1098,7 +1210,9 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_test_begin(logs)
 
-    def on_test_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Dispatch ``on_test_batch_begin`` to all callbacks.
 
         Args:
@@ -1108,7 +1222,9 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_test_batch_begin(batch, logs)
 
-    def on_test_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Dispatch ``on_test_batch_end`` to all callbacks.
 
         Args:
@@ -1118,7 +1234,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_test_batch_end(batch, logs)
 
-    def on_test_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_test_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_test_end`` to all callbacks.
 
         Args:
@@ -1127,7 +1243,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_test_end(logs)
 
-    def on_predict_begin(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_predict_begin`` to all callbacks.
 
         Args:
@@ -1136,7 +1252,9 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_predict_begin(logs)
 
-    def on_predict_batch_begin(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Dispatch ``on_predict_batch_begin`` to all callbacks.
 
         Args:
@@ -1146,7 +1264,9 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_predict_batch_begin(batch, logs)
 
-    def on_predict_batch_end(self, batch: int, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Dispatch ``on_predict_batch_end`` to all callbacks.
 
         Args:
@@ -1156,7 +1276,7 @@ class CallbackList:
         for cb in self.callbacks:
             cb.on_predict_batch_end(batch, logs)
 
-    def on_predict_end(self, logs: dict[str, TensorLike] | None = None) -> None:
+    def on_predict_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Dispatch ``on_predict_end`` to all callbacks.
 
         Args:

@@ -14,15 +14,36 @@ def test_metric_methods_extra() -> None:
     assert m.get_config() == {"name": "test_metric"}
     m2 = Metric.from_config({"name": "test_metric2"})
     assert m2.name == "test_metric2"
+
+    class _ConstantOneMetric(Metric):
+        """Metric subclass returning ``1`` from ``result`` to test stateless wrappers."""
+
+        def result(self) -> int:
+            """Return constant integer ``1`` as metric result.
+
+            Returns:
+                int: Constant metric score ``1``.
+            """
+            return 1
+
     m.stateless_reset_state()
-    m.result = lambda: 1
-    m.update_state = lambda *args, **kwargs: None
-    assert m.stateless_result() == 1
-    assert m.stateless_update_state() is None
+    m.stateless_update_state(1.0, 1.0)
+    assert m.stateless_result() is not None
+    m_one = _ConstantOneMetric(name="one_metric")
+    assert m_one.stateless_result() == 1
     assert m.variables == [v1, v2]
     m.weights = [v1]
     assert m.variables == [v1]
 
-    raw_m = Metric.__new__(Metric)
-    raw_m.add_variable((1,), "zeros")
-    raw_m.add_weight()
+    class _UninitializedMetric(Metric):
+        """Metric subclass skipping ``super().__init__`` to exercise class-level fallback state."""
+
+        def __init__(self) -> None:
+            """Initialize without invoking ``Metric.__init__``."""
+
+    raw_m = _UninitializedMetric()
+    try:
+        raw_m.add_variable((1,), "zeros")
+        raw_m.add_weight()
+    finally:
+        Metric._weights.clear()

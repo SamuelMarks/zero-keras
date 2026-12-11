@@ -1,16 +1,25 @@
 """MobileNetV3 architectures (MobileNetV3Small, MobileNetV3Large) for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
-
+from collections.abc import Callable, Sequence
 import warnings
 
-from zero_keras import backend
-
-from zero_keras import layers
+from zero_keras import backend, layers, ops
 from zero_keras.applications import imagenet_utils
 from zero_keras.models import Functional
+from zero_keras.types import (
+    ActivationSpec,
+    ShapeCarrierProtocol,
+    ShapeTuple,
+    TensorLike,
+    parse_shape,
+)
 from zero_keras.utils import file_utils, generic_utils, operation_utils
+
+StackFn = Callable[
+    [TensorLike, int, Callable[[TensorLike], TensorLike], float | None],
+    TensorLike,
+]
 
 BASE_WEIGHT_PATH = "https://storage.googleapis.com/tensorflow/keras-applications/mobilenet_v3/"
 WEIGHTS_HASHES = {
@@ -153,9 +162,9 @@ Returns:
 
 
 def MobileNetV3(
-    stack_fn: TensorLike,
+    stack_fn: StackFn,
     last_point_ch: int,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     alpha: float = 1.0,
     model_type: str = "large",
     minimalistic: bool = False,
@@ -165,10 +174,10 @@ def MobileNetV3(
     classes: int = 1000,
     pooling: str | None = None,
     dropout_rate: float = 0.2,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str | None = None,
-) -> TensorLike:
+) -> Functional:
     """Instantiates the MobileNetV3 architecture.
 
     Args:
@@ -209,54 +218,62 @@ def MobileNetV3(
 
     # Determine proper input shape and default size.
     # If both input_shape and input_tensor are used, they should match
-    if input_shape is not None and input_tensor is not None:
+    it_shape = (
+        parse_shape(input_tensor.shape)
+        if isinstance(input_tensor, ShapeCarrierProtocol)
+        else (None, None, None, None)
+    )
+    resolved_shape: ShapeTuple | None = tuple(input_shape) if input_shape is not None else None
+    if resolved_shape is not None and input_tensor is not None:
         if not backend.is_keras_tensor(input_tensor):
             raise ValueError(
                 "input_tensor specified: ",
                 input_tensor,
                 "is not a keras tensor",
             )
-        if input_tensor.shape[2] != input_shape[1]:
+        if it_shape[2] != resolved_shape[1]:
             raise ValueError(
                 "input_shape[1] must equal "
                 "input_tensor.shape[2].  Received "
-                f"input_shape={input_shape}, "
+                f"input_shape={resolved_shape}, "
                 "input_tensor.shape="
-                f"{input_tensor.shape}"
+                f"{it_shape}"
             )
 
     # If input_shape is None, infer shape from input_tensor
-    if input_shape is None and input_tensor is not None:
+    if resolved_shape is None and input_tensor is not None:
         if backend.is_keras_tensor(input_tensor):
             if backend.image_data_format() == "channels_first":
-                rows = input_tensor.shape[2]
-                cols = input_tensor.shape[3]
-                input_shape = (3, cols, rows)
+                rows = it_shape[2]
+                cols = it_shape[3]
+                resolved_shape = (3, cols, rows)
             else:
-                rows = input_tensor.shape[1]
-                cols = input_tensor.shape[2]
-                input_shape = (cols, rows, 3)
+                rows = it_shape[1]
+                cols = it_shape[2]
+                resolved_shape = (cols, rows, 3)
         else:
-            input_shape = (
+            resolved_shape = (
                 (3, None, None)
                 if backend.image_data_format() == "channels_first"
                 else (None, None, 3)
             )
     # If input_shape is None and input_tensor is None using standard shape
-    elif input_shape is None:
+    elif resolved_shape is None:
         if backend.image_data_format() == "channels_last":
-            input_shape = (224, 224, 3)
+            resolved_shape = (224, 224, 3)
         else:
-            input_shape = (3, 224, 224)
+            resolved_shape = (3, 224, 224)
 
     if backend.image_data_format() == "channels_last":
         row_axis, col_axis = (0, 1)
     else:
         row_axis, col_axis = (1, 2)
-    rows = input_shape[row_axis]
-    cols = input_shape[col_axis]
+    rows = resolved_shape[row_axis]
+    cols = resolved_shape[col_axis]
     if rows and cols and (rows < 32 or cols < 32):
-        raise ValueError(f"Input size must be at least 32x32; Received `input_shape={input_shape}`")
+        raise ValueError(
+            f"Input size must be at least 32x32; Received `input_shape={resolved_shape}`"
+        )
     if weights == "imagenet":
         if not minimalistic and alpha not in [0.75, 1.0] or minimalistic and alpha != 1.0:
             raise ValueError(
@@ -274,11 +291,12 @@ def MobileNetV3(
                 stacklevel=2,
             )
 
+    img_input: TensorLike
     if input_tensor is None:
-        img_input = layers.Input(shape=input_shape)
+        img_input = layers.Input(shape=resolved_shape)
     else:
         if not backend.is_keras_tensor(input_tensor):
-            img_input = layers.Input(tensor=input_tensor, shape=input_shape)
+            img_input = layers.Input(tensor=input_tensor, shape=resolved_shape)
         else:
             img_input = input_tensor
 
@@ -313,7 +331,8 @@ def MobileNetV3(
 
     x = stack_fn(x, kernel, activation, se_ratio)
 
-    last_conv_ch = _depth((x.shape[channel_axis] or 16) * 6)
+    x_ch = parse_shape(x.shape)[channel_axis] if isinstance(x, ShapeCarrierProtocol) else None
+    last_conv_ch = _depth((x_ch or 16) * 6)
 
     # if the width multiplier is greater than 1 we
     # increase the number of output channels
@@ -355,6 +374,7 @@ def MobileNetV3(
             x = layers.GlobalMaxPooling2D(name="max_pool")(x)
     # Ensure that the model takes into account
     # any potential predecessors of `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -388,7 +408,7 @@ def MobileNetV3(
 
 
 def MobileNetV3Small(
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     alpha: float = 1.0,
     minimalistic: bool = False,
     include_top: bool = True,
@@ -397,10 +417,10 @@ def MobileNetV3Small(
     classes: int = 1000,
     pooling: str | None = None,
     dropout_rate: float = 0.2,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "MobileNetV3Small",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the MobileNetV3Small architecture.
 
     Args:
@@ -422,7 +442,10 @@ def MobileNetV3Small(
     """
 
     def stack_fn(
-        x: TensorLike, kernel: int, activation: TensorLike, se_ratio: float | None
+        x: TensorLike,
+        kernel: int,
+        activation: Callable[[TensorLike], TensorLike],
+        se_ratio: float | None,
     ) -> TensorLike:
         """Apply the 11-block MobileNetV3Small inverted residual stack.
 
@@ -480,7 +503,7 @@ def MobileNetV3Small(
 
 
 def MobileNetV3Large(
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     alpha: float = 1.0,
     minimalistic: bool = False,
     include_top: bool = True,
@@ -489,10 +512,10 @@ def MobileNetV3Large(
     classes: int = 1000,
     pooling: str | None = None,
     dropout_rate: float = 0.2,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "MobileNetV3Large",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the MobileNetV3Large architecture.
 
     Args:
@@ -514,7 +537,10 @@ def MobileNetV3Large(
     """
 
     def stack_fn(
-        x: TensorLike, kernel: int, activation: TensorLike, se_ratio: float | None
+        x: TensorLike,
+        kernel: int,
+        activation: Callable[[TensorLike], TensorLike],
+        se_ratio: float | None,
     ) -> TensorLike:
         """Apply the 15-block MobileNetV3Large inverted residual stack.
 
@@ -596,7 +622,7 @@ def hard_sigmoid(x: TensorLike) -> TensorLike:
     Returns:
         TensorLike: Hard-sigmoid activated tensor in ``[0, 1]``.
     """
-    return layers.ReLU(6.0)(x + 3.0) * (1.0 / 6.0)
+    return ops.multiply(layers.ReLU(6.0)(ops.add(x, 3.0)), 1.0 / 6.0)
 
 
 def hard_swish(x: TensorLike) -> TensorLike:
@@ -673,7 +699,7 @@ def _inverted_res_block(
     kernel_size: int,
     stride: int,
     se_ratio: float | None,
-    activation: TensorLike,
+    activation: Callable[[TensorLike], TensorLike],
     block_id: int,
 ) -> TensorLike:
     """Apply a MobileNetV3 inverted residual block with optional Squeeze-and-Excitation.
@@ -695,7 +721,8 @@ def _inverted_res_block(
     channel_axis = 1 if df == "channels_first" else -1
     shortcut = x
     prefix = "expanded_conv_"
-    infilters = x.shape[channel_axis] or 16
+    in_ch_opt = parse_shape(x.shape)[channel_axis] if isinstance(x, ShapeCarrierProtocol) else None
+    infilters = in_ch_opt or 16
     if block_id:
         # Expand
         prefix = f"expanded_conv_{block_id}_"
@@ -749,7 +776,12 @@ def _inverted_res_block(
         name=f"{prefix}project_bn",
     )(x)
 
-    if stride == 1 and shortcut.shape[channel_axis] == filters:
+    sc_ch = (
+        parse_shape(shortcut.shape)[channel_axis]
+        if isinstance(shortcut, ShapeCarrierProtocol)
+        else None
+    )
+    if stride == 1 and sc_ch == filters:
         x = layers.Add(name=f"{prefix}add")([shortcut, x])
     return x
 
@@ -776,7 +808,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return x
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for MobileNetV3.
 
     Args:

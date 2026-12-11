@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from zero_keras import constraints, ops
-from zero_keras.types import TensorLike
+from zero_keras.types import ConfigValue, TensorLike
 
 from .conftest import assert_allclose_zero
 
@@ -108,19 +108,53 @@ def test_constraints_methods() -> None:
     class CustomConstraint(Constraint):
         """Custom test constraint."""
 
-    def make_non_constraint(**kwargs: TensorLike) -> str:
-        """Return a non-constraint string for fallback coverage.
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return an empty shape tuple for ``SupportsShapeAndDType``.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return a dummy dtype string for ``SupportsShapeAndDType``.
+
+            Returns:
+                str: Dummy float32 dtype name.
+            """
+            return "float32"
+
+    def make_custom_constraint(*args: TensorLike, **kwargs: ConfigValue) -> CustomConstraint:
+        """Construct a ``CustomConstraint`` instance for ``custom_objects`` tests.
 
         Args:
+            *args: Ignored positional arguments.
+            **kwargs: Ignored keyword configuration arguments.
+
+        Returns:
+            CustomConstraint: Fresh ``CustomConstraint`` instance.
+        """
+        _ = args, kwargs
+        return CustomConstraint()
+
+    def make_non_constraint(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+        """Return a non-constraint value for fallback coverage.
+
+        Args:
+            *args: Ignored positional arguments.
             **kwargs: Ignored keyword arguments.
 
         Returns:
-            str: Dummy string.
+            TensorLike: Dummy byte string that is not a ``Constraint``.
         """
-        _ = kwargs
-        return "not_a_constraint"
+        _ = args, kwargs
+        return b"not_a_constraint"
 
-    custom_res = constraints.deserialize("custom_c", custom_objects={"custom_c": CustomConstraint})
+    custom_res = constraints.deserialize(
+        "custom_c", custom_objects={"custom_c": make_custom_constraint}
+    )
     assert isinstance(custom_res, CustomConstraint)
     assert (
         constraints.deserialize("custom_bad", custom_objects={"custom_bad": make_non_constraint})
@@ -130,7 +164,7 @@ def test_constraints_methods() -> None:
 
     custom_dict_res = constraints.deserialize(
         {"class_name": "CustomConstraint", "config": {}},
-        custom_objects={"CustomConstraint": CustomConstraint},
+        custom_objects={"CustomConstraint": make_custom_constraint},
     )
     assert isinstance(custom_dict_res, CustomConstraint)
     assert constraints.deserialize(

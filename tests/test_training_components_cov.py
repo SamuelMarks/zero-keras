@@ -10,7 +10,8 @@ import pytest
 
 from zero_keras import callbacks, layers, losses, metrics, models, ops, optimizers
 from zero_keras.core_layers import Variable
-from zero_keras.types import TensorLike
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import ConfigValue, TensorLike
 
 
 def test_losses_remaining_coverage() -> None:
@@ -150,7 +151,7 @@ def test_optimizers_remaining_coverage() -> None:
     opt.exclude_from_weight_decay(var_list=[v], var_names=["w"])
     opt.exclude_from_weight_decay(var_list=None, var_names=None)
 
-    opt._variables = [v]
+    opt.variables = [v]
     from ml_switcheroo_compiler.core.dtype import DType
 
     opt.add_variable(shape=(2,), dtype=DType.Float32)
@@ -211,14 +212,14 @@ def test_optimizers_remaining_coverage() -> None:
     attn_concat = layers.Attention(use_scale=True, score_mode="concat", dropout=0.2, causal=True)
     q_t = ops.ones((2, 3, 4), dtype="float32")
     mask_t = [ops.ones((2, 3), dtype="float32"), ops.ones((2, 3), dtype="float32")]
-    assert attn_concat([q_t, q_t], mask=mask_t, training=True).shape == (2, 3, 4)
+    assert as_eager_tensor(attn_concat([q_t, q_t], mask=mask_t, training=True)).shape == (2, 3, 4)
 
     add_attn = layers.AdditiveAttention(use_scale=True, dropout=0.2, causal=True)
-    assert add_attn([q_t, q_t], mask=mask_t, training=True).shape == (2, 3, 4)
+    assert as_eager_tensor(add_attn([q_t, q_t], mask=mask_t, training=True)).shape == (2, 3, 4)
 
     mha_d = layers.MultiHeadAttention(num_heads=2, key_dim=2, dropout=0.2)
     mha_d.build([(2, 3, 4), (2, 3, 4), (2, 3, 4)])
-    assert mha_d(q_t, q_t, training=True).shape == (2, 3, 4)
+    assert as_eager_tensor(mha_d(q_t, q_t, training=True)).shape == (2, 3, 4)
 
     gqa_d = layers.GroupQueryAttention(head_dim=2, num_query_heads=4, num_key_value_heads=2)
     gqa_d.build([(2, 3, 4), (2, 3, 4), (2, 3, 4)])
@@ -228,17 +229,17 @@ def test_optimizers_remaining_coverage() -> None:
         "config": "not_a_dict",
     }
     rh = layers.RandomHeight(factor=(0.1, 0.2), seed=1)
-    assert rh(ops.ones((2, 8, 8, 3)), training=True).shape[0] == 2
-    assert rh(ops.ones((2, 8)), training=True).shape == (2, 8)
+    assert as_eager_tensor(rh(ops.ones((2, 8, 8, 3)), training=True)).shape[0] == 2
+    assert as_eager_tensor(rh(ops.ones((2, 8)), training=True)).shape == (2, 8)
     rh_f = layers.RandomHeight(factor=0.2, seed=1)
-    assert rh_f(ops.ones((2, 8, 8, 3)), training=True).shape[0] == 2
+    assert as_eager_tensor(rh_f(ops.ones((2, 8, 8, 3)), training=True)).shape[0] == 2
     rw = layers.RandomWidth(factor=(0.1, 0.2), seed=1)
-    assert rw(ops.ones((2, 8, 8, 3)), training=True).shape[0] == 2
-    assert rw(ops.ones((2, 8)), training=True).shape == (2, 8)
+    assert as_eager_tensor(rw(ops.ones((2, 8, 8, 3)), training=True)).shape[0] == 2
+    assert as_eager_tensor(rw(ops.ones((2, 8)), training=True)).shape == (2, 8)
     rw_f = layers.RandomWidth(factor=0.2, seed=1)
-    assert rw_f(ops.ones((2, 8, 8, 3)), training=True).shape[0] == 2
+    assert as_eager_tensor(rw_f(ops.ones((2, 8, 8, 3)), training=True)).shape[0] == 2
     rz = layers.RandomZoom(height_factor=0.1)
-    assert rz(ops.ones((2, 8)), training=True).shape == (2, 8)
+    assert as_eager_tensor(rz(ops.ones((2, 8)), training=True)).shape == (2, 8)
 
 
 def test_models_and_callbacks_remaining_coverage(tmp_path: Path) -> None:
@@ -280,7 +281,25 @@ def test_models_and_callbacks_remaining_coverage(tmp_path: Path) -> None:
 
     # Sequential.get_config & _default_clone_function with layer lacking get_config
     class NoConfigLayer:
-        """Layer without get_config."""
+        """Layer stub without ``get_config`` satisfying ``SupportsShapeAndDType``."""
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return empty shape tuple.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return float32 dtype string.
+
+            Returns:
+                str: Dtype name.
+            """
+            return "float32"
 
     no_cfg: TensorLike = NoConfigLayer()
     s_nc = models.Sequential([no_cfg])
@@ -292,7 +311,8 @@ def test_models_and_callbacks_remaining_coverage(tmp_path: Path) -> None:
     out = layers.Dense(2, name="d1")(inp)
     fm = models.Functional(inputs=inp, outputs=out)
     for lyr in fm.layers:
-        lyr._name = "renamed_layer"
+        if isinstance(lyr, layers.Layer):
+            lyr._name = "renamed_layer"
     try:
         models.clone_model(fm)
     except KeyError:
@@ -300,7 +320,25 @@ def test_models_and_callbacks_remaining_coverage(tmp_path: Path) -> None:
 
     # save_model on object without .save attribute
     class NoSaveModel:
-        """Model stub without save method."""
+        """Model stub without ``save`` method satisfying ``SupportsShapeAndDType``."""
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            """Return empty shape tuple.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
+            return ()
+
+        @property
+        def dtype(self) -> str:
+            """Return float32 dtype string.
+
+            Returns:
+                str: Dtype name.
+            """
+            return "float32"
 
     from unittest import mock
 
@@ -388,7 +426,10 @@ def test_models_and_callbacks_remaining_coverage(tmp_path: Path) -> None:
     csv_cb = callbacks.CSVLogger(str(csv_path))
     csv_cb.on_train_begin()
     csv_cb.on_epoch_end(0, logs={"loss": 0.5})
-    csv_cb.__del__()  # closes open csv_file -> line 978
+    import gc
+
+    del csv_cb
+    gc.collect()  # closes open csv_file -> line 978
     csv_cb_no_file = callbacks.CSVLogger(str(csv_path))
     csv_cb_no_file.on_train_end()  # csv_file is None
 
@@ -398,12 +439,13 @@ def test_models_and_callbacks_remaining_coverage(tmp_path: Path) -> None:
     class OptStub:
         """Optimizer stub with learning_rate."""
 
-        learning_rate = 0.05
+        learning_rate: TensorLike = 0.05
 
     class ModelWithOpt:
         """Model stub with optimizer."""
 
-        optimizer = OptStub()
+        stop_training: bool = False
+        optimizer: OptStub | TensorLike | ConfigValue = OptStub()
 
     rlr.model = ModelWithOpt()
     rlr.on_train_begin()

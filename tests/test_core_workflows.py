@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import os
 import tempfile
 
-from zero_keras import random
+from ml_switcheroo_compiler.core.tensor import Tensor
+
+from zero_keras import ops, random
 from zero_keras.callbacks.callbacks import Callback
 from zero_keras.layers import Dense
-from zero_keras.models import Sequential
+from zero_keras.models import Model, Sequential
 from zero_keras.types import TensorLike
 
 from .conftest import assert_allclose_zero
@@ -39,7 +42,7 @@ class CountingCallback(Callback):
             "on_predict_end": 0,
         }
 
-    def on_train_begin(self, logs: TensorLike | None = None) -> None:
+    def on_train_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_train_begin`` count.
 
         Args:
@@ -48,7 +51,7 @@ class CountingCallback(Callback):
         _ = logs
         self.counts["on_train_begin"] += 1
 
-    def on_epoch_begin(self, epoch: int, logs: TensorLike | None = None) -> None:
+    def on_epoch_begin(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_epoch_begin`` count.
 
         Args:
@@ -58,7 +61,9 @@ class CountingCallback(Callback):
         _ = epoch, logs
         self.counts["on_epoch_begin"] += 1
 
-    def on_train_batch_begin(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_train_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Increment ``on_train_batch_begin`` count.
 
         Args:
@@ -68,7 +73,7 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_train_batch_begin"] += 1
 
-    def on_batch_begin(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_batch_begin(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_batch_begin`` count.
 
         Args:
@@ -78,7 +83,9 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_batch_begin"] += 1
 
-    def on_train_batch_end(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_train_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Increment ``on_train_batch_end`` count.
 
         Args:
@@ -88,7 +95,7 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_train_batch_end"] += 1
 
-    def on_batch_end(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_batch_end(self, batch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_batch_end`` count.
 
         Args:
@@ -98,7 +105,7 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_batch_end"] += 1
 
-    def on_epoch_end(self, epoch: int, logs: TensorLike | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_epoch_end`` count.
 
         Args:
@@ -108,7 +115,7 @@ class CountingCallback(Callback):
         _ = epoch, logs
         self.counts["on_epoch_end"] += 1
 
-    def on_train_end(self, logs: TensorLike | None = None) -> None:
+    def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_train_end`` count.
 
         Args:
@@ -117,7 +124,7 @@ class CountingCallback(Callback):
         _ = logs
         self.counts["on_train_end"] += 1
 
-    def on_test_begin(self, logs: TensorLike | None = None) -> None:
+    def on_test_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_test_begin`` count.
 
         Args:
@@ -126,7 +133,9 @@ class CountingCallback(Callback):
         _ = logs
         self.counts["on_test_begin"] += 1
 
-    def on_test_batch_begin(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_test_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Increment ``on_test_batch_begin`` count.
 
         Args:
@@ -136,7 +145,9 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_test_batch_begin"] += 1
 
-    def on_test_batch_end(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_test_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Increment ``on_test_batch_end`` count.
 
         Args:
@@ -146,7 +157,7 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_test_batch_end"] += 1
 
-    def on_test_end(self, logs: TensorLike | None = None) -> None:
+    def on_test_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_test_end`` count.
 
         Args:
@@ -155,7 +166,7 @@ class CountingCallback(Callback):
         _ = logs
         self.counts["on_test_end"] += 1
 
-    def on_predict_begin(self, logs: TensorLike | None = None) -> None:
+    def on_predict_begin(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_predict_begin`` count.
 
         Args:
@@ -164,7 +175,9 @@ class CountingCallback(Callback):
         _ = logs
         self.counts["on_predict_begin"] += 1
 
-    def on_predict_batch_begin(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_predict_batch_begin(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Increment ``on_predict_batch_begin`` count.
 
         Args:
@@ -174,7 +187,9 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_predict_batch_begin"] += 1
 
-    def on_predict_batch_end(self, batch: int, logs: TensorLike | None = None) -> None:
+    def on_predict_batch_end(
+        self, batch: int, logs: dict[str, TensorLike | str] | None = None
+    ) -> None:
         """Increment ``on_predict_batch_end`` count.
 
         Args:
@@ -184,7 +199,7 @@ class CountingCallback(Callback):
         _ = batch, logs
         self.counts["on_predict_batch_end"] += 1
 
-    def on_predict_end(self, logs: TensorLike | None = None) -> None:
+    def on_predict_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Increment ``on_predict_end`` count.
 
         Args:
@@ -199,7 +214,14 @@ def test_compile_resolution() -> None:
     model = Sequential([Dense(2)])
     model.compile(optimizer="adam", loss="mse", metrics=["accuracy"])
     assert type(model.optimizer).__name__ == "Adam"
-    assert model.loss_fn.name == "mean_squared_error"
+    assert model.loss_fn is not None
+    from zero_keras.losses import Loss
+    from zero_keras.models import _BinaryLossFnProtocol
+
+    fn_cand: _BinaryLossFnProtocol | Loss | None = model.loss_fn
+    assert isinstance(fn_cand, Loss)
+    assert fn_cand.name == "mean_squared_error"
+    assert model.compiled_metrics is not None
     assert type(model.compiled_metrics[0]).__name__ == "Accuracy"
 
     # Test callables
@@ -213,10 +235,11 @@ def test_compile_resolution() -> None:
         Returns:
             TensorLike: Result from `my_loss`.
         """
-        return y - p
+        return ops.subtract(y, p)
 
     model.compile(optimizer="adam", loss=my_loss, metrics=[my_loss])
     assert model.loss_fn == my_loss
+    assert model.compiled_metrics is not None
     assert model.compiled_metrics[0] == my_loss
 
 
@@ -288,8 +311,12 @@ def test_fit_evaluate_predict_iterator_callbacks() -> None:
     model.compile(optimizer="sgd", loss=dummy_loss)
 
     # Create simple generator
-    def data_gen() -> TensorLike:
-        """Execute test helper ``data_gen`` in ``test_core_workflows``."""
+    def data_gen() -> Iterator[tuple[Tensor, Tensor]]:
+        """Yield two synthetic ``(features, targets)`` mini-batches.
+
+        Yields:
+            tuple[Tensor, Tensor]: Feature and target batch tensors.
+        """
         for _ in range(2):
             yield random.uniform((5, 2)), random.uniform((5, 1))
 
@@ -301,19 +328,19 @@ def test_fit_evaluate_predict_iterator_callbacks() -> None:
             """Initialize the ``MockIterator`` test helper instance."""
             self.gen = data_gen()
 
-        def __iter__(self) -> TensorLike:
-            """Yield successive batches or elements from ``MockIterator``.
+        def __iter__(self) -> Iterator[tuple[Tensor, Tensor]]:
+            """Return this ``MockIterator`` as a batch iterator.
 
             Returns:
-                TensorLike: Result from `__iter__`.
+                Iterator[tuple[Tensor, Tensor]]: Self iterator over batches.
             """
             return self
 
-        def __next__(self) -> TensorLike:
+        def __next__(self) -> tuple[Tensor, Tensor]:
             """Return the next batch from ``MockIterator``.
 
             Returns:
-                TensorLike: Result from `__next__`.
+                tuple[Tensor, Tensor]: Next ``(features, targets)`` batch pair.
             """
             return next(self.gen)
 
@@ -376,13 +403,15 @@ def test_stop_training() -> None:
     class StopCb(Callback):
         """Test helper class `StopCb` for core workflows."""
 
-        def on_epoch_end(self, epoch: TensorLike, logs: TensorLike | None = None) -> None:
+        def on_epoch_end(self, epoch: int, logs: dict[str, TensorLike | str] | None = None) -> None:
             """Handle the ``on_epoch_end`` lifecycle event on ``StopCb``.
 
             Args:
                 epoch: Zero-based training epoch index.
                 logs: Dictionary of scalar metric and loss results.
             """
+            _ = epoch, logs
+            assert isinstance(self.model, Model)
             self.model.stop_training = True
 
     hist = model.fit(x, y, epochs=10, callbacks=[StopCb()])

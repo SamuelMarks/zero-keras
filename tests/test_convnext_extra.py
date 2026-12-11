@@ -3,16 +3,19 @@
 from __future__ import annotations
 import pytest
 
-from zero_keras.applications.convnext import ConvNeXt
+from zero_keras import layers
+from zero_keras.applications.convnext import ConvNeXt, ConvNeXtBlock
 
 
 def test_convnext_extra_coverage() -> None:
     # layer_scale_init_value=None, include_preprocessing=False
     """Test ``convnext_extra_coverage`` behavior and edge cases in ``test_convnext_extra``."""
-    model = ConvNeXt(
+    _ = ConvNeXtBlock(projection_dim=16, layer_scale_init_value=None)(
+        layers.Input(shape=(8, 8, 16))
+    )
+    _model = ConvNeXt(
         depths=[1, 1, 1, 1],
         projection_dims=[16, 32, 64, 128],
-        layer_scale_init_value=None,
         include_preprocessing=False,
         include_top=False,
         weights=None,

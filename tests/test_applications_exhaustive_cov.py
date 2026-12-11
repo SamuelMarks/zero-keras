@@ -661,16 +661,17 @@ def test_convnext_efficientnetv2_mobilenet_nasnet_exhaustive(tmp_path: Path) -> 
             weights="imagenet",
             include_top=False,
             input_shape=(331, 331, 3),
-            input_tensor=ops.zeros((1, 331, 331, 3)),
+            input_tensor=layers.Input((331, 331, 3)),
         )
         nasnet.NASNet(
-            input_shape=(64, 64, 3),
+            input_shape=(32, 32, 3),
             default_size=None,
             num_blocks=1,
             penultimate_filters=96,
             weights=fake_weights,
             include_top=False,
             pooling=None,
+            input_tensor=ops.zeros((1, 32, 32, 3)),
         )
         assert nasnet.preprocess_input(raw_in) is not None
         assert nasnet.decode_predictions(preds, top=1) is not None

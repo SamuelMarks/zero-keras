@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from zero_keras import layers, random
+from zero_keras import layers, ops, random
 from zero_keras.models import Sequential
-from zero_keras.types import TensorLike
+from zero_keras.types import ConfigDict, TensorLike
 
 
 def test_timedistributed_built_twice() -> None:
@@ -20,7 +20,7 @@ def test_sequential_call_with_layers() -> None:
     layer = Sequential([layers.Dense(4)])
     x = random.uniform((2, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 4)
+    assert ops.shape(out) == (2, 4)
 
 
 def test_deserialize_custom_objects() -> None:
@@ -37,7 +37,7 @@ def test_deserialize_custom_objects() -> None:
             """
             super().__init__(**kwargs)
 
-    config = {"class_name": "MyCustomLayer", "config": {"name": "custom"}}
+    config: ConfigDict = {"class_name": "MyCustomLayer", "config": {"name": "custom"}}
 
     obj = layers.deserialize(config, custom_objects={"MyCustomLayer": MyCustomLayer})
     assert isinstance(obj, MyCustomLayer)
@@ -85,11 +85,11 @@ def test_deserialize_dict_fallback() -> None:
 
     misc._MISC_LAYER_REGISTRY["DummyMiscLayer2"] = DummyMiscLayer2
 
-    config = {"class_name": "UnknownLayer", "config": {}}
+    config: ConfigDict = {"class_name": "UnknownLayer", "config": {}}
     obj = layers.deserialize(config)
     assert obj == config
 
-    config2 = {"class_name": "DummyMiscLayer2", "config": {"units": 4}}
+    config2: ConfigDict = {"class_name": "DummyMiscLayer2", "config": {"units": 4}}
     obj2 = layers.deserialize(config2)
     assert isinstance(obj2, DummyMiscLayer2)
     assert obj2.units == 4

@@ -1,10 +1,26 @@
 """Unit and behavioral tests for keras in zero_keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+
+from collections.abc import Iterator, Mapping, Sequence
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import Tensor
+from tests.conftest import assert_array_equal_zero
 
 from zero_keras import ops
-from zero_keras.core_layers import Input, KerasTensor, Layer, Model
+from zero_keras.core_layers import (
+    Input,
+    KerasTensor,
+    Layer,
+    Model,
+    NestedShapeLike,
+    NestedTensorLike,
+    WeightEntry,
+)
+from zero_keras.models import BatchItem
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.tensors import Variable
+from zero_keras.types import ConfigDict, ConfigValue, SupportsGetConfig, TensorLike
 
 
 def test_keras_tensor() -> None:
@@ -45,34 +61,37 @@ def test_keras_tensor() -> None:
     _ = t_data == 1
 
     t_numpyable = KerasTensor((1,), data=[1])
-    assert list(t_numpyable.__array__(copy=False)) == [1]
+    assert_array_equal_zero(t_numpyable.to_backend_array(copy=False), [1])
 
     t_ndarray = KerasTensor((1,), data=ops.convert_to_tensor([1]))
-    assert list(t_ndarray.__array__(copy=False)) == [1]
+    assert_array_equal_zero(t_ndarray.to_backend_array(copy=False), [1])
 
     class DummyHasNumpy:
         """Test helper class `DummyHasNumpy` for keras."""
 
-        def numpy(self) -> TensorLike:
+        shape: tuple[int, ...] = (1,)
+        dtype: str = "float32"
+
+        def numpy(self) -> OpValue:
             """Convert the ``DummyHasNumpy`` value to a NumPy array.
 
             Returns:
-                TensorLike: Result from `numpy`.
+                OpValue: Result from `numpy`.
             """
             return ops.convert_to_numpy(ops.convert_to_tensor([2]))
 
     t_hasnumpy = KerasTensor((1,), data=DummyHasNumpy())
     try:
-        t_hasnumpy.__array__(copy=True)
+        t_hasnumpy.to_backend_array(copy=True)
     except Exception:
         pass
 
     try:
-        t_bad_shape.__array__(copy=True)
+        t_bad_shape.to_backend_array(copy=True)
     except Exception:
         pass
     try:
-        t_bad_shape.__array__(copy=False)
+        t_bad_shape.to_backend_array(copy=False)
     except Exception:
         pass
 
@@ -89,7 +108,10 @@ def test_keras_tensor() -> None:
     class Unboolable:
         """Test helper class `Unboolable` for keras."""
 
-        def __bool__(self) -> TensorLike:
+        shape: tuple[int, ...] = (1,)
+        dtype: str = "float32"
+
+        def __bool__(self) -> bool:
             """Evaluate boolean truthiness of ``Unboolable``."""
             raise ValueError("cannot bool")
 
@@ -110,9 +132,12 @@ def test_keras_tensor() -> None:
     class HasHistory:
         """Test helper class `HasHistory` for keras."""
 
+        shape: tuple[int, ...] = (1,)
+        dtype: str = "float32"
+
         def __init__(self) -> None:
             """Initialize the ``HasHistory`` test helper instance."""
-            self._keras_history = None
+            self._keras_history: Node | None = None
 
     Node(Layer(), outputs=[HasHistory()])
     Node(Layer(), outputs=HasHistory())
@@ -121,7 +146,7 @@ def test_keras_tensor() -> None:
     class HasInboundNodes:
         """Test helper class `HasInboundNodes` for keras."""
 
-        _inbound_nodes = []
+        _inbound_nodes: list[Node] = []
 
     Node(HasInboundNodes(), outputs=[])
 
@@ -132,7 +157,7 @@ def test_layer_build() -> None:
     class MyLayer(Layer):
         """Test helper class `MyLayer` for keras."""
 
-        def build(self, input_shape: TensorLike) -> None:
+        def build(self, input_shape: NestedShapeLike) -> None:
             """Create weight variables and mark ``MyLayer`` as built.
 
             Args:
@@ -165,8 +190,12 @@ def test_model_functional() -> None:
     class TestIterator:
         """Test helper class `TestIterator` for keras."""
 
-        def __iter__(self) -> TensorLike:
-            """Yield successive batches or elements from ``TestIterator``."""
+        def __iter__(self) -> Iterator[BatchItem]:
+            """Yield successive batches or elements from ``TestIterator``.
+
+            Yields:
+                BatchItem: Tuple of input and target tensors.
+            """
             yield (ops.convert_to_tensor([[1.0, 2.0]]), ops.convert_to_tensor([[1.0]]))
             yield (ops.convert_to_tensor([[2.0, 3.0]]), ops.convert_to_tensor([[2.0]]))
 
@@ -177,16 +206,23 @@ def test_model_functional() -> None:
 
         name = "dummy_metric"
 
-        def reset_state(self) -> TensorLike:
+        def reset_state(self) -> None:
             """Reset the accumulated metric state of ``DummyMetric``."""
 
-        def update_state(self, y: TensorLike, y_pred: TensorLike) -> TensorLike:
+        def update_state(
+            self,
+            y_true: TensorLike,
+            y_pred: TensorLike,
+            sample_weight: TensorLike | None = None,
+        ) -> None:
             """Accumulate batch statistics into ``DummyMetric``.
 
             Args:
-                y: Ground-truth target tensor or second operand.
+                y_true: Ground-truth target tensor.
                 y_pred: Predicted output tensor.
+                sample_weight: Optional per-sample weights.
             """
+            _ = y_true, y_pred, sample_weight
 
         def result(self) -> TensorLike:
             """Compute and return the current metric value of ``DummyMetric``.
@@ -205,25 +241,32 @@ def test_model_functional() -> None:
 
         __module__ = "torch.utils.data.DataLoader"
 
-        def __iter__(self) -> TensorLike:
-            """Yield successive batches or elements from ``TestTorchLikeIterator``."""
+        def __iter__(self) -> Iterator[BatchItem]:
+            """Yield successive batches or elements from ``TestTorchLikeIterator``.
+
+            Yields:
+                BatchItem: Simulated PyTorch tuple, dict, and tensor batches.
+            """
 
             class FakeTorchTensor:
                 """Test helper class `FakeTorchTensor` for keras."""
 
-                def __init__(self, val: TensorLike) -> None:
+                shape: tuple[int, ...] = (1, 1)
+                dtype: str = "float32"
+
+                def __init__(self, val: float) -> None:
                     """Initialize the ``FakeTorchTensor`` test helper instance.
 
                     Args:
-                        val: Input tensor or scalar value.
+                        val: Input scalar value.
                     """
                     self.val = val
 
-                def numpy(self) -> TensorLike:
+                def numpy(self) -> OpValue:
                     """Convert the ``FakeTorchTensor`` value to a NumPy array.
 
                     Returns:
-                        TensorLike: Result from `numpy`.
+                        OpValue: Result from `numpy`.
                     """
                     return ops.convert_to_numpy(ops.convert_to_tensor([[self.val]]))
 
@@ -249,8 +292,12 @@ def test_model_functional() -> None:
 
         __module__ = "tensorflow.python.data.ops.dataset_ops.DatasetV2"
 
-        def __iter__(self) -> TensorLike:
-            """Yield successive batches or elements from ``TestTfLikeIterator``."""
+        def __iter__(self) -> Iterator[BatchItem]:
+            """Yield successive batches or elements from ``TestTfLikeIterator``.
+
+            Yields:
+                BatchItem: Simulated TensorFlow ``(x, y)`` batch tuple.
+            """
             yield (ops.convert_to_tensor([[1.0, 2.0]]), ops.convert_to_tensor([[1.0]]))
 
     m.evaluate(TestTfLikeIterator())
@@ -258,6 +305,9 @@ def test_model_functional() -> None:
 
     class UnpredictableTensor:
         """Test helper class `UnpredictableTensor` for keras."""
+
+        shape: tuple[int, ...] = (1,)
+        dtype: str = "float32"
 
         def __init__(self, val: TensorLike) -> None:
             """Initialize the ``UnpredictableTensor`` test helper instance.
@@ -271,36 +321,56 @@ def test_model_functional() -> None:
     class MyPredictLayer(Layer):
         """Test helper class `MyPredictLayer` for keras."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``MyPredictLayer``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Additional positional tensor arguments.
+                **kwargs: Additional keyword configuration arguments.
 
             Returns:
                 TensorLike: Result from `call`.
             """
+            _ = inputs, args, kwargs
             return UnpredictableTensor(1.0)
 
     m_pred_fail = Model(inputs=Input((2,)), outputs=MyPredictLayer()(Input((2,))))
 
-    def my_gen_fail() -> TensorLike:
-        """Execute test helper ``my_gen_fail`` in ``test_keras``."""
+    def my_gen_fail() -> Iterator[BatchItem]:
+        """Yield a single batch tensor for prediction/evaluation failure path testing.
+
+        Yields:
+            BatchItem: Single input tensor batch.
+        """
         yield ops.convert_to_tensor([[1.0, 2.0]])
 
     class MyEvalLayer(Layer):
         """Test helper class `MyEvalLayer` for keras."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``MyEvalLayer``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Additional positional tensor arguments.
+                **kwargs: Additional keyword configuration arguments.
 
             Returns:
                 TensorLike: Result from `call`.
             """
-            return inputs
+            _ = args, kwargs
+            return inputs if isinstance(inputs, KerasTensor) else as_eager_tensor(inputs)
 
     m_eval_fail = Model(inputs=Input((2,)), outputs=MyEvalLayer()(Input((2,))))
 
@@ -318,31 +388,8 @@ def test_model_functional() -> None:
             Returns:
                 TensorLike: Result from `__call__`.
             """
+            _ = y_true, y_pred
             return UnpredictableTensor(1.0)
-
-    class DummyMetric:
-        """Test helper class `DummyMetric` for keras."""
-
-        name = "dummy_metric"
-
-        def reset_state(self) -> TensorLike:
-            """Reset the accumulated metric state of ``DummyMetric``."""
-
-        def update_state(self, y: TensorLike, y_pred: TensorLike) -> TensorLike:
-            """Accumulate batch statistics into ``DummyMetric``.
-
-            Args:
-                y: Ground-truth target tensor or second operand.
-                y_pred: Predicted output tensor.
-            """
-
-        def result(self) -> TensorLike:
-            """Compute and return the current metric value of ``DummyMetric``.
-
-            Returns:
-                TensorLike: Result from `result`.
-            """
-            return 1.0
 
     m_eval_fail.compile(optimizer="sgd", loss=EvalFailLoss(), metrics=[DummyMetric()])
     m_pred_fail.predict(my_gen_fail())
@@ -356,6 +403,9 @@ def test_model_functional() -> None:
     class Unsliceable:
         """Test helper class `Unsliceable` for keras."""
 
+        shape: tuple[int, ...] = (2,)
+        dtype: str = "float32"
+
         def __init__(self, val: TensorLike) -> None:
             """Initialize the ``Unsliceable`` test helper instance.
 
@@ -364,20 +414,21 @@ def test_model_functional() -> None:
             """
             self.val = val
 
-        def __len__(self) -> TensorLike:
+        def __len__(self) -> int:
             """Return the number of items in ``Unsliceable``.
 
             Returns:
-                TensorLike: Result from `__len__`.
+                int: Fixed length ``2``.
             """
             return 2
 
-        def __getitem__(self, key: TensorLike) -> TensorLike:
-            """Retrieve indexed elements from ``Unsliceable``.
+        def __getitem__(self, key: int | slice | tuple[int | slice, ...]) -> Tensor:
+            """Raise ``TypeError`` when indexed or sliced.
 
             Args:
                 key: Element index or slice key.
             """
+            _ = key
             raise TypeError("Not sliceable")
 
     # This should trigger TypeError in bx = x[start:end]
@@ -398,16 +449,26 @@ def test_model_functional() -> None:
     class NoTrainingLayer(Layer):
         """Test helper class `NoTrainingLayer` for keras."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
-            """Execute the forward computation of ``NoTrainingLayer``.
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
+            """Raise ``TypeError`` if ``training`` is supplied, otherwise forward ``inputs``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Additional positional tensor arguments.
+                **kwargs: Keyword arguments checked for unexpected ``training``.
 
             Returns:
-                TensorLike: Result from `call`.
+                TensorLike: Forwarded input tensor.
             """
-            return inputs
+            _ = args
+            if "training" in kwargs:
+                raise TypeError("unexpected keyword argument 'training'")
+            return inputs if isinstance(inputs, KerasTensor) else as_eager_tensor(inputs)
 
     i2 = Input((2,))
     out2 = NoTrainingLayer()(i2)
@@ -439,7 +500,9 @@ def test_layer_properties() -> None:
     class MyLayer(Layer):
         """Test helper class `MyLayer` for keras."""
 
-        def build(self, input_shape: TensorLike) -> None:
+        my_list: list[Layer | int]
+
+        def build(self, input_shape: NestedShapeLike) -> None:
             """Create weight variables and mark ``MyLayer`` as built.
 
             Args:
@@ -450,9 +513,10 @@ def test_layer_properties() -> None:
             super().build(input_shape)
 
     layer_obj = MyLayer(name="my_layer")
-    layer_obj.my_list = [MyLayer(), 1]
-    layer_obj.my_list[0].build((1,))
-    if hasattr(layer_obj, "get_config"):
+    sub_layer = MyLayer()
+    layer_obj.my_list = [sub_layer, 1]
+    sub_layer.build((1,))
+    if isinstance(layer_obj, SupportsGetConfig):
         layer_obj.get_config()
     assert layer_obj.name == "my_layer"
     layer_obj.add_loss(0.5)
@@ -469,25 +533,25 @@ def test_layer_properties() -> None:
     assert len(layer_obj.non_trainable_weights) == 0
 
     # Hit missing get_weights branch where weight lacks numpy / data.numpy
-    class DummyWeightNoNumpy:
-        """Test helper class `DummyWeightNoNumpy` for keras."""
+    class DummyWeightNoNumpy(KerasTensor):
+        """KerasTensor subclass returning list data without ``tobytes`` for safetensors fallback."""
 
-        def __init__(self, data: TensorLike) -> None:
+        def __init__(self, vals: list[float]) -> None:
             """Initialize the ``DummyWeightNoNumpy`` test helper instance.
 
             Args:
-                data: Input batch tensor or dataset sample.
+                vals: List of float weight values.
             """
-            self.data = data
-            self.shape = (1,)
+            super().__init__(shape=(len(vals),), data=vals)
+            self._vals = vals
 
-        def __float__(self) -> TensorLike:
+        def __float__(self) -> float:
             """Convert ``DummyWeightNoNumpy`` to a Python ``float``.
 
             Returns:
-                TensorLike: Result from `__float__`.
+                float: First scalar float value.
             """
-            return float(self.data[0])
+            return float(self._vals[0])
 
         def assign(self, value: TensorLike) -> None:
             """Update the stored value on ``DummyWeightNoNumpy`` in-place.
@@ -502,43 +566,53 @@ def test_layer_properties() -> None:
     assert len(w_list) == 5
 
     # Add dummy optimizer variables to hit model save branches
-    m = Model(inputs=Input((2,)), outputs=layer_obj)
+    inp_for_save = Input((2,))
+    m = Model(inputs=inp_for_save, outputs=1)
+    m_with_weights = Model(inputs=inp_for_save, outputs=layer_obj(inp_for_save))
     m.compile(optimizer="adam", loss="mse")
+    m_with_weights.compile(optimizer="adam", loss="mse")
 
     class DummyOpt:
-        """Test helper class `DummyOpt` for keras."""
+        """Test helper class `DummyOpt` implementing ``OptimizerProtocol`` and ``VariablesCarrierProtocol``."""
 
-        variables = [DummyWeightNoNumpy([2.0])]
+        iterations: int = 0
+        variables: list[Variable | TensorLike]
 
-    m.optimizer = DummyOpt()
+        def __init__(self) -> None:
+            """Initialize ``DummyOpt`` with a single non-NumPy dummy variable."""
+            self.variables = [DummyWeightNoNumpy([2.0])]
 
-    class DummyWeightNoNumpyAndIterable:
-        """Test helper class `DummyWeightNoNumpyAndIterable` for keras."""
+        def apply_gradients(self, grads_and_vars: Sequence[tuple[TensorLike, TensorLike]]) -> None:
+            """No-op ``apply_gradients`` implementation for ``OptimizerProtocol``.
 
-        def __init__(self, data: TensorLike) -> None:
+            Args:
+                grads_and_vars: Sequence of ``(gradient, variable)`` tuples.
+            """
+            _ = grads_and_vars
+
+    dummy_opt = DummyOpt()
+    m.optimizer = dummy_opt
+    m_with_weights.optimizer = dummy_opt
+
+    class DummyWeightNoNumpyAndIterable(KerasTensor):
+        """KerasTensor subclass returning nested list data for safetensors recursive flatten."""
+
+        def __init__(self, vals: list[float]) -> None:
             """Initialize the ``DummyWeightNoNumpyAndIterable`` test helper instance.
 
             Args:
-                data: Input batch tensor or dataset sample.
+                vals: List of float weight values.
             """
-            self.data = data
-            self.shape = (1, 1)
+            super().__init__(shape=(1, len(vals)), data=[vals])
+            self._vals = vals
 
-        def __iter__(self) -> TensorLike:
-            """Yield successive batches or elements from ``DummyWeightNoNumpyAndIterable``.
-
-            Returns:
-                TensorLike: Result from `__iter__`.
-            """
-            return iter([self.data])
-
-        def __float__(self) -> TensorLike:
+        def __float__(self) -> float:
             """Convert ``DummyWeightNoNumpyAndIterable`` to a Python ``float``.
 
             Returns:
-                TensorLike: Result from `__float__`.
+                float: First scalar float value.
             """
-            return float(self.data[0])
+            return float(self._vals[0])
 
         def assign(self, value: TensorLike) -> None:
             """Update the stored value on ``DummyWeightNoNumpyAndIterable`` in-place.
@@ -558,12 +632,14 @@ def test_layer_properties() -> None:
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "model_with_iter_weight.keras")
         m.save(path)
+        path_w = os.path.join(d, "model_with_layer_weights.keras")
+        m_with_weights.save(path_w)
         try:
             m.save(path, overwrite=False)
         except FileExistsError:
             pass
 
-    m.optimizer.variables = []
+    dummy_opt.variables = []
     with tempfile.TemporaryDirectory() as d:
         path2 = os.path.join(d, "model_empty_opt.keras")
         m.save(path2)
@@ -580,7 +656,10 @@ def test_sequential_properties() -> None:
     assert m.name == "seq"
     m.build((2, 10))
     cfg = m.get_config()
-    for lyr in cfg["layers"]:
+    layers_list = cfg["layers"]
+    assert isinstance(layers_list, list)
+    for lyr in layers_list:
+        assert isinstance(lyr, dict) and isinstance(lyr["config"], dict)
         lyr["config"]["units"] = 5
     m2 = Sequential.from_config(cfg)
     m2.build((2, 10))
@@ -597,7 +676,10 @@ def test_sequential_properties() -> None:
     assert cfg["name"] == "seq"
 
     # Patch config for dummy test
-    for lyr in cfg["layers"]:
+    layers_list2 = cfg["layers"]
+    assert isinstance(layers_list2, list)
+    for lyr in layers_list2:
+        assert isinstance(lyr, dict) and isinstance(lyr["config"], dict)
         lyr["config"]["units"] = 5
     m2 = Sequential.from_config(cfg)
     m2.build((2, 10))
@@ -641,7 +723,10 @@ def test_models_sequential() -> None:
     assert "layers" in cfg
 
     # patch config
-    for lyr in cfg["layers"]:
+    cfg_layers = cfg["layers"]
+    assert isinstance(cfg_layers, list)
+    for lyr in cfg_layers:
+        assert isinstance(lyr, dict) and isinstance(lyr["config"], dict)
         lyr["config"]["units"] = 5
 
     m2 = Sequential.from_config(cfg)
@@ -654,28 +739,29 @@ def test_models_sequential() -> None:
     assert res is not None
 
     # config with missing layer
-    cfg_miss = {"layers": [{"class_name": "DoesNot_Exist"}], "name": "miss"}
+    cfg_miss: ConfigDict = {"layers": [{"class_name": "DoesNot_Exist"}], "name": "miss"}
     Sequential.from_config(cfg_miss)
 
     class DummyLayerWithoutWeights:
         """Test helper class `DummyLayerWithoutWeights` for keras."""
 
         built = True
-        weights = []
-        trainable_weights = []
-        non_trainable_weights = []
+        weights: list[WeightEntry] = []
+        trainable_weights: list[WeightEntry] = []
+        non_trainable_weights: list[WeightEntry] = []
 
-        def __call__(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+        def __call__(self, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
             """Execute the forward computation of ``DummyLayerWithoutWeights``.
 
             Args:
-                inputs: Input tensor or nested structure of tensors.
-                **kwargs: Keyword arguments forwarded to helper.
+                *args: Positional input tensors.
+                **kwargs: Keyword configuration arguments.
 
             Returns:
-                TensorLike: Result from `__call__`.
+                TensorLike: First positional input tensor.
             """
-            return inputs
+            _ = kwargs
+            return args[0] if args else 0.0
 
         def compute_output_shape(self, shape: TensorLike) -> TensorLike:
             """Compute the output tensor shape for ``DummyLayerWithoutWeights``.
@@ -692,9 +778,9 @@ def test_models_sequential() -> None:
         """Test helper class `DummyLayerWithComputeShape` for keras."""
 
         built = False
-        weights = []
-        trainable_weights = []
-        non_trainable_weights = []
+        weights: list[WeightEntry] = []
+        trainable_weights: list[WeightEntry] = []
+        non_trainable_weights: list[WeightEntry] = []
 
         def build(self, shape: TensorLike) -> None:
             """Create weight variables and mark ``DummyLayerWithComputeShape`` as built.
@@ -702,6 +788,7 @@ def test_models_sequential() -> None:
             Args:
                 shape: Target tensor shape tuple.
             """
+            _ = shape
             self.built = True
 
         def compute_output_shape(self, shape: TensorLike) -> TensorLike:
@@ -715,17 +802,18 @@ def test_models_sequential() -> None:
             """
             return shape
 
-        def __call__(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+        def __call__(self, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
             """Execute the forward computation of ``DummyLayerWithComputeShape``.
 
             Args:
-                inputs: Input tensor or nested structure of tensors.
-                **kwargs: Keyword arguments forwarded to helper.
+                *args: Positional input tensors.
+                **kwargs: Keyword configuration arguments.
 
             Returns:
-                TensorLike: Result from `__call__`.
+                TensorLike: First positional input tensor.
             """
-            return inputs
+            _ = kwargs
+            return args[0] if args else 0.0
 
     m3 = Sequential()
     m3.add(DummyLayerWithoutWeights())
@@ -746,7 +834,16 @@ def test_models_sequential() -> None:
             Args:
                 shape: Target tensor shape tuple.
             """
+            _ = shape
             self.built = True
+
+        def get_config(self) -> ConfigDict:
+            """Return empty configuration dictionary for ``SupportsGetConfig``.
+
+            Returns:
+                ConfigDict: Empty configuration dictionary.
+            """
+            return {}
 
     import pytest
 
@@ -842,7 +939,8 @@ def test_models_sequential() -> None:
     from zero_keras.core_layers import Functional, deserialize, get
     from zero_keras.core_layers import ops as keras_ops
 
-    f = Functional()
+    func_model = Functional()
+    _ = func_model
     s = Sequential()
     s.add(Layer())
     s.call(1)
@@ -883,30 +981,48 @@ def test_model_coverage_edges() -> None:
     class ListLayer(Layer):
         """Test helper class `ListLayer` for keras."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``ListLayer``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Additional positional tensor arguments.
+                **kwargs: Additional keyword configuration arguments.
 
             Returns:
                 TensorLike: Result from `call`.
             """
-            return inputs[0] + inputs[1]
+            _ = args, kwargs
+            assert isinstance(inputs, (list, tuple))
+            return ops.add(inputs[0], inputs[1])
 
     class DictLayer(Layer):
         """Test helper class `DictLayer` for keras."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``DictLayer``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Additional positional tensor arguments.
+                **kwargs: Additional keyword configuration arguments.
 
             Returns:
                 TensorLike: Result from `call`.
             """
-            return inputs["a"] + inputs["b"]
+            _ = args, kwargs
+            assert isinstance(inputs, Mapping)
+            return ops.add(inputs["a"], inputs["b"])
 
     i1 = Input((2,))
     i2 = Input((2,))
@@ -920,16 +1036,25 @@ def test_model_coverage_edges() -> None:
     class AddLayer(Layer):
         """Test helper class `AddLayer` for keras."""
 
-        def call(self, inputs: TensorLike) -> TensorLike:
+        def call(
+            self,
+            inputs: NestedTensorLike,
+            *args: TensorLike,
+            **kwargs: ConfigValue | TensorLike,
+        ) -> TensorLike:
             """Execute the forward computation of ``AddLayer``.
 
             Args:
                 inputs: Input tensor or nested structure of tensors.
+                *args: Additional positional tensor arguments.
+                **kwargs: Additional keyword configuration arguments.
 
             Returns:
                 TensorLike: Result from `call`.
             """
-            return inputs[0] + inputs[1]
+            _ = args, kwargs
+            assert isinstance(inputs, (list, tuple))
+            return ops.add(inputs[0], inputs[1])
 
     d3 = Dense(1)(i1)
     a1 = AddLayer()([d3, d3])

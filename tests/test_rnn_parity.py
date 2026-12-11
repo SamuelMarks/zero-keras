@@ -2,20 +2,47 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from typing import Protocol
+
 import keras
+from ml_switcheroo_compiler.core.shape import OpValue
 import numpy as np
 
+from tests.utils import assert_allclose_keras_zero
 from zero_keras import layers
-from zero_keras.types import TensorLike
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import ConfigValue, TensorLike, parse_shape
+
+
+class _KerasRNNLayerProtocol(Protocol):
+    """Structural protocol for reference Keras RNN layers used in parity checks."""
+
+    def __call__(self, inputs: TensorLike | OpValue) -> TensorLike | OpValue:
+        """Run the reference Keras RNN forward pass.
+
+        Args:
+            inputs: Input 3D sequence array or tensor.
+
+        Returns:
+            TensorLike | OpValue: Reference output tensor or sequence of tensors.
+        """
+
+    def get_weights(self) -> Sequence[TensorLike | OpValue]:
+        """Return reference layer weight arrays.
+
+        Returns:
+            Sequence[TensorLike | OpValue]: Reference weight arrays.
+        """
 
 
 def check_layer_parity(
-    layer_cls: TensorLike,
-    keras_cls: TensorLike,
-    inputs: TensorLike,
-    atol: TensorLike = 0.5,
-    rtol: TensorLike = 0.5,
-    **kwargs: TensorLike,
+    layer_cls: Callable[..., layers.Layer],
+    keras_cls: Callable[..., _KerasRNNLayerProtocol],
+    inputs: TensorLike | OpValue,
+    atol: float = 0.5,
+    rtol: float = 0.5,
+    **kwargs: ConfigValue,
 ) -> None:
     """Compare output between Keras and zero_keras RNN layers with synchronized weights.
 
@@ -31,19 +58,17 @@ def check_layer_parity(
     keras_out = keras_layer(inputs)
     zero_layer = layer_cls(**kwargs)
     kw = keras_layer.get_weights()
-    zero_out = zero_layer(inputs)
+    zero_in = as_eager_tensor(inputs)
+    zero_layer(zero_in)
     zero_layer.set_weights(kw)
-    zero_out = zero_layer(inputs)
+    zero_out = zero_layer(zero_in)
 
     if isinstance(keras_out, (list, tuple)):
+        assert isinstance(zero_out, (list, tuple))
         for ko, zo in zip(keras_out, zero_out):
-            ko_np = ko.numpy() if hasattr(ko, "numpy") else np.array(ko)
-            zo_np = zo.numpy() if hasattr(zo, "numpy") else np.array(zo)
-            np.testing.assert_allclose(ko_np, zo_np, atol=atol, rtol=rtol)
+            assert_allclose_keras_zero(ko, zo, rtol=rtol, atol=atol)
     else:
-        keras_out_np = keras_out.numpy() if hasattr(keras_out, "numpy") else np.array(keras_out)
-        zero_out_np = zero_out.numpy() if hasattr(zero_out, "numpy") else np.array(zero_out)
-        np.testing.assert_allclose(keras_out_np, zero_out_np, atol=atol, rtol=rtol)
+        assert_allclose_keras_zero(keras_out, zero_out, rtol=rtol, atol=atol)
 
 
 def test_simplernn() -> None:
@@ -88,11 +113,12 @@ def test_stacked_rnn_parity() -> None:
     zero_layer = layers.RNN(layers.StackedRNNCells([layers.SimpleRNNCell(10), layers.LSTMCell(10)]))
 
     keras_out = keras_layer(x)
-    zero_layer(x)
+    x_t = as_eager_tensor(x)
+    zero_layer(x_t)
     zero_layer.set_weights(keras_layer.get_weights())
-    zero_out = zero_layer(x)
+    zero_out = zero_layer(x_t)
 
-    np.testing.assert_allclose(np.array(keras_out), np.array(zero_out), atol=0.5, rtol=0.5)
+    assert_allclose_keras_zero(keras_out, zero_out, rtol=0.5, atol=0.5)
 
 
 def test_simplernn_stateful_parity() -> None:
@@ -103,7 +129,7 @@ def test_simplernn_stateful_parity() -> None:
 
     zero_layer = layers.SimpleRNN(units=10, stateful=True)
     kw = keras_layer.get_weights()
-    zero_layer.build(x.shape)
+    zero_layer.build(parse_shape(x.shape))
     zero_layer.set_weights(kw)
     zero_layer.reset_states()
     keras_layer.reset_states()
@@ -111,9 +137,8 @@ def test_simplernn_stateful_parity() -> None:
     _ = keras_layer(x)
     keras_out2 = keras_layer(x)
 
-    _ = zero_layer(x)
-    zero_out2 = zero_layer(x)
+    x_t = as_eager_tensor(x)
+    _ = zero_layer(x_t)
+    zero_out2 = zero_layer(x_t)
 
-    keras_out_np2 = keras_out2.numpy() if hasattr(keras_out2, "numpy") else np.array(keras_out2)
-    zero_out_np2 = zero_out2.numpy() if hasattr(zero_out2, "numpy") else np.array(zero_out2)
-    np.testing.assert_allclose(keras_out_np2, zero_out_np2, atol=0.5, rtol=0.5)
+    assert_allclose_keras_zero(keras_out2, zero_out2, rtol=0.5, atol=0.5)

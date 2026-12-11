@@ -1,31 +1,35 @@
 """MobileNetV2 architecture for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
-
+from collections.abc import Sequence
 import warnings
 
-from zero_keras import backend
-
-from zero_keras import layers
+from zero_keras import backend, layers
 from zero_keras.applications import imagenet_utils
 from zero_keras.models import Functional
+from zero_keras.types import (
+    ActivationSpec,
+    ShapeCarrierProtocol,
+    TensorLike,
+    parse_int_shape,
+    parse_shape,
+)
 from zero_keras.utils import file_utils, generic_utils, operation_utils
 
 BASE_WEIGHT_PATH = "https://storage.googleapis.com/tensorflow/keras-applications/mobilenet_v2/"
 
 
 def MobileNetV2(
-    input_shape: ShapeTuple | TensorLike | None = None,
-    alpha: TensorLike = 1.0,
+    input_shape: Sequence[int | None] | None = None,
+    alpha: float = 1.0,
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classes: int = 1000,
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = None,
-) -> TensorLike:
+) -> Functional:
     """Instantiates the MobileNetV2 architecture.
 
     MobileNetV2 is very similar to the original MobileNet,
@@ -122,29 +126,34 @@ def MobileNetV2(
 
     # Determine proper input shape and default size.
     # If both input_shape and input_tensor are used, they should match
+    it_shape = (
+        parse_shape(input_tensor.shape)
+        if isinstance(input_tensor, ShapeCarrierProtocol)
+        else (None, None, None, None)
+    )
     if input_shape is not None and input_tensor is not None:
         is_input_t_tensor = backend.is_keras_tensor(input_tensor)
         if is_input_t_tensor:
             if backend.image_data_format() == "channels_first":
-                if input_tensor.shape[1] != input_shape[1]:
+                if it_shape[1] != input_shape[1]:
                     raise ValueError(
                         "input_shape[1] must equal shape(input_tensor)[1] "
                         "when `image_data_format` is `channels_first`; "
                         "Received `input_tensor.shape="
-                        f"{input_tensor.shape}`"
+                        f"{it_shape}`"
                         f", `input_shape={input_shape}`"
                     )
             else:
-                if input_tensor.shape[2] != input_shape[1]:
+                if it_shape[2] != input_shape[1]:
                     raise ValueError(
                         "input_tensor.shape[2] must equal input_shape[1]; "
                         "Received `input_tensor.shape="
-                        f"{input_tensor.shape}`, "
+                        f"{it_shape}`, "
                         f"`input_shape={input_shape}`"
                     )
         else:
             raise ValueError(
-                f"input_tensor is not a Keras tensor; Received `input_tensor={input_tensor}`"
+                f"input_tensor is not a Keras tensor; Received `input_tensor={input_tensor!r}`"
             )
 
     # If input_shape is None, infer shape from input_tensor.
@@ -153,13 +162,13 @@ def MobileNetV2(
             default_size = 224
         else:
             if backend.image_data_format() == "channels_first":
-                rows = input_tensor.shape[2]
-                cols = input_tensor.shape[3]
+                rows = it_shape[2]
+                cols = it_shape[3]
             else:
-                rows = input_tensor.shape[1]
-                cols = input_tensor.shape[2]
+                rows = it_shape[1]
+                cols = it_shape[2]
 
-            if rows == cols and rows in [96, 128, 160, 192, 224]:
+            if rows == cols and rows is not None and rows in [96, 128, 160, 192, 224]:
                 default_size = rows
             else:
                 default_size = 224
@@ -177,7 +186,7 @@ def MobileNetV2(
             rows = input_shape[0]
             cols = input_shape[1]
 
-        if rows == cols and rows in [96, 128, 160, 192, 224]:
+        if rows == cols and rows is not None and rows in [96, 128, 160, 192, 224]:
             default_size = rows
         else:
             default_size = 224
@@ -217,6 +226,7 @@ def MobileNetV2(
                 stacklevel=2,
             )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -292,6 +302,7 @@ def MobileNetV2(
 
     # Ensure that the model takes into account any potential predecessors of
     # `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -342,7 +353,11 @@ def _inverted_res_block(
     """
     channel_axis = 1 if backend.image_data_format() == "channels_first" else -1
 
-    in_channels = inputs.shape[channel_axis]
+    in_channels = (
+        parse_int_shape(inputs.shape)[channel_axis]
+        if isinstance(inputs, ShapeCarrierProtocol)
+        else 1
+    )
     pointwise_conv_filters = int(filters * alpha)
     # Ensure the number of filters on the last 1x1 convolution is divisible by
     # 8.
@@ -444,7 +459,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return imagenet_utils.preprocess_input(x, data_format=data_format, mode="tf")
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for MobileNetV2.
 
     Args:

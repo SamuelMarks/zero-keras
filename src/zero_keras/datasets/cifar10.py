@@ -6,7 +6,7 @@ import os
 import pickle
 
 from zero_keras import ops
-from zero_keras.types import TensorLike
+from zero_keras.types import TensorLike, parse_int_shape
 from zero_keras.utils.generic_utils import get_file
 
 
@@ -67,8 +67,8 @@ def load_data() -> tuple[tuple[TensorLike, TensorLike], tuple[TensorLike, Tensor
     fpath = os.path.join(path, "test_batch")
     x_test, y_test = load_batch(fpath)
 
-    y_train = ops.reshape(y_train, (ops.shape(y_train)[0], 1))
-    y_test = ops.reshape(y_test, (ops.shape(y_test)[0], 1))
+    y_train = ops.reshape(y_train, (parse_int_shape(ops.shape(y_train))[0], 1))
+    y_test = ops.reshape(y_test, (parse_int_shape(ops.shape(y_test))[0], 1))
 
     x_train = ops.moveaxis(x_train, (0, 1, 2, 3), (0, 3, 1, 2))
     x_test = ops.moveaxis(x_test, (0, 1, 2, 3), (0, 3, 1, 2))

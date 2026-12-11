@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from typing import TypeVar
+
 from zero_keras import config as zk_config, ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.types import AxisSpec, ConfigDict, ConfigValue, TensorLike
+from zero_keras.types import AxisSpec, ConfigDict, ConfigValue, EvaluatedTensor, TensorLike
+
+_ConstraintSelfT = TypeVar("_ConstraintSelfT", bound="Constraint")
+_MaxNormSelfT = TypeVar("_MaxNormSelfT", bound="MaxNorm")
+_UnitNormSelfT = TypeVar("_UnitNormSelfT", bound="UnitNorm")
+_MinMaxNormSelfT = TypeVar("_MinMaxNormSelfT", bound="MinMaxNorm")
 
 
 class Constraint:
@@ -13,15 +20,16 @@ class Constraint:
     _registry_name: str = "Constraint"
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> Constraint:
+    def from_config(cls: type[_ConstraintSelfT], config: ConfigDict) -> _ConstraintSelfT:
         """Instantiate a constraint from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            Constraint: Reconstructed constraint instance.
+            _ConstraintSelfT: Reconstructed constraint instance.
         """
+        _ = config
         return cls()
 
     def get_config(self) -> ConfigDict:
@@ -59,14 +67,14 @@ class MaxNorm(Constraint):
         self.max_value = float(max_value)
         self.axis: AxisSpec = axis
 
-    def __call__(self, w: TensorLike) -> TensorLike:
+    def __call__(self, w: TensorLike) -> EvaluatedTensor:
         """Constrain weight norms along ``self.axis`` to at most ``self.max_value``.
 
         Args:
             w: Input weight tensor.
 
         Returns:
-            TensorLike: Projected weight tensor.
+            EvaluatedTensor: Projected weight tensor.
         """
         t = _to_tensor(w)
         norms = ops.sqrt(ops.sum(ops.square(t), axis=self.axis, keepdims=True))
@@ -91,14 +99,14 @@ class MaxNorm(Constraint):
         return {"max_value": self.max_value, "axis": axis_cfg}
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> MaxNorm:
+    def from_config(cls: type[_MaxNormSelfT], config: ConfigDict) -> _MaxNormSelfT:
         """Instantiate a MaxNorm constraint from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            MaxNorm: Reconstructed MaxNorm instance.
+            _MaxNormSelfT: Reconstructed MaxNorm instance.
         """
         max_val_raw = config.get("max_value", 2.0)
         max_val = float(max_val_raw) if isinstance(max_val_raw, (int, float)) else 2.0
@@ -118,14 +126,14 @@ class NonNeg(Constraint):
 
     _registry_name: str = "NonNeg"
 
-    def __call__(self, w: TensorLike) -> TensorLike:
+    def __call__(self, w: TensorLike) -> EvaluatedTensor:
         """Clamp negative weights in ``w`` to zero.
 
         Args:
             w: Input weight tensor.
 
         Returns:
-            TensorLike: Non-negative weight tensor.
+            EvaluatedTensor: Non-negative weight tensor.
         """
         t = _to_tensor(w)
         return _wrap(ops.maximum(t, 0.0))
@@ -144,14 +152,14 @@ class UnitNorm(Constraint):
         """
         self.axis: AxisSpec = axis
 
-    def __call__(self, w: TensorLike) -> TensorLike:
+    def __call__(self, w: TensorLike) -> EvaluatedTensor:
         """Normalize ``w`` along ``self.axis`` to unit L2 norm.
 
         Args:
             w: Input weight tensor.
 
         Returns:
-            TensorLike: Unit-norm projected weight tensor.
+            EvaluatedTensor: Unit-norm projected weight tensor.
         """
         t = _to_tensor(w)
         norms = ops.sqrt(ops.sum(ops.square(t), axis=self.axis, keepdims=True))
@@ -171,14 +179,14 @@ class UnitNorm(Constraint):
         return {"axis": axis_cfg}
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> UnitNorm:
+    def from_config(cls: type[_UnitNormSelfT], config: ConfigDict) -> _UnitNormSelfT:
         """Instantiate a UnitNorm constraint from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            UnitNorm: Reconstructed UnitNorm instance.
+            _UnitNormSelfT: Reconstructed UnitNorm instance.
         """
         axis_raw = config.get("axis", 0)
         axis_val: AxisSpec
@@ -216,14 +224,14 @@ class MinMaxNorm(Constraint):
         self.rate = float(rate)
         self.axis: AxisSpec = axis
 
-    def __call__(self, w: TensorLike) -> TensorLike:
+    def __call__(self, w: TensorLike) -> EvaluatedTensor:
         """Constrain weight norms between ``self.min_value`` and ``self.max_value``.
 
         Args:
             w: Input weight tensor.
 
         Returns:
-            TensorLike: Constrained weight tensor.
+            EvaluatedTensor: Constrained weight tensor.
         """
         t = _to_tensor(w)
         norms = ops.sqrt(ops.sum(ops.square(t), axis=self.axis, keepdims=True))
@@ -257,14 +265,14 @@ class MinMaxNorm(Constraint):
         }
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> MinMaxNorm:
+    def from_config(cls: type[_MinMaxNormSelfT], config: ConfigDict) -> _MinMaxNormSelfT:
         """Instantiate a MinMaxNorm constraint from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            MinMaxNorm: Reconstructed MinMaxNorm instance.
+            _MinMaxNormSelfT: Reconstructed MinMaxNorm instance.
         """
         min_raw = config.get("min_value", 0.0)
         max_raw = config.get("max_value", 1.0)

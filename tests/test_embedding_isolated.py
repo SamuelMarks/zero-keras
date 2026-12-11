@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zero_keras import layers, random
+from zero_keras import layers, ops, random
 
 
 def test_embedding_isolated() -> None:
@@ -10,7 +10,7 @@ def test_embedding_isolated() -> None:
     layer = layers.Embedding(input_dim=10, output_dim=4)
     x = random.randint((2, 5), 0, 10)
     out = layer(x)
-    assert out.shape == (2, 5, 4)
+    assert ops.shape(out) == (2, 5, 4)
 
 
 def test_embedding_built_twice() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from zero_keras import layers, random
+from zero_keras.ops.core import as_eager_tensor
 
 
 def test_normalization() -> None:
@@ -41,10 +42,10 @@ def test_mel_spectrogram() -> None:
 
 def test_flax_layer() -> None:
     """Verify FlaxLayer invokes its callable module with inputs."""
-    layer = layers.FlaxLayer(module=lambda inputs: inputs, variables={})
+    layer = layers.FlaxLayer(module=lambda inputs: inputs, variables=())
     x = random.uniform((2, 10), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 10)
+    assert as_eager_tensor(out).shape == (2, 10)
 
 
 def test_pipeline() -> None:

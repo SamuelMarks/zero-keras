@@ -6,7 +6,8 @@ import math
 
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.types import ConfigValue, TensorLike
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import ConfigValue, TensorLike, parse_int_shape
 from zero_keras.utils import bounding_boxes as bbox_utils
 
 
@@ -50,8 +51,9 @@ def draw_bounding_boxes(
     _ = name
     if isinstance(images, (int, float)):
         return images
-    img_t = ops.cast(_to_tensor(images), "float32")
-    if len(img_t.shape) < 3:
+    img_t = as_eager_tensor(ops.cast(_to_tensor(images), "float32"))
+    img_shape = parse_int_shape(img_t.shape)
+    if len(img_shape) < 3:
         return _wrap(ops.copy(img_t))
 
     raw_boxes: TensorLike
@@ -62,14 +64,15 @@ def draw_bounding_boxes(
     if isinstance(raw_boxes, (int, float)):
         return _wrap(ops.copy(img_t))
 
-    is_3d = len(img_t.shape) == 3
-    batch_t = ops.expand_dims(img_t, axis=0) if is_3d else ops.copy(img_t)
-    b_size = int(batch_t.shape[0])
-    h = int(batch_t.shape[1])
-    w = int(batch_t.shape[2])
-    c = int(batch_t.shape[3])
+    is_3d = len(img_shape) == 3
+    batch_t = as_eager_tensor(ops.expand_dims(img_t, axis=0) if is_3d else ops.copy(img_t))
+    batch_shape = parse_int_shape(batch_t.shape)
+    b_size = batch_shape[0]
+    h = batch_shape[1]
+    w = batch_shape[2]
+    c = batch_shape[3]
 
-    boxes_xyxy = _to_tensor(
+    boxes_xyxy = as_eager_tensor(
         bbox_utils.convert_format(
             raw_boxes,
             source=bounding_box_format,
@@ -78,8 +81,8 @@ def draw_bounding_boxes(
             width=w,
         )
     )
-    if len(boxes_xyxy.shape) == 2:
-        boxes_xyxy = ops.expand_dims(boxes_xyxy, axis=0)
+    if len(parse_int_shape(boxes_xyxy.shape)) == 2:
+        boxes_xyxy = as_eager_tensor(ops.expand_dims(boxes_xyxy, axis=0))
 
     rgb = _resolve_rgb(color)
     color_pixel = ops.convert_to_tensor([rgb[i % 3] for i in range(c)], dtype="float32")
@@ -88,18 +91,19 @@ def draw_bounding_boxes(
     ys = ops.reshape(ops.arange(h, dtype="int32"), (h, 1, 1))
     xs = ops.reshape(ops.arange(w, dtype="int32"), (1, w, 1))
 
-    n_boxes = int(boxes_xyxy.shape[1])
-    box_batches = min(b_size, int(boxes_xyxy.shape[0]))
-    out_batches = []
+    boxes_shape = parse_int_shape(boxes_xyxy.shape)
+    n_boxes = boxes_shape[1]
+    box_batches = min(b_size, boxes_shape[0])
+    out_batches: list[TensorLike] = []
     for b_idx in range(b_size):
-        cur_img = batch_t[b_idx]
+        cur_img: TensorLike = batch_t[b_idx]
         if b_idx < box_batches:
             for k in range(n_boxes):
-                box_k = ops.convert_to_numpy(boxes_xyxy[b_idx, k])
-                x1 = max(0, min(w - 1, int(round(float(box_k[0])))))
-                y1 = max(0, min(h - 1, int(round(float(box_k[1])))))
-                x2 = max(x1, min(w - 1, int(round(float(box_k[2])))))
-                y2 = max(y1, min(h - 1, int(round(float(box_k[3])))))
+                box_k = as_eager_tensor(boxes_xyxy[b_idx, k])
+                x1 = max(0, min(w - 1, int(round(float(as_eager_tensor(box_k[0]))))))
+                y1 = max(0, min(h - 1, int(round(float(as_eager_tensor(box_k[1]))))))
+                x2 = max(x1, min(w - 1, int(round(float(as_eager_tensor(box_k[2]))))))
+                y2 = max(y1, min(h - 1, int(round(float(as_eager_tensor(box_k[3]))))))
                 in_x = ops.logical_and(ops.greater_equal(xs, x1), ops.less_equal(xs, x2))
                 in_y = ops.logical_and(ops.greater_equal(ys, y1), ops.less_equal(ys, y2))
                 on_h_edge = ops.logical_and(
@@ -144,10 +148,10 @@ def draw_segmentation_masks(
     _ = num_classes, name
     if isinstance(images, (int, float)):
         return images
-    img_t = ops.cast(_to_tensor(images), "float32")
-    mask_t = ops.cast(_to_tensor(masks), "float32")
-    if len(mask_t.shape) < len(img_t.shape):
-        mask_t = ops.expand_dims(mask_t, axis=-1)
+    img_t = as_eager_tensor(ops.cast(_to_tensor(images), "float32"))
+    mask_t = as_eager_tensor(ops.cast(_to_tensor(masks), "float32"))
+    if len(parse_int_shape(mask_t.shape)) < len(parse_int_shape(img_t.shape)):
+        mask_t = as_eager_tensor(ops.expand_dims(mask_t, axis=-1))
 
     rgb = _resolve_rgb(color)
     overlay_val = rgb[0] if color is not None else 255.0
@@ -176,16 +180,17 @@ def _tile_gallery(
     """
     if isinstance(images, (int, float)):
         return images
-    t = ops.cast(_to_tensor(images), "float32")
-    if len(t.shape) != 4:
+    t = as_eager_tensor(ops.cast(_to_tensor(images), "float32"))
+    t_shape = parse_int_shape(t.shape)
+    if len(t_shape) != 4:
         return _wrap(t)
-    b, h, w, c = int(t.shape[0]), int(t.shape[1]), int(t.shape[2]), int(t.shape[3])
+    b, h, w, c = t_shape[0], t_shape[1], t_shape[2], t_shape[3]
     grid_rows = rows if rows is not None else max(1, int(math.ceil(math.sqrt(b))))
     grid_cols = cols if cols is not None else max(1, int(math.ceil(b / grid_rows)))
 
-    row_tensors = []
+    row_tensors: list[TensorLike] = []
     for r in range(grid_rows):
-        col_tensors = []
+        col_tensors: list[TensorLike] = []
         for col in range(grid_cols):
             idx = r * grid_cols + col
             if idx < b:

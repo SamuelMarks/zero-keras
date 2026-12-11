@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from .conftest import to_flat_floats
+
 
 def test_optimizers() -> None:
     """Verify SGD and Adam optimizer steps update trainable Variable instances."""
     import ml_switcheroo_compiler.core.dtype as dtypes
-    from ml_switcheroo_compiler.ops.creation.frontend import ones
+    from ml_switcheroo_compiler.ops.creation.api_basic import ones
 
     from zero_keras import optimizers
     from zero_keras.core_layers import Variable
@@ -256,8 +258,8 @@ def test_opt_assign_coverage() -> None:
         opt = opt_cls(learning_rate=0.1)
         opt.build([var])
         opt.apply_gradients(zip([grad], [var]))
-        updated = var.numpy()
-        assert float(updated[0]) < 1.0 or float(updated[1]) < 2.0
+        updated = to_flat_floats(var.numpy())
+        assert updated[0] < 1.0 or updated[1] < 2.0
 
 
 def test_muon_edge_cases() -> None:
@@ -295,7 +297,7 @@ def test_schedules_config() -> None:
     for s in scheds:
         cfg = s.get_config()
         json.dumps(cfg)
-        s_cls = s.__class__
+        s_cls = type(s)
         s_cls.from_config(cfg)
 
 

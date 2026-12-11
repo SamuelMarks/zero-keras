@@ -1,8 +1,9 @@
 """Module `test_dataset_utils` for zero_keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+
 import os
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -60,13 +61,13 @@ def test_img_to_array() -> None:
     assert res3.shape == (32, 32, 1)
 
 
-def test_load_img(tmpdir: TensorLike) -> None:
+def test_load_img(tmp_path: Path) -> None:
     """Test ``load_img`` behavior and edge cases in ``test_dataset_utils``.
 
     Args:
-        tmpdir: Temporary directory path fixture.
+        tmp_path: Temporary directory path fixture.
     """
-    path = str(tmpdir.join("test_img.jpg"))
+    path = str(tmp_path / "test_img.jpg")
 
     dataset_utils.save_img(path, ops.zeros((256, 256, 3)))
 
@@ -88,11 +89,11 @@ def test_load_img(tmpdir: TensorLike) -> None:
     assert loaded_rs.size == (32, 32)
 
 
-def test_generic_image(tmpdir: TensorLike) -> None:
+def test_generic_image(tmp_path: Path) -> None:
     """Test ``generic_image`` behavior and edge cases in ``test_dataset_utils``.
 
     Args:
-        tmpdir: Temporary directory path fixture.
+        tmp_path: Temporary directory path fixture.
     """
     arr = ops.zeros((32, 32, 3))
     img = dataset_utils.GenericImage(arr, mode="RGB")
@@ -104,7 +105,7 @@ def test_generic_image(tmpdir: TensorLike) -> None:
         img3 = img.resize((16, 16))
         assert img3.size == (16, 16)
 
-    path = str(tmpdir.join("test_save.jpg"))
+    path = str(tmp_path / "test_save.jpg")
     img.save(path)
     assert os.path.exists(path)
 
@@ -112,13 +113,13 @@ def test_generic_image(tmpdir: TensorLike) -> None:
     assert img_empty.size == (0, 0)
 
 
-def test_save_img(tmpdir: TensorLike) -> None:
+def test_save_img(tmp_path: Path) -> None:
     """Test ``save_img`` behavior and edge cases in ``test_dataset_utils``.
 
     Args:
-        tmpdir: Temporary directory path fixture.
+        tmp_path: Temporary directory path fixture.
     """
-    path = str(tmpdir.join("test_save2.jpg"))
+    path = str(tmp_path / "test_save2.jpg")
     arr = ops.zeros((32, 32, 3))
     dataset_utils.save_img(path, arr, file_format="jpeg")
     assert os.path.exists(path)

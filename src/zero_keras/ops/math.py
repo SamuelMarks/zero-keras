@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 import builtins
 
 import ml_switcheroo_compiler.ops as msc_ops
@@ -14,12 +12,14 @@ from ml_switcheroo_compiler.ops.info_and_histograms import (
 from zero_keras.types import (
     ConfigValue,
     DTypeLike,
+    EvaluatedTensor,
     TensorLike,
+    parse_shape,
 )
-from zero_keras.ops.core import _dispatch_op, convert_to_tensor
+from zero_keras.ops.core import _dispatch_tensor_op, convert_to_tensor
 
 
-def abs(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def abs(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Shorthand for `keras.ops.absolute`.
 
     Args:
@@ -28,12 +28,12 @@ def abs(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``abs``.
+        EvaluatedTensor: Result tensor of ``abs``.
     """
-    return _dispatch_op("abs", msc_ops.abs, (x, *args), kwargs)
+    return _dispatch_tensor_op("abs", msc_ops.abs, (x, *args), kwargs)
 
 
-def absolute(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def absolute(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute the absolute value element-wise.
 
     Args:
@@ -42,9 +42,9 @@ def absolute(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorL
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``absolute``.
+        EvaluatedTensor: Result tensor of ``absolute``.
     """
-    return _dispatch_op("absolute", msc_ops.abs, (x, *args), kwargs)
+    return _dispatch_tensor_op("absolute", msc_ops.abs, (x, *args), kwargs)
 
 
 def add(
@@ -52,7 +52,7 @@ def add(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Add arguments element-wise.
 
     Args:
@@ -62,12 +62,12 @@ def add(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("add", msc_ops.add, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op("add", msc_ops.add, (x1, *args), kwargs, (("x2", x2, None, True),))
 
 
-def arccos(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def arccos(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Trigonometric inverse cosine, element-wise.
 
     Args:
@@ -76,12 +76,12 @@ def arccos(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``arccos``.
+        EvaluatedTensor: Result tensor of ``arccos``.
     """
-    return _dispatch_op("arccos", msc_ops.acos, (x, *args), kwargs)
+    return _dispatch_tensor_op("arccos", msc_ops.acos, (x, *args), kwargs)
 
 
-def arccosh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def arccosh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Inverse hyperbolic cosine, element-wise.
 
     Args:
@@ -90,12 +90,12 @@ def arccosh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``arccosh``.
+        EvaluatedTensor: Result tensor of ``arccosh``.
     """
-    return _dispatch_op("arccosh", msc_ops.acosh, (x, *args), kwargs)
+    return _dispatch_tensor_op("arccosh", msc_ops.acosh, (x, *args), kwargs)
 
 
-def arcsin(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def arcsin(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Inverse sine, element-wise.
 
     Args:
@@ -104,12 +104,12 @@ def arcsin(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``arcsin``.
+        EvaluatedTensor: Result tensor of ``arcsin``.
     """
-    return _dispatch_op("arcsin", msc_ops.asin, (x, *args), kwargs)
+    return _dispatch_tensor_op("arcsin", msc_ops.asin, (x, *args), kwargs)
 
 
-def arcsinh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def arcsinh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Inverse hyperbolic sine, element-wise.
 
     Args:
@@ -118,12 +118,12 @@ def arcsinh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``arcsinh``.
+        EvaluatedTensor: Result tensor of ``arcsinh``.
     """
-    return _dispatch_op("arcsinh", msc_ops.asinh, (x, *args), kwargs)
+    return _dispatch_tensor_op("arcsinh", msc_ops.asinh, (x, *args), kwargs)
 
 
-def arctan(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def arctan(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Trigonometric inverse tangent, element-wise.
 
     Args:
@@ -132,9 +132,9 @@ def arctan(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``arctan``.
+        EvaluatedTensor: Result tensor of ``arctan``.
     """
-    return _dispatch_op("arctan", msc_ops.atan, (x, *args), kwargs)
+    return _dispatch_tensor_op("arctan", msc_ops.atan, (x, *args), kwargs)
 
 
 def arctan2(
@@ -142,7 +142,7 @@ def arctan2(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Element-wise arc tangent of `x1/x2` choosing the quadrant correctly.
 
     Args:
@@ -152,12 +152,14 @@ def arctan2(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("arctan2", msc_ops.atan2, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op(
+        "arctan2", msc_ops.atan2, (x1, *args), kwargs, (("x2", x2, None, True),)
+    )
 
 
-def arctanh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def arctanh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Inverse hyperbolic tangent, element-wise.
 
     Args:
@@ -166,12 +168,12 @@ def arctanh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``arctanh``.
+        EvaluatedTensor: Result tensor of ``arctanh``.
     """
-    return _dispatch_op("arctanh", msc_ops.atanh, (x, *args), kwargs)
+    return _dispatch_tensor_op("arctanh", msc_ops.atanh, (x, *args), kwargs)
 
 
-def cbrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def cbrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes the cube root of the input tensor, element-wise.
 
     Args:
@@ -180,12 +182,12 @@ def cbrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``cbrt``.
+        EvaluatedTensor: Result tensor of ``cbrt``.
     """
-    return _dispatch_op("cbrt", msc_ops.cbrt, (x, *args), kwargs)
+    return _dispatch_tensor_op("cbrt", msc_ops.cbrt, (x, *args), kwargs)
 
 
-def cdist(x: TensorLike, y: TensorLike) -> TensorLike:
+def cdist(x: TensorLike, y: TensorLike) -> EvaluatedTensor:
     """Compute pairwise Euclidean distance between two sets of vectors ``x`` and ``y``.
 
     Args:
@@ -193,7 +195,7 @@ def cdist(x: TensorLike, y: TensorLike) -> TensorLike:
         y: Second set of vectors of shape ``(..., N, D)``.
 
     Returns:
-        TensorLike: Pairwise Euclidean distance tensor of shape ``(..., M, N)``.
+        EvaluatedTensor: Pairwise Euclidean distance tensor of shape ``(..., M, N)``.
     """
     from zero_keras.ops.numpy import expand_dims
 
@@ -201,7 +203,7 @@ def cdist(x: TensorLike, y: TensorLike) -> TensorLike:
     return sqrt(sum(square(diff_xy), axis=-1))
 
 
-def ceil(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def ceil(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the ceiling of the input, element-wise.
 
     Args:
@@ -210,12 +212,12 @@ def ceil(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``ceil``.
+        EvaluatedTensor: Result tensor of ``ceil``.
     """
-    return _dispatch_op("ceil", msc_ops.ceil, (x, *args), kwargs)
+    return _dispatch_tensor_op("ceil", msc_ops.ceil, (x, *args), kwargs)
 
 
-def cos(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def cos(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Cosine, element-wise.
 
     Args:
@@ -224,12 +226,12 @@ def cos(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``cos``.
+        EvaluatedTensor: Result tensor of ``cos``.
     """
-    return _dispatch_op("cos", msc_ops.cos, (x, *args), kwargs)
+    return _dispatch_tensor_op("cos", msc_ops.cos, (x, *args), kwargs)
 
 
-def cosh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def cosh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Hyperbolic cosine, element-wise.
 
     Args:
@@ -238,18 +240,18 @@ def cosh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``cosh``.
+        EvaluatedTensor: Result tensor of ``cosh``.
     """
-    return _dispatch_op("cosh", msc_ops.cosh, (x, *args), kwargs)
+    return _dispatch_tensor_op("cosh", msc_ops.cosh, (x, *args), kwargs)
 
 
 def cumprod(
     x: TensorLike,
     axis: TensorLike | None = None,
-    dtype: TensorLike | None = None,
+    dtype: DTypeLike | TensorLike = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Return the cumulative product of elements along a given axis.
 
     Args:
@@ -260,9 +262,9 @@ def cumprod(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "cumprod",
         msc_ops.cumprod,
         (x, *args),
@@ -274,10 +276,10 @@ def cumprod(
 def cumsum(
     x: TensorLike,
     axis: TensorLike | None = None,
-    dtype: TensorLike | None = None,
+    dtype: DTypeLike | TensorLike = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Returns the cumulative sum of elements along a given axis.
 
     Args:
@@ -288,9 +290,9 @@ def cumsum(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "cumsum",
         msc_ops.cumsum,
         (x, *args),
@@ -299,7 +301,7 @@ def cumsum(
     )
 
 
-def deg2rad(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def deg2rad(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Convert angles from degrees to radians.
 
     Args:
@@ -308,9 +310,9 @@ def deg2rad(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``deg2rad``.
+        EvaluatedTensor: Result tensor of ``deg2rad``.
     """
-    return _dispatch_op("deg2rad", msc_ops.deg2rad, (x, *args), kwargs)
+    return _dispatch_tensor_op("deg2rad", msc_ops.deg2rad, (x, *args), kwargs)
 
 
 def divide(
@@ -318,7 +320,7 @@ def divide(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Divide arguments element-wise.
 
     Args:
@@ -328,9 +330,11 @@ def divide(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("divide", msc_ops.divide, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op(
+        "divide", msc_ops.divide, (x1, *args), kwargs, (("x2", x2, None, True),)
+    )
 
 
 def divide_no_nan(
@@ -338,7 +342,7 @@ def divide_no_nan(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Safe element-wise division which returns 0 where the denominator is 0.
 
     Args:
@@ -348,14 +352,14 @@ def divide_no_nan(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "divide_no_nan", msc_ops.divide_no_nan, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
 
-def erf(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def erf(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes the error function of `x`, element-wise.
 
     Args:
@@ -364,12 +368,12 @@ def erf(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``erf``.
+        EvaluatedTensor: Result tensor of ``erf``.
     """
-    return _dispatch_op("erf", msc_ops.erf, (x, *args), kwargs)
+    return _dispatch_tensor_op("erf", msc_ops.erf, (x, *args), kwargs)
 
 
-def erfc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def erfc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes the complementary error function of `x`, element-wise.
 
     Args:
@@ -378,12 +382,12 @@ def erfc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``erfc``.
+        EvaluatedTensor: Result tensor of ``erfc``.
     """
-    return _dispatch_op("erfc", msc_ops.erfc, (x, *args), kwargs)
+    return _dispatch_tensor_op("erfc", msc_ops.erfc, (x, *args), kwargs)
 
 
-def erfinv(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def erfinv(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes the inverse error function of `x`, element-wise.
 
     Args:
@@ -392,12 +396,12 @@ def erfinv(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``erfinv``.
+        EvaluatedTensor: Result tensor of ``erfinv``.
     """
-    return _dispatch_op("erfinv", msc_ops.erfinv, (x, *args), kwargs)
+    return _dispatch_tensor_op("erfinv", msc_ops.erfinv, (x, *args), kwargs)
 
 
-def exp(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def exp(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Calculate the exponential of all elements in the input tensor.
 
     Args:
@@ -406,12 +410,12 @@ def exp(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``exp``.
+        EvaluatedTensor: Result tensor of ``exp``.
     """
-    return _dispatch_op("exp", msc_ops.exp, (x, *args), kwargs)
+    return _dispatch_tensor_op("exp", msc_ops.exp, (x, *args), kwargs)
 
 
-def exp2(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def exp2(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Calculate the base-2 exponential of all elements in the input tensor.
 
     Args:
@@ -420,12 +424,12 @@ def exp2(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``exp2``.
+        EvaluatedTensor: Result tensor of ``exp2``.
     """
-    return _dispatch_op("exp2", msc_ops.exp2, (x, *args), kwargs)
+    return _dispatch_tensor_op("exp2", msc_ops.exp2, (x, *args), kwargs)
 
 
-def expm1(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def expm1(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Calculate `exp(x) - 1` for all elements in the tensor.
 
     Args:
@@ -434,16 +438,16 @@ def expm1(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``expm1``.
+        EvaluatedTensor: Result tensor of ``expm1``.
     """
-    return _dispatch_op("expm1", msc_ops.expm1, (x, *args), kwargs)
+    return _dispatch_tensor_op("expm1", msc_ops.expm1, (x, *args), kwargs)
 
 
 def extract_sequences(
     x: TensorLike,
     sequence_length: int,
     sequence_stride: int = 1,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Expand the dimension of last axis into sequences of ``sequence_length``.
 
     Args:
@@ -452,12 +456,13 @@ def extract_sequences(
         sequence_stride: Stride between successive windows.
 
     Returns:
-        TensorLike: Tensor of extracted sequences.
+        EvaluatedTensor: Tensor of extracted sequences.
     """
     from zero_keras.ops.numpy import arange, stack, take
 
     t = convert_to_tensor(x)
-    total_len = int(t.shape[-1] or sequence_length)
+    s_t = parse_shape(t.shape)
+    total_len = int(s_t[-1] if len(s_t) > 0 and s_t[-1] is not None else sequence_length)
     slices: list[TensorLike] = []
     for start in range(
         0,
@@ -469,7 +474,7 @@ def extract_sequences(
     return stack(slices, axis=-2)
 
 
-def fabs(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def fabs(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute the absolute values element-wise.
 
     Args:
@@ -478,12 +483,12 @@ def fabs(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``fabs``.
+        EvaluatedTensor: Result tensor of ``fabs``.
     """
-    return _dispatch_op("fabs", msc_ops.abs, (x, *args), kwargs)
+    return _dispatch_tensor_op("fabs", msc_ops.abs, (x, *args), kwargs)
 
 
-def floor(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def floor(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the floor of the input, element-wise.
 
     Args:
@@ -492,9 +497,9 @@ def floor(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``floor``.
+        EvaluatedTensor: Result tensor of ``floor``.
     """
-    return _dispatch_op("floor", msc_ops.floor, (x, *args), kwargs)
+    return _dispatch_tensor_op("floor", msc_ops.floor, (x, *args), kwargs)
 
 
 def floor_divide(
@@ -502,7 +507,7 @@ def floor_divide(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Returns the largest integer smaller or equal to the division of inputs.
 
     Args:
@@ -512,9 +517,9 @@ def floor_divide(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "floor_divide", msc_ops.floor_divide, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
@@ -524,7 +529,7 @@ def fmax(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Element-wise maximum of tensor elements, ignoring NaNs.
 
     Args:
@@ -534,9 +539,9 @@ def fmax(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("fmax", msc_ops.fmax, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op("fmax", msc_ops.fmax, (x1, *args), kwargs, (("x2", x2, None, True),))
 
 
 def fmin(
@@ -544,7 +549,7 @@ def fmin(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Element-wise minimum of tensor elements, ignoring NaNs.
 
     Args:
@@ -554,9 +559,9 @@ def fmin(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("fmin", msc_ops.fmin, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op("fmin", msc_ops.fmin, (x1, *args), kwargs, (("x2", x2, None, True),))
 
 
 def fmod(
@@ -564,7 +569,7 @@ def fmod(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Returns the element-wise remainder of division with truncation.
 
     Args:
@@ -574,9 +579,9 @@ def fmod(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("fmod", msc_ops.fmod, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op("fmod", msc_ops.fmod, (x1, *args), kwargs, (("x2", x2, None, True),))
 
 
 def gcd(
@@ -584,7 +589,7 @@ def gcd(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Greatest common divisor of `x1` and `x2`, element-wise.
 
     Args:
@@ -594,9 +599,9 @@ def gcd(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("gcd", msc_ops.gcd, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op("gcd", msc_ops.gcd, (x1, *args), kwargs, (("x2", x2, None, True),))
 
 
 def heaviside(
@@ -604,7 +609,7 @@ def heaviside(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Heaviside step function.
 
     Args:
@@ -614,9 +619,9 @@ def heaviside(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "heaviside", msc_ops.heaviside, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
@@ -626,7 +631,7 @@ def hypot(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Element-wise hypotenuse of right triangles with legs `x1` and `x2`.
 
     Args:
@@ -636,12 +641,14 @@ def hypot(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("hypot", msc_ops.hypot, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op(
+        "hypot", msc_ops.hypot, (x1, *args), kwargs, (("x2", x2, None, True),)
+    )
 
 
-def i0(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def i0(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Modified Bessel function of the first kind, order 0.
 
     Args:
@@ -650,9 +657,9 @@ def i0(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``i0``.
+        EvaluatedTensor: Result tensor of ``i0``.
     """
-    return _dispatch_op("i0", msc_ops.bessel_i0, (x, *args), kwargs)
+    return _dispatch_tensor_op("i0", msc_ops.bessel_i0, (x, *args), kwargs)
 
 
 def lcm(
@@ -660,7 +667,7 @@ def lcm(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Least common multiple of `x1` and `x2`, element-wise.
 
     Args:
@@ -670,9 +677,9 @@ def lcm(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("lcm", msc_ops.lcm, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op("lcm", msc_ops.lcm, (x1, *args), kwargs, (("x2", x2, None, True),))
 
 
 def ldexp(
@@ -680,7 +687,7 @@ def ldexp(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Multiply `x1` by 2 raised to the power of `x2`, element-wise.
 
     Args:
@@ -690,12 +697,14 @@ def ldexp(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("ldexp", msc_ops.ldexp, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op(
+        "ldexp", msc_ops.ldexp, (x1, *args), kwargs, (("x2", x2, None, True),)
+    )
 
 
-def log(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def log(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Natural logarithm, element-wise.
 
     Args:
@@ -704,12 +713,12 @@ def log(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``log``.
+        EvaluatedTensor: Result tensor of ``log``.
     """
-    return _dispatch_op("log", msc_ops.log, (x, *args), kwargs)
+    return _dispatch_tensor_op("log", msc_ops.log, (x, *args), kwargs)
 
 
-def log10(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def log10(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the base 10 logarithm of the input tensor, element-wise.
 
     Args:
@@ -718,12 +727,12 @@ def log10(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``log10``.
+        EvaluatedTensor: Result tensor of ``log10``.
     """
-    return _dispatch_op("log10", msc_ops.log10, (x, *args), kwargs)
+    return _dispatch_tensor_op("log10", msc_ops.log10, (x, *args), kwargs)
 
 
-def log1p(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def log1p(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Returns the natural logarithm of one plus the `x`, element-wise.
 
     Args:
@@ -732,12 +741,12 @@ def log1p(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``log1p``.
+        EvaluatedTensor: Result tensor of ``log1p``.
     """
-    return _dispatch_op("log1p", msc_ops.log1p, (x, *args), kwargs)
+    return _dispatch_tensor_op("log1p", msc_ops.log1p, (x, *args), kwargs)
 
 
-def log2(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def log2(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Base-2 logarithm of `x`, element-wise.
 
     Args:
@@ -746,9 +755,9 @@ def log2(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``log2``.
+        EvaluatedTensor: Result tensor of ``log2``.
     """
-    return _dispatch_op("log2", msc_ops.log2, (x, *args), kwargs)
+    return _dispatch_tensor_op("log2", msc_ops.log2, (x, *args), kwargs)
 
 
 def logaddexp(
@@ -756,7 +765,7 @@ def logaddexp(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Logarithm of the sum of exponentiations of the inputs.
 
     Args:
@@ -766,9 +775,9 @@ def logaddexp(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "logaddexp", msc_ops.logaddexp, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
@@ -778,7 +787,7 @@ def logaddexp2(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Base-2 logarithm of the sum of exponentiations of the inputs.
 
     Args:
@@ -788,9 +797,9 @@ def logaddexp2(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "logaddexp2", msc_ops.logaddexp2, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
@@ -801,7 +810,7 @@ def logsumexp(
     keepdims: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the logarithm of sum of exponentials of elements in a tensor.
 
     Args:
@@ -812,9 +821,9 @@ def logsumexp(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "logsumexp",
         msc_ops.logsumexp,
         (x, *args),
@@ -830,7 +839,7 @@ def max(
     initial: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Return the maximum of a tensor or maximum along an axis.
 
     Args:
@@ -842,9 +851,9 @@ def max(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "max",
         msc_ops.max,
         (x, *args),
@@ -862,7 +871,7 @@ def maximum(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Element-wise maximum of `x1` and `x2`.
 
     Args:
@@ -872,9 +881,11 @@ def maximum(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("maximum", msc_ops.maximum, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op(
+        "maximum", msc_ops.maximum, (x1, *args), kwargs, (("x2", x2, None, True),)
+    )
 
 
 def mean(
@@ -883,7 +894,7 @@ def mean(
     keepdims: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute the arithmetic mean along the specified axes.
 
     Args:
@@ -894,9 +905,9 @@ def mean(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "mean",
         msc_ops.mean,
         (x, *args),
@@ -912,7 +923,7 @@ def mel_filterbank(
     lower_edge_hertz: float = 125.0,
     upper_edge_hertz: float = 3800.0,
     dtype: DTypeLike = "float32",
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute a linear-to-mel conversion matrix for spectrogram features.
 
     Args:
@@ -924,7 +935,7 @@ def mel_filterbank(
         dtype: Output tensor data type.
 
     Returns:
-        TensorLike: Mel weight matrix of shape ``(num_spectrogram_bins, num_mel_bins)``.
+        EvaluatedTensor: Mel weight matrix of shape ``(num_spectrogram_bins, num_mel_bins)``.
     """
     from zero_keras.ops.numpy import ones
 
@@ -939,7 +950,7 @@ def min(
     initial: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Return the minimum of a tensor or minimum along an axis.
 
     Args:
@@ -951,9 +962,9 @@ def min(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "min",
         msc_ops.min,
         (x, *args),
@@ -971,7 +982,7 @@ def minimum(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Element-wise minimum of `x1` and `x2`.
 
     Args:
@@ -981,9 +992,11 @@ def minimum(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("minimum", msc_ops.minimum, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op(
+        "minimum", msc_ops.minimum, (x1, *args), kwargs, (("x2", x2, None, True),)
+    )
 
 
 def mod(
@@ -991,7 +1004,7 @@ def mod(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Returns the element-wise remainder of division.
 
     Args:
@@ -1001,9 +1014,9 @@ def mod(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("mod", msc_ops.mod, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op("mod", msc_ops.mod, (x1, *args), kwargs, (("x2", x2, None, True),))
 
 
 def multiply(
@@ -1011,7 +1024,7 @@ def multiply(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Multiply arguments element-wise.
 
     Args:
@@ -1021,14 +1034,14 @@ def multiply(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "multiply", msc_ops.multiply, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
 
-def negative(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def negative(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Numerical negative, element-wise.
 
     Args:
@@ -1037,9 +1050,9 @@ def negative(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorL
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``negative``.
+        EvaluatedTensor: Result tensor of ``negative``.
     """
-    return _dispatch_op("negative", msc_ops.negative, (x, *args), kwargs)
+    return _dispatch_tensor_op("negative", msc_ops.negative, (x, *args), kwargs)
 
 
 def nextafter(
@@ -1047,7 +1060,7 @@ def nextafter(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Return the next representable floating-point value after `x1` towards `x2`.
 
     Args:
@@ -1057,9 +1070,9 @@ def nextafter(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "nextafter", msc_ops.nextafter, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
@@ -1069,7 +1082,7 @@ def power(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """First tensor elements raised to powers from second tensor, element-wise.
 
     Args:
@@ -1079,19 +1092,21 @@ def power(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("power", msc_ops.power, (x1, *args), kwargs, (("x2", x2, None, True),))
+    return _dispatch_tensor_op(
+        "power", msc_ops.power, (x1, *args), kwargs, (("x2", x2, None, True),)
+    )
 
 
 def prod(
     x: TensorLike,
     axis: TensorLike | None = None,
     keepdims: bool | TensorLike = False,
-    dtype: TensorLike | None = None,
+    dtype: DTypeLike | TensorLike = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Return the product of tensor elements over a given axis.
 
     Args:
@@ -1103,9 +1118,9 @@ def prod(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "prod",
         msc_ops.prod,
         (x, *args),
@@ -1118,7 +1133,7 @@ def prod(
     )
 
 
-def rad2deg(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def rad2deg(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Convert angles from radians to degrees.
 
     Args:
@@ -1127,12 +1142,12 @@ def rad2deg(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``rad2deg``.
+        EvaluatedTensor: Result tensor of ``rad2deg``.
     """
-    return _dispatch_op("rad2deg", msc_ops.rad2deg, (x, *args), kwargs)
+    return _dispatch_tensor_op("rad2deg", msc_ops.rad2deg, (x, *args), kwargs)
 
 
-def reciprocal(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def reciprocal(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the reciprocal of the argument, element-wise.
 
     Args:
@@ -1141,9 +1156,9 @@ def reciprocal(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tenso
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``reciprocal``.
+        EvaluatedTensor: Result tensor of ``reciprocal``.
     """
-    return _dispatch_op("reciprocal", msc_ops.reciprocal, (x, *args), kwargs)
+    return _dispatch_tensor_op("reciprocal", msc_ops.reciprocal, (x, *args), kwargs)
 
 
 def round(
@@ -1151,7 +1166,7 @@ def round(
     decimals: TensorLike = 0,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Evenly round to the given number of decimals.
 
     Args:
@@ -1161,14 +1176,14 @@ def round(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "round", msc_ops.round, (x, *args), kwargs, (("decimals", decimals, 0, False),)
     )
 
 
-def rsqrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def rsqrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Computes reciprocal of square root of x element-wise.
 
     Args:
@@ -1177,12 +1192,12 @@ def rsqrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``rsqrt``.
+        EvaluatedTensor: Result tensor of ``rsqrt``.
     """
-    return _dispatch_op("rsqrt", msc_ops.rsqrt, (x, *args), kwargs)
+    return _dispatch_tensor_op("rsqrt", msc_ops.rsqrt, (x, *args), kwargs)
 
 
-def scalar_mul(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def scalar_mul(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Multiply a tensor by a scalar factor element-wise.
 
     Args:
@@ -1191,9 +1206,9 @@ def scalar_mul(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tenso
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``scalar_mul``.
+        EvaluatedTensor: Result tensor of ``scalar_mul``.
     """
-    return _dispatch_op("scalar_mul", msc_ops.scalar_mul, (x, *args), kwargs)
+    return _dispatch_tensor_op("scalar_mul", msc_ops.scalar_mul, (x, *args), kwargs)
 
 
 def segment_max(
@@ -1203,7 +1218,7 @@ def segment_max(
     sorted: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the max of segments in a tensor.
 
     Args:
@@ -1215,9 +1230,9 @@ def segment_max(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "segment_max",
         msc_ops.segment_max,
         (data, *args),
@@ -1237,7 +1252,7 @@ def segment_min(
     sorted: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the min of segments in a tensor.
 
     Args:
@@ -1249,9 +1264,9 @@ def segment_min(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "segment_min",
         msc_ops.segment_min,
         (data, *args),
@@ -1271,7 +1286,7 @@ def segment_prod(
     sorted: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the product of segments in a tensor.
 
     Args:
@@ -1283,9 +1298,9 @@ def segment_prod(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "segment_prod",
         msc_ops.segment_prod,
         (data, *args),
@@ -1305,7 +1320,7 @@ def segment_sum(
     sorted: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the sum of segments in a tensor.
 
     Args:
@@ -1317,9 +1332,9 @@ def segment_sum(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "segment_sum",
         msc_ops.segment_sum,
         (data, *args),
@@ -1332,7 +1347,7 @@ def segment_sum(
     )
 
 
-def sign(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sign(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Returns a tensor with the signs of the elements of `x`.
 
     Args:
@@ -1341,12 +1356,12 @@ def sign(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sign``.
+        EvaluatedTensor: Result tensor of ``sign``.
     """
-    return _dispatch_op("sign", msc_ops.sign, (x, *args), kwargs)
+    return _dispatch_tensor_op("sign", msc_ops.sign, (x, *args), kwargs)
 
 
-def signbit(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def signbit(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the sign bit of the elements of `x`.
 
     Args:
@@ -1355,12 +1370,12 @@ def signbit(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLi
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``signbit``.
+        EvaluatedTensor: Result tensor of ``signbit``.
     """
-    return _dispatch_op("signbit", msc_ops.signbit, (x, *args), kwargs)
+    return _dispatch_tensor_op("signbit", msc_ops.signbit, (x, *args), kwargs)
 
 
-def sin(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sin(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Trigonometric sine, element-wise.
 
     Args:
@@ -1369,12 +1384,12 @@ def sin(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sin``.
+        EvaluatedTensor: Result tensor of ``sin``.
     """
-    return _dispatch_op("sin", msc_ops.sin, (x, *args), kwargs)
+    return _dispatch_tensor_op("sin", msc_ops.sin, (x, *args), kwargs)
 
 
-def sinc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sinc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the normalized sinc function.
 
     Args:
@@ -1383,12 +1398,12 @@ def sinc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sinc``.
+        EvaluatedTensor: Result tensor of ``sinc``.
     """
-    return _dispatch_op("sinc", msc_ops.sinc, (x, *args), kwargs)
+    return _dispatch_tensor_op("sinc", msc_ops.sinc, (x, *args), kwargs)
 
 
-def sinh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sinh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Hyperbolic sine, element-wise.
 
     Args:
@@ -1397,12 +1412,12 @@ def sinh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sinh``.
+        EvaluatedTensor: Result tensor of ``sinh``.
     """
-    return _dispatch_op("sinh", msc_ops.sinh, (x, *args), kwargs)
+    return _dispatch_tensor_op("sinh", msc_ops.sinh, (x, *args), kwargs)
 
 
-def sqrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def sqrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the non-negative square root of a tensor, element-wise.
 
     Args:
@@ -1411,12 +1426,12 @@ def sqrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``sqrt``.
+        EvaluatedTensor: Result tensor of ``sqrt``.
     """
-    return _dispatch_op("sqrt", msc_ops.sqrt, (x, *args), kwargs)
+    return _dispatch_tensor_op("sqrt", msc_ops.sqrt, (x, *args), kwargs)
 
 
-def square(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def square(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the element-wise square of the input.
 
     Args:
@@ -1425,9 +1440,9 @@ def square(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLik
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``square``.
+        EvaluatedTensor: Result tensor of ``square``.
     """
-    return _dispatch_op("square", msc_ops.square, (x, *args), kwargs)
+    return _dispatch_tensor_op("square", msc_ops.square, (x, *args), kwargs)
 
 
 def std(
@@ -1436,7 +1451,7 @@ def std(
     keepdims: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute the standard deviation along the specified axis.
 
     Args:
@@ -1447,9 +1462,9 @@ def std(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "std",
         msc_ops.std,
         (x, *args),
@@ -1463,7 +1478,7 @@ def subtract(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Subtract arguments element-wise.
 
     Args:
@@ -1473,9 +1488,9 @@ def subtract(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "subtract", msc_ops.subtract, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
@@ -1486,7 +1501,7 @@ def sum(
     keepdims: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Sum of a tensor over the given axes.
 
     Args:
@@ -1497,9 +1512,9 @@ def sum(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "sum",
         msc_ops.sum,
         (x, *args),
@@ -1508,7 +1523,7 @@ def sum(
     )
 
 
-def tan(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def tan(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Compute tangent, element-wise.
 
     Args:
@@ -1517,12 +1532,12 @@ def tan(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``tan``.
+        EvaluatedTensor: Result tensor of ``tan``.
     """
-    return _dispatch_op("tan", msc_ops.tan, (x, *args), kwargs)
+    return _dispatch_tensor_op("tan", msc_ops.tan, (x, *args), kwargs)
 
 
-def tanh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def tanh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Hyperbolic tangent, element-wise.
 
     Args:
@@ -1531,9 +1546,9 @@ def tanh(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``tanh``.
+        EvaluatedTensor: Result tensor of ``tanh``.
     """
-    return _dispatch_op("tanh", msc_ops.tanh, (x, *args), kwargs)
+    return _dispatch_tensor_op("tanh", msc_ops.tanh, (x, *args), kwargs)
 
 
 def trapezoid(
@@ -1543,7 +1558,7 @@ def trapezoid(
     axis: TensorLike = -1,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Integrate along the given axis using the composite trapezoidal rule.
 
     Args:
@@ -1555,9 +1570,9 @@ def trapezoid(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "trapezoid",
         _msc_info_and_histograms_trapezoid,
         (y, *args),
@@ -1571,7 +1586,7 @@ def true_divide(
     x2: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Alias for `keras.ops.divide`.
 
     Args:
@@ -1581,14 +1596,14 @@ def true_divide(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "true_divide", msc_ops.true_divide, (x1, *args), kwargs, (("x2", x2, None, True),)
     )
 
 
-def trunc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def trunc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Return the truncated value of the input, element-wise.
 
     Args:
@@ -1597,9 +1612,9 @@ def trunc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``trunc``.
+        EvaluatedTensor: Result tensor of ``trunc``.
     """
-    return _dispatch_op("trunc", msc_ops.trunc, (x, *args), kwargs)
+    return _dispatch_tensor_op("trunc", msc_ops.trunc, (x, *args), kwargs)
 
 
 def var(
@@ -1608,7 +1623,7 @@ def var(
     keepdims: bool | TensorLike = False,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Compute the variance along the specified axes.
 
     Args:
@@ -1619,9 +1634,9 @@ def var(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "var",
         msc_ops.variance,
         (x, *args),

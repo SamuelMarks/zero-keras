@@ -2,11 +2,61 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Protocol, runtime_checkable
+
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer, Wrapper
-from zero_keras.types import ShapeTuple, TensorLike
+from zero_keras.core_layers import (
+    DTypePolicy,
+    Layer,
+    NestedShapeLike,
+    NestedTensorLike,
+    Wrapper,
+)
+from zero_keras.types import (
+    ConfigValue,
+    EvaluatedTensor,
+    ShapeCarrierProtocol,
+    ShapeTuple,
+    TensorLike,
+    parse_int_shape,
+    parse_shape,
+)
+
+
+def _as_eval_tensor(inputs: NestedTensorLike) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor passed to a normalization layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return _to_tensor(None if isinstance(inputs, Mapping) else inputs)
+
+
+def _parse_nested_shape(input_shape: NestedShapeLike) -> ShapeTuple:
+    """Normalize ``NestedShapeLike`` into a flat ``ShapeTuple``.
+
+    Args:
+        input_shape: Input shape specification passed to ``build``.
+
+    Returns:
+        ShapeTuple: Normalized tuple of ``int | None`` dimensions.
+    """
+    return (
+        (input_shape,)
+        if isinstance(input_shape, int) and not isinstance(input_shape, bool)
+        else (
+            tuple(
+                d if isinstance(d, int) and not isinstance(d, bool) else None for d in input_shape
+            )
+            if isinstance(input_shape, Sequence) and not isinstance(input_shape, (str, bytes))
+            else ()
+        )
+    )
 
 
 class LayerNormalization(Layer):
@@ -121,7 +171,7 @@ class LayerNormalization(Layer):
         gamma_regularizer: TensorLike | None = None,
         beta_constraint: TensorLike | None = None,
         gamma_constraint: TensorLike | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the LayerNormalization layer.
 
@@ -154,31 +204,39 @@ class LayerNormalization(Layer):
         self.gamma: TensorLike | None = None
         self.beta: TensorLike | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``gamma`` and ``beta`` normalization weights.
 
         Args:
             input_shape: Shape tuple of the input tensor.
         """
-        input_dim = input_shape[-1]
+        parsed_shape = _parse_nested_shape(input_shape)
+        input_dim = parsed_shape[-1]
         self.gamma = self.add_weight(shape=(input_dim,), initializer="ones", name="gamma")
         self.beta = self.add_weight(shape=(input_dim,), initializer="zeros", name="beta")
         self.built = True
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Normalize ``inputs`` across ``self.axis``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Layer-normalized tensor.
         """
-        inputs = _to_tensor(inputs)
-        mean = ops.mean(inputs, axis=self.axis, keepdims=True)
-        var = ops.var(inputs, axis=self.axis, keepdims=True)
-        return _wrap((inputs - mean) / ops.sqrt(var + self.epsilon))
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        mean = ops.mean(t, axis=self.axis, keepdims=True)
+        var = ops.var(t, axis=self.axis, keepdims=True)
+        return _wrap((t - mean) / ops.sqrt(var + self.epsilon))
 
 
 class BatchNormalization(Layer):
@@ -313,7 +371,7 @@ class BatchNormalization(Layer):
         renorm_clipping: TensorLike | None = None,
         renorm_momentum: float = 0.99,
         synchronized: bool = False,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the BatchNormalization layer.
 
@@ -362,13 +420,14 @@ class BatchNormalization(Layer):
         self.moving_mean: TensorLike | None = None
         self.moving_variance: TensorLike | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``gamma``, ``beta``, ``moving_mean``, and ``moving_variance`` weights.
 
         Args:
             input_shape: Shape tuple of the input tensor.
         """
-        input_dim = input_shape[-1]
+        parsed_shape = _parse_nested_shape(input_shape)
+        input_dim = parsed_shape[-1]
         self.gamma = self.add_weight(shape=(input_dim,), initializer="ones", name="gamma")
         self.beta = self.add_weight(shape=(input_dim,), initializer="zeros", name="beta")
         self.moving_mean = self.add_weight(
@@ -380,28 +439,34 @@ class BatchNormalization(Layer):
         self.built = True
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Apply batch normalization using batch statistics in training or moving statistics in inference.
 
         Args:
             inputs: Input tensor.
             training: Whether the layer is executing in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Batch-normalized tensor.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
         if training:
-            rank = len(inputs.shape)
+            rank = len(parse_shape(t.shape))
             axis = self.axis if self.axis >= 0 else self.axis + rank
             axes = tuple(i for i in range(rank) if i != axis)
-            mean = ops.mean(inputs, axis=axes, keepdims=True)
-            var = ops.var(inputs, axis=axes, keepdims=True)
-            return _wrap((inputs - mean) / ops.sqrt(var + self.epsilon))
+            mean = ops.mean(t, axis=axes, keepdims=True)
+            var = ops.var(t, axis=axes, keepdims=True)
+            return _wrap((t - mean) / ops.sqrt(var + self.epsilon))
         else:
-            return _wrap(inputs / ops.sqrt(_to_tensor(1.0 + self.epsilon)))
+            return _wrap(t / ops.sqrt(_to_tensor(1.0 + self.epsilon)))
 
 
 class GroupNormalization(Layer):
@@ -473,7 +538,7 @@ class GroupNormalization(Layer):
         gamma_regularizer: TensorLike | None = None,
         beta_constraint: TensorLike | None = None,
         gamma_constraint: TensorLike | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GroupNormalization layer.
 
@@ -508,7 +573,7 @@ class GroupNormalization(Layer):
         self.gamma: TensorLike | None = None
         self.beta: TensorLike | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create optional ``gamma`` and ``beta`` weights for group normalization.
 
         Args:
@@ -516,7 +581,8 @@ class GroupNormalization(Layer):
         """
         if self.built:
             return
-        dim = input_shape[self.axis]
+        parsed_shape = _parse_nested_shape(input_shape)
+        dim = parsed_shape[self.axis]
         if self.scale:
             self.gamma = self.add_weight(shape=(dim,), initializer="ones", name="gamma")
         else:
@@ -527,30 +593,38 @@ class GroupNormalization(Layer):
             self.beta = None
         self.built = True
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply group normalization across ``self.groups`` channel groups.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Group-normalized tensor.
         """
-        inputs = _to_tensor(inputs)
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
 
         # permute channel to last
-        rank = len(inputs.shape)
+        rank = len(parse_shape(t.shape))
         if self.axis != -1 and self.axis != rank - 1:
             perm = list(range(rank))
             perm.append(perm.pop(self.axis))
-            inputs = ops.permute(inputs, tuple(perm))
+            t = ops.permute(t, tuple(perm))
 
-        shape = inputs.shape
-        channels = shape[-1]
+        shape = parse_shape(t.shape)
+        channels = shape[-1] or 1
+        prefix_shape = tuple(d if d is not None else -1 for d in shape[:-1])
 
-        new_shape = shape[:-1] + (self.groups, channels // self.groups)
-        inputs_reshaped = ops.reshape(inputs, new_shape)
+        new_shape = prefix_shape + (self.groups, channels // self.groups)
+        inputs_reshaped = ops.reshape(t, new_shape)
 
         axes_to_reduce = tuple(range(1, rank)) + (rank,)
         axes_to_reduce = tuple(i for i in axes_to_reduce if i != rank - 1)  # exclude groups
@@ -562,7 +636,8 @@ class GroupNormalization(Layer):
             ops.subtract(inputs_reshaped, mean),
             ops.divide(_to_tensor(1.0), ops.sqrt(ops.add(var, _to_tensor(self.epsilon)))),
         )
-        out = ops.reshape(out, shape)
+        restore_shape = tuple(d if d is not None else -1 for d in shape)
+        out = ops.reshape(out, restore_shape)
 
         if self.scale:
             out = ops.multiply(out, _to_tensor(self.gamma))
@@ -622,7 +697,7 @@ class RMSNormalization(Layer):
         epsilon: float = 1e-6,
         center: bool = False,
         scale: bool = True,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the RMSNormalization layer.
 
@@ -641,7 +716,7 @@ class RMSNormalization(Layer):
         self.gamma: TensorLike | None = None
         self.beta: TensorLike | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Create optional ``gamma`` and ``beta`` weights for RMS normalization.
 
         Args:
@@ -649,7 +724,8 @@ class RMSNormalization(Layer):
         """
         if self.built:
             return
-        dim = input_shape[self.axis]
+        parsed_shape = _parse_nested_shape(input_shape)
+        dim = parsed_shape[self.axis]
         if self.scale:
             self.gamma = self.add_weight(shape=(dim,), initializer="ones", name="gamma")
         else:
@@ -660,20 +736,27 @@ class RMSNormalization(Layer):
             self.beta = None
         self.built = True
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply RMS normalization to ``inputs``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: RMS-normalized tensor.
         """
-        inputs = _to_tensor(inputs)
-        variance = ops.mean(ops.square(inputs), axis=self.axis, keepdims=True)
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        variance = ops.mean(ops.square(t), axis=self.axis, keepdims=True)
         out = ops.multiply(
-            inputs,
+            t,
             ops.divide(_to_tensor(1.0), ops.sqrt(ops.add(variance, _to_tensor(self.epsilon)))),
         )
 
@@ -705,7 +788,11 @@ class UnitNormalization(Layer):
 
     """
 
-    def __init__(self, axis: int | Sequence[int] = -1, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        axis: int | Sequence[int] = -1,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the UnitNormalization layer.
 
         Args:
@@ -715,23 +802,27 @@ class UnitNormalization(Layer):
         super().__init__(**kwargs)
         self.axis = axis
 
-    def call(self, inputs: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Normalize ``inputs`` to unit L2 norm along ``self.axis``.
 
         Args:
             inputs: Input tensor.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments.
 
         Returns:
             TensorLike: Unit-normalized tensor.
         """
-        inputs = _to_tensor(inputs)
-        norm = ops.sqrt(ops.sum(ops.square(inputs), axis=self.axis, keepdims=True))
-        out = ops.divide(inputs, ops.maximum(norm, _to_tensor(1e-7)))
+        _ = args, kwargs
+        t = _as_eval_tensor(inputs)
+        norm = ops.sqrt(ops.sum(ops.square(t), axis=self.axis, keepdims=True))
+        out = ops.divide(t, ops.maximum(norm, _to_tensor(1e-7)))
         return _wrap(out)
-
-
-from typing import Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -777,7 +868,12 @@ class SpectralNormalization(Wrapper):
 
     normalized_weights: TensorLike | None = None
 
-    def __init__(self, layer: Layer, power_iterations: int = 1, **kwargs: TensorLike) -> None:
+    def __init__(
+        self,
+        layer: Layer,
+        power_iterations: int = 1,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
         """Initialize the SpectralNormalization wrapper layer.
 
         Args:
@@ -787,9 +883,9 @@ class SpectralNormalization(Wrapper):
         """
         super().__init__(layer=layer, **kwargs)
         self.power_iterations = int(power_iterations)
-        self.u: TensorLike | None = None
+        self.u: EvaluatedTensor | None = None
 
-    def build(self, input_shape: ShapeTuple) -> None:
+    def build(self, input_shape: NestedShapeLike) -> None:
         """Build the wrapped layer and allocate the ``vector_u`` singular vector weight.
 
         Args:
@@ -800,7 +896,13 @@ class SpectralNormalization(Wrapper):
         self.layer.build(input_shape)
 
         if isinstance(self.layer, _HasKernelProtocol) and self.layer.kernel is not None:
-            shape = (1, self.layer.kernel.shape[-1])
+            k_shape = (
+                parse_shape(self.layer.kernel.shape)
+                if isinstance(self.layer.kernel, ShapeCarrierProtocol)
+                else ()
+            )
+            last_dim = k_shape[-1] if k_shape else None
+            shape: ShapeTuple = (1, last_dim)
             self.u = self.add_weight(
                 shape=shape,
                 initializer="random_normal",
@@ -823,11 +925,11 @@ class SpectralNormalization(Wrapper):
         ):
             return
         w = _to_tensor(self.layer.kernel)
-        w_shape = w.shape
-        out_dim = int(w_shape[-1] or 1)
+        w_shape = parse_int_shape(w.shape)
+        out_dim = w_shape[-1]
         in_dim = 1
         for d in w_shape[:-1]:
-            in_dim *= int(d or 1)
+            in_dim *= d
         w_mat = ops.reshape(w, (in_dim, out_dim))
         u_vec = _to_tensor(self.u)
         v_raw = ops.matmul(u_vec, ops.transpose(w_mat))
@@ -842,19 +944,25 @@ class SpectralNormalization(Wrapper):
         self.layer.kernel = w_norm
 
     def call(
-        self, inputs: TensorLike, training: bool | None = None, **kwargs: TensorLike
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = None,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
         """Execute the wrapped layer on ``inputs``, applying power iteration when ``training=True``.
 
         Args:
             inputs: Input tensor.
             training: Optional boolean indicating whether the layer is in training mode.
+            *args: Additional positional arguments.
             **kwargs: Additional keyword arguments forwarded to the wrapped layer.
 
         Returns:
             TensorLike: Output tensor from the wrapped layer.
         """
-        inputs = _to_tensor(inputs)
+        _ = args
+        t = _as_eval_tensor(inputs)
         if training:
             self.normalize_weights()
-        return _wrap(self.layer(inputs, training=training, **kwargs))
+        return _wrap(self.layer(t, training=training, **kwargs))

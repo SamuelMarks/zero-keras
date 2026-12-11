@@ -1,33 +1,103 @@
 """Tests for zero_keras metrics parity with Keras."""
 
 from __future__ import annotations
-from zero_keras.types import TensorLike
+from collections.abc import Callable
+from typing import Protocol
 
 import keras
+from ml_switcheroo_compiler.core.shape import OpValue
 import numpy as np
+import numpy.typing as npt
 import pytest
 
-from zero_keras import metrics
+from zero_keras import losses, metrics, ops
+from zero_keras.types import ConfigValue, EvaluatedTensor, TensorLike
 
 from .utils import assert_allclose_keras_zero, set_seed
 
 
+class _SampleWeightedMetricProtocol(Protocol):
+    """Protocol for ``zero_keras`` metrics accepting ``sample_weight`` in ``update_state``."""
+
+    def update_state(
+        self,
+        y_true: TensorLike,
+        y_pred: TensorLike,
+        sample_weight: TensorLike | None = None,
+    ) -> None:
+        """Accumulate weighted batch statistics.
+
+        Args:
+            y_true: Ground-truth target tensor.
+            y_pred: Predicted target tensor.
+            sample_weight: Optional per-sample weights.
+        """
+
+    def result(self) -> TensorLike:
+        """Compute current metric value.
+
+        Returns:
+            TensorLike: Evaluated metric tensor.
+        """
+
+
+class _KerasMetricProtocol(Protocol):
+    """Protocol for stateful native Keras metric instances."""
+
+    def update_state(
+        self,
+        y_true: npt.NDArray[np.generic],
+        y_pred: npt.NDArray[np.generic],
+        sample_weight: npt.NDArray[np.generic] | None = None,
+    ) -> None:
+        """Accumulate metric statistics for a batch.
+
+        Args:
+            y_true: Ground-truth NumPy array.
+            y_pred: Predicted NumPy array.
+            sample_weight: Optional sample weight NumPy array.
+        """
+
+    def result(self) -> TensorLike | OpValue:
+        """Compute current metric result.
+
+        Returns:
+            TensorLike | OpValue: Evaluated metric result.
+        """
+
+    def reset_state(self) -> None:
+        """Reset metric state accumulators."""
+
+
+def _arr_to_zk(arr: npt.NDArray[np.generic]) -> EvaluatedTensor:
+    """Convert a NumPy array into an eager ``zero_keras`` tensor preserving dtype.
+
+    Args:
+        arr: Source NumPy array.
+
+    Returns:
+        EvaluatedTensor: Converted ``zero_keras`` tensor.
+    """
+    raw_list: TensorLike = arr.tolist()
+    return ops.convert_to_tensor(raw_list, dtype=str(arr.dtype))
+
+
 @pytest.fixture(autouse=True)
 def _set_seed() -> None:
-    """Execute test helper ``set_seed`` in ``test_metric_parity``."""
+    """Seed random number generators before each metric parity test."""
     set_seed(42)
 
 
 def check_metric_parity(
-    metric_cls: TensorLike,
-    keras_cls: TensorLike,
-    y_true: TensorLike,
-    y_pred: TensorLike,
-    y_true2: TensorLike,
-    y_pred2: TensorLike,
-    atol: TensorLike = 1e-5,
-    rtol: TensorLike = 1e-5,
-    **kwargs: TensorLike,
+    metric_cls: Callable[..., metrics.Metric],
+    keras_cls: Callable[..., _KerasMetricProtocol],
+    y_true: npt.NDArray[np.generic],
+    y_pred: npt.NDArray[np.generic],
+    y_true2: npt.NDArray[np.generic],
+    y_pred2: npt.NDArray[np.generic],
+    atol: float = 1e-5,
+    rtol: float = 1e-5,
+    **kwargs: ConfigValue,
 ) -> None:
     """Assert numerical and structural parity in ``check_metric_parity``.
 
@@ -48,10 +118,15 @@ def check_metric_parity(
     keras_metric.update_state(y_true2, y_pred2)
     keras_out2 = keras_metric.result()
 
+    z_true = _arr_to_zk(y_true)
+    z_pred = _arr_to_zk(y_pred)
+    z_true2 = _arr_to_zk(y_true2)
+    z_pred2 = _arr_to_zk(y_pred2)
+
     zero_metric = metric_cls(**kwargs)
-    zero_metric.update_state(y_true, y_pred)
+    zero_metric.update_state(z_true, z_pred)
     zero_out1 = zero_metric.result()
-    zero_metric.update_state(y_true2, y_pred2)
+    zero_metric.update_state(z_true2, z_pred2)
     zero_out2 = zero_metric.result()
 
     # Assert values after first batch
@@ -63,7 +138,7 @@ def check_metric_parity(
     keras_metric.reset_state()
     zero_metric.reset_state()
     keras_metric.update_state(y_true, y_pred)
-    zero_metric.update_state(y_true, y_pred)
+    zero_metric.update_state(z_true, z_pred)
     assert_allclose_keras_zero(keras_metric.result(), zero_metric.result(), atol=atol, rtol=rtol)
 
 
@@ -95,26 +170,13 @@ def test_metric_MeanMetricWrapper() -> None:
     """Test ``metric_MeanMetricWrapper`` behavior and edge cases in ``test_metric_parity``."""
     import keras.losses
 
-    def custom_fn(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
-        """Execute test helper ``custom_fn`` in ``test_metric_parity``.
-
-        Args:
-            y_true: Ground-truth target tensor.
-            y_pred: Predicted output tensor.
-
-        Returns:
-            TensorLike: Result from `custom_fn`.
-        """
-        return keras.losses.mean_squared_error(y_true, y_pred)
-
     check_metric_parity(
-        metrics.MeanMetricWrapper,
-        keras.metrics.MeanMetricWrapper,
+        lambda: metrics.MeanMetricWrapper(fn=losses.mean_squared_error),
+        lambda: keras.metrics.MeanMetricWrapper(fn=keras.losses.mean_squared_error),
         np.array([1.0, 2.0]),
         np.array([1.1, 1.9]),
         np.array([3.0, 4.0]),
         np.array([3.1, 3.9]),
-        fn=custom_fn,
     )
 
 
@@ -183,10 +245,13 @@ def test_metric_unsupported() -> None:
     y_true = np.array([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]], dtype="float32")
     y_pred = np.array([[1.1, 1.9, 3.2], [2.1, 3.8, 5.9]], dtype="float32")
 
-    for zero_cls, keras_cls in [
+    metric_pairs: list[
+        tuple[Callable[..., metrics.Metric], Callable[..., _KerasMetricProtocol]]
+    ] = [
         (metrics.ConcordanceCorrelation, keras.metrics.ConcordanceCorrelation),
         (metrics.PearsonCorrelation, keras.metrics.PearsonCorrelation),
-    ]:
+    ]
+    for zero_cls, keras_cls in metric_pairs:
         check_metric_parity(zero_cls, keras_cls, y_true, y_pred, y_true, y_pred)
 
 
@@ -196,7 +261,9 @@ def test_metrics_parity_more() -> None:
     y_true = rng.uniform(0.1, 1.0, size=(2, 5)).astype(np.float32)
     y_pred = rng.uniform(0.1, 1.0, size=(2, 5)).astype(np.float32)
 
-    metric_pairs = [
+    metric_pairs: list[
+        tuple[Callable[..., metrics.Metric], Callable[..., _KerasMetricProtocol]]
+    ] = [
         (metrics.CosineSimilarity, keras.metrics.CosineSimilarity),
         (metrics.MeanAbsoluteError, keras.metrics.MeanAbsoluteError),
         (metrics.MeanAbsolutePercentageError, keras.metrics.MeanAbsolutePercentageError),
@@ -219,7 +286,9 @@ def test_classification_metrics_parity() -> None:
     y_true = np.array([[0.0, 1.0, 1.0, 0.0], [1.0, 0.0, 1.0, 1.0]], dtype=np.float32)
     y_pred = np.array([[0.1, 0.9, 0.8, 0.2], [0.7, 0.3, 0.6, 0.4]], dtype=np.float32)
 
-    metric_pairs = [
+    metric_pairs: list[
+        tuple[Callable[..., metrics.Metric], Callable[..., _KerasMetricProtocol]]
+    ] = [
         (metrics.AUC, keras.metrics.AUC),
         (metrics.FalsePositives, keras.metrics.FalsePositives),
         (metrics.FalseNegatives, keras.metrics.FalseNegatives),
@@ -249,11 +318,11 @@ def test_metric_logcosherror() -> None:
 
 def test_metrics_sample_weights() -> None:
     """Verify sample-weighted metric updates match keras.metrics across all loss-backed metrics."""
-    y_true = np.array([[1.0, 0.5], [0.5, 1.0]], dtype="float32")
-    y_pred = np.array([[0.9, 0.2], [0.2, 0.9]], dtype="float32")
-    sample_weight = np.array([1.0, 0.5], dtype="float32")
+    y_true = _arr_to_zk(np.array([[1.0, 0.5], [0.5, 1.0]], dtype="float32"))
+    y_pred = _arr_to_zk(np.array([[0.9, 0.2], [0.2, 0.9]], dtype="float32"))
+    sample_weight = _arr_to_zk(np.array([1.0, 0.5], dtype="float32"))
 
-    metric_classes = [
+    metric_classes: list[Callable[[], _SampleWeightedMetricProtocol]] = [
         metrics.CosineSimilarity,
         metrics.MeanAbsoluteError,
         metrics.MeanAbsolutePercentageError,

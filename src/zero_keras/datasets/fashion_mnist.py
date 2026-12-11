@@ -6,7 +6,7 @@ import gzip
 import os
 
 from zero_keras import ops
-from zero_keras.types import TensorLike
+from zero_keras.types import TensorLike, parse_int_shape
 from zero_keras.utils.generic_utils import get_file
 
 
@@ -36,7 +36,7 @@ def load_data() -> tuple[tuple[TensorLike, TensorLike], tuple[TensorLike, Tensor
     with gzip.open(paths[1], "rb") as imgpath:
         x_train = ops.reshape(
             ops.frombuffer(imgpath.read(), dtype="uint8", offset=16),
-            (ops.shape(y_train)[0], 28, 28),
+            (parse_int_shape(ops.shape(y_train))[0], 28, 28),
         )
 
     with gzip.open(paths[2], "rb") as lbpath:
@@ -45,7 +45,7 @@ def load_data() -> tuple[tuple[TensorLike, TensorLike], tuple[TensorLike, Tensor
     with gzip.open(paths[3], "rb") as imgpath:
         x_test = ops.reshape(
             ops.frombuffer(imgpath.read(), dtype="uint8", offset=16),
-            (ops.shape(y_test)[0], 28, 28),
+            (parse_int_shape(ops.shape(y_test))[0], 28, 28),
         )
 
     return (x_train, y_train), (x_test, y_test)

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from zero_keras import layers, ops, random
-from zero_keras.types import TensorLike
 
 
 def test_simplernn_isolated() -> None:
@@ -13,11 +12,13 @@ def test_simplernn_isolated() -> None:
     cell = layers.SimpleRNNCell(4)
     layer = layers.SimpleRNN(4)
     x = random.uniform((2, 5, 3), dtype="float32")
-    assert layer(x).shape == (2, 4)
+    assert ops.shape(layer(x)) == (2, 4)
 
     cell.build((None, 3))
-    out, _states = cell(x[:, 0, :], [ops.zeros((2, 4), dtype="float32")])
-    assert out.shape == (2, 4)
+    cell_res = cell(x[:, 0, :], [ops.zeros((2, 4), dtype="float32")])
+    assert isinstance(cell_res, (list, tuple))
+    out = cell_res[0]
+    assert ops.shape(out) == (2, 4)
 
 
 def test_gru_isolated() -> None:
@@ -25,7 +26,7 @@ def test_gru_isolated() -> None:
     _cell = layers.GRUCell(4)
     layer = layers.GRU(4)
     x = random.uniform((2, 5, 3), dtype="float32")
-    assert layer(x).shape == (2, 4)
+    assert ops.shape(layer(x)) == (2, 4)
 
 
 def test_lstm_isolated() -> None:
@@ -33,7 +34,7 @@ def test_lstm_isolated() -> None:
     _cell = layers.LSTMCell(4)
     layer = layers.LSTM(4)
     x = random.uniform((2, 5, 3), dtype="float32")
-    assert layer(x).shape == (2, 4)
+    assert ops.shape(layer(x)) == (2, 4)
 
 
 def test_stacked_rnn_cells() -> None:
@@ -41,7 +42,7 @@ def test_stacked_rnn_cells() -> None:
     cells = [layers.LSTMCell(4), layers.LSTMCell(4)]
     layer = layers.RNN(layers.StackedRNNCells(cells))
     x = random.uniform((2, 5, 3), dtype="float32")
-    assert layer(x).shape == (2, 4)
+    assert ops.shape(layer(x)) == (2, 4)
 
     stacked = layers.StackedRNNCells(cells)
     assert len(stacked.state_size) == 4
@@ -53,16 +54,16 @@ def test_rnn_stateful() -> None:
     layer.build((2, 5, 3))
     x = random.uniform((2, 5, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 4)
+    assert ops.shape(out) == (2, 4)
     out2 = layer(x)
-    assert out2.shape == (2, 4)
+    assert ops.shape(out2) == (2, 4)
 
 
 @patch("zero_keras.ops.gru_cell", return_value=(None, [None, None]))
 @patch("zero_keras.ops.lstm_cell", return_value=(None, [None, None]))
 @patch("zero_keras.ops.rnn")
 def test_all_rnn_and_attention_coverage(
-    mock_rnn: TensorLike, mock_lstm: TensorLike, mock_gru: TensorLike
+    mock_rnn: MagicMock, mock_lstm: MagicMock, mock_gru: MagicMock
 ) -> None:
     """Test ``all_rnn_and_attention_coverage`` behavior and edge cases in ``test_rnn_extra``.
 

@@ -2,11 +2,36 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
-from zero_keras.core_layers import Layer
-from zero_keras.types import ConfigDict, DataFormatSpec, TensorLike
+from zero_keras.core_layers import DTypePolicy, Layer, NestedTensorLike
+from zero_keras.types import ConfigDict, ConfigValue, DataFormatSpec, EvaluatedTensor, TensorLike
+
+
+def _as_eval_tensor(inputs: NestedTensorLike) -> EvaluatedTensor:
+    """Convert ``NestedTensorLike`` input into an ``EvaluatedTensor``.
+
+    Args:
+        inputs: Input tensor passed to a pooling layer.
+
+    Returns:
+        EvaluatedTensor: Converted backend or symbolic tensor.
+    """
+    return _to_tensor(None if isinstance(inputs, Mapping) else inputs)
+
+
+def _normalize_pool_tuple(val: int | Sequence[int], rank: int) -> tuple[int, ...]:
+    """Normalize a pooling window or stride specification into a tuple of ``rank`` ints.
+
+    Args:
+        val: Integer or sequence of integers.
+        rank: Spatial rank (1, 2, or 3).
+
+    Returns:
+        tuple[int, ...]: Normalized tuple of integers.
+    """
+    return (val,) * rank if isinstance(val, int) else tuple(int(v) for v in val)
 
 
 class AveragePooling1D(Layer):
@@ -84,7 +109,7 @@ class AveragePooling1D(Layer):
         padding: str = "valid",
         data_format: DataFormatSpec = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the AveragePooling1D layer.
 
@@ -98,13 +123,18 @@ class AveragePooling1D(Layer):
         """
         super().__init__(name=name, **kwargs)
         self.rank = 1
-        self.pool_size = (pool_size,) * 1 if isinstance(pool_size, int) else tuple(pool_size)
-        self.strides = strides if strides is not None else self.pool_size
-        self.strides = (self.strides,) * 1 if isinstance(self.strides, int) else tuple(self.strides)
+        self.pool_size: tuple[int, ...] = _normalize_pool_tuple(pool_size, 1)
+        raw_strides = strides if strides is not None else self.pool_size
+        self.strides: tuple[int, ...] = _normalize_pool_tuple(raw_strides, 1)
         self.padding = str(padding)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply 1D average pooling to ``inputs``.
 
         Args:
@@ -115,7 +145,7 @@ class AveragePooling1D(Layer):
         Returns:
             TensorLike: Downsampled 3D tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             window_shape = (1, 1) + self.pool_size
@@ -125,7 +155,7 @@ class AveragePooling1D(Layer):
             strides = (1,) + self.strides + (1,)
 
         out = ops.avg_pool(
-            inputs,
+            inputs_t,
             window_shape=window_shape,
             strides=strides,
             padding=self.padding.upper(),
@@ -226,7 +256,7 @@ class AveragePooling2D(Layer):
         padding: str = "valid",
         data_format: DataFormatSpec = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the AveragePooling2D layer.
 
@@ -240,13 +270,18 @@ class AveragePooling2D(Layer):
         """
         super().__init__(name=name, **kwargs)
         self.rank = 2
-        self.pool_size = (pool_size,) * 2 if isinstance(pool_size, int) else tuple(pool_size)
-        self.strides = strides if strides is not None else self.pool_size
-        self.strides = (self.strides,) * 2 if isinstance(self.strides, int) else tuple(self.strides)
+        self.pool_size: tuple[int, ...] = _normalize_pool_tuple(pool_size, 2)
+        raw_strides = strides if strides is not None else self.pool_size
+        self.strides: tuple[int, ...] = _normalize_pool_tuple(raw_strides, 2)
         self.padding = str(padding)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply 2D average pooling to ``inputs``.
 
         Args:
@@ -257,7 +292,7 @@ class AveragePooling2D(Layer):
         Returns:
             TensorLike: Downsampled 4D tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             window_shape = (1, 1) + self.pool_size
@@ -267,7 +302,7 @@ class AveragePooling2D(Layer):
             strides = (1,) + self.strides + (1,)
 
         out = ops.avg_pool(
-            inputs,
+            inputs_t,
             window_shape=window_shape,
             strides=strides,
             padding=self.padding.upper(),
@@ -344,7 +379,7 @@ class AveragePooling3D(Layer):
         padding: str = "valid",
         data_format: DataFormatSpec = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the AveragePooling3D layer.
 
@@ -358,13 +393,18 @@ class AveragePooling3D(Layer):
         """
         super().__init__(name=name, **kwargs)
         self.rank = 3
-        self.pool_size = (pool_size,) * 3 if isinstance(pool_size, int) else tuple(pool_size)
-        self.strides = strides if strides is not None else self.pool_size
-        self.strides = (self.strides,) * 3 if isinstance(self.strides, int) else tuple(self.strides)
+        self.pool_size: tuple[int, ...] = _normalize_pool_tuple(pool_size, 3)
+        raw_strides = strides if strides is not None else self.pool_size
+        self.strides: tuple[int, ...] = _normalize_pool_tuple(raw_strides, 3)
         self.padding = str(padding)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply 3D average pooling to ``inputs``.
 
         Args:
@@ -375,7 +415,7 @@ class AveragePooling3D(Layer):
         Returns:
             TensorLike: Downsampled 5D tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             window_shape = (1, 1) + self.pool_size
@@ -385,7 +425,7 @@ class AveragePooling3D(Layer):
             strides = (1,) + self.strides + (1,)
 
         out = ops.avg_pool(
-            inputs,
+            inputs_t,
             window_shape=window_shape,
             strides=strides,
             padding=self.padding.upper(),
@@ -470,7 +510,7 @@ class MaxPooling1D(Layer):
         padding: str = "valid",
         data_format: DataFormatSpec = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the MaxPooling1D layer.
 
@@ -484,13 +524,18 @@ class MaxPooling1D(Layer):
         """
         super().__init__(name=name, **kwargs)
         self.rank = 1
-        self.pool_size = (pool_size,) * 1 if isinstance(pool_size, int) else tuple(pool_size)
-        self.strides = strides if strides is not None else self.pool_size
-        self.strides = (self.strides,) * 1 if isinstance(self.strides, int) else tuple(self.strides)
+        self.pool_size: tuple[int, ...] = _normalize_pool_tuple(pool_size, 1)
+        raw_strides = strides if strides is not None else self.pool_size
+        self.strides: tuple[int, ...] = _normalize_pool_tuple(raw_strides, 1)
         self.padding = str(padding)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply 1D max pooling to ``inputs``.
 
         Args:
@@ -501,7 +546,7 @@ class MaxPooling1D(Layer):
         Returns:
             TensorLike: Downsampled 3D tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             window_shape = (1, 1) + self.pool_size
@@ -511,7 +556,7 @@ class MaxPooling1D(Layer):
             strides = (1,) + self.strides + (1,)
 
         out = ops.max_pool(
-            inputs,
+            inputs_t,
             window_shape=window_shape,
             strides=strides,
             padding=self.padding.upper(),
@@ -612,7 +657,7 @@ class MaxPooling2D(Layer):
         padding: str = "valid",
         data_format: DataFormatSpec = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the MaxPooling2D layer.
 
@@ -626,13 +671,18 @@ class MaxPooling2D(Layer):
         """
         super().__init__(name=name, **kwargs)
         self.rank = 2
-        self.pool_size = (pool_size,) * 2 if isinstance(pool_size, int) else tuple(pool_size)
-        self.strides = strides if strides is not None else self.pool_size
-        self.strides = (self.strides,) * 2 if isinstance(self.strides, int) else tuple(self.strides)
+        self.pool_size: tuple[int, ...] = _normalize_pool_tuple(pool_size, 2)
+        raw_strides = strides if strides is not None else self.pool_size
+        self.strides: tuple[int, ...] = _normalize_pool_tuple(raw_strides, 2)
         self.padding = str(padding)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply 2D max pooling to ``inputs``.
 
         Args:
@@ -643,7 +693,7 @@ class MaxPooling2D(Layer):
         Returns:
             TensorLike: Downsampled 4D tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             window_shape = (1, 1) + self.pool_size
@@ -653,7 +703,7 @@ class MaxPooling2D(Layer):
             strides = (1,) + self.strides + (1,)
 
         out = ops.max_pool(
-            inputs,
+            inputs_t,
             window_shape=window_shape,
             strides=strides,
             padding=self.padding.upper(),
@@ -730,7 +780,7 @@ class MaxPooling3D(Layer):
         padding: str = "valid",
         data_format: DataFormatSpec = None,
         name: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the MaxPooling3D layer.
 
@@ -744,13 +794,18 @@ class MaxPooling3D(Layer):
         """
         super().__init__(name=name, **kwargs)
         self.rank = 3
-        self.pool_size = (pool_size,) * 3 if isinstance(pool_size, int) else tuple(pool_size)
-        self.strides = strides if strides is not None else self.pool_size
-        self.strides = (self.strides,) * 3 if isinstance(self.strides, int) else tuple(self.strides)
+        self.pool_size: tuple[int, ...] = _normalize_pool_tuple(pool_size, 3)
+        raw_strides = strides if strides is not None else self.pool_size
+        self.strides: tuple[int, ...] = _normalize_pool_tuple(raw_strides, 3)
         self.padding = str(padding)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply 3D max pooling to ``inputs``.
 
         Args:
@@ -761,7 +816,7 @@ class MaxPooling3D(Layer):
         Returns:
             TensorLike: Downsampled 5D tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             window_shape = (1, 1) + self.pool_size
@@ -771,7 +826,7 @@ class MaxPooling3D(Layer):
             strides = (1,) + self.strides + (1,)
 
         out = ops.max_pool(
-            inputs,
+            inputs_t,
             window_shape=window_shape,
             strides=strides,
             padding=self.padding.upper(),
@@ -830,7 +885,10 @@ class GlobalAveragePooling1D(Layer):
     """
 
     def __init__(
-        self, data_format: DataFormatSpec = None, keepdims: bool = False, **kwargs: TensorLike
+        self,
+        data_format: DataFormatSpec = None,
+        keepdims: bool = False,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GlobalAveragePooling1D layer.
 
@@ -844,7 +902,12 @@ class GlobalAveragePooling1D(Layer):
         self.data_format = data_format or "channels_last"
         self.keepdims = bool(keepdims)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the global mean across the 1D temporal axis of ``inputs``.
 
         Args:
@@ -855,14 +918,14 @@ class GlobalAveragePooling1D(Layer):
         Returns:
             TensorLike: Pooled 2D (or 3D if ``keepdims=True``) tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             axes = tuple(range(2, 2 + self.rank))
         else:
             axes = tuple(range(1, 1 + self.rank))
 
-        out = ops.mean(inputs, axis=axes, keepdims=self.keepdims)
+        out = ops.mean(inputs_t, axis=axes, keepdims=self.keepdims)
 
         return _wrap(out)
 
@@ -913,7 +976,10 @@ class GlobalAveragePooling2D(Layer):
     """
 
     def __init__(
-        self, data_format: DataFormatSpec = None, keepdims: bool = False, **kwargs: TensorLike
+        self,
+        data_format: DataFormatSpec = None,
+        keepdims: bool = False,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GlobalAveragePooling2D layer.
 
@@ -927,7 +993,12 @@ class GlobalAveragePooling2D(Layer):
         self.data_format = data_format or "channels_last"
         self.keepdims = bool(keepdims)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the global mean across the 2D spatial axes of ``inputs``.
 
         Args:
@@ -938,14 +1009,14 @@ class GlobalAveragePooling2D(Layer):
         Returns:
             TensorLike: Pooled 2D (or 4D if ``keepdims=True``) tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             axes = tuple(range(2, 2 + self.rank))
         else:
             axes = tuple(range(1, 1 + self.rank))
 
-        out = ops.mean(inputs, axis=axes, keepdims=self.keepdims)
+        out = ops.mean(inputs_t, axis=axes, keepdims=self.keepdims)
 
         return _wrap(out)
 
@@ -997,7 +1068,10 @@ class GlobalAveragePooling3D(Layer):
     """
 
     def __init__(
-        self, data_format: DataFormatSpec = None, keepdims: bool = False, **kwargs: TensorLike
+        self,
+        data_format: DataFormatSpec = None,
+        keepdims: bool = False,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GlobalAveragePooling3D layer.
 
@@ -1011,7 +1085,12 @@ class GlobalAveragePooling3D(Layer):
         self.data_format = data_format or "channels_last"
         self.keepdims = bool(keepdims)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the global mean across the 3D spatial axes of ``inputs``.
 
         Args:
@@ -1022,14 +1101,14 @@ class GlobalAveragePooling3D(Layer):
         Returns:
             TensorLike: Pooled 2D (or 5D if ``keepdims=True``) tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             axes = tuple(range(2, 2 + self.rank))
         else:
             axes = tuple(range(1, 1 + self.rank))
 
-        out = ops.mean(inputs, axis=axes, keepdims=self.keepdims)
+        out = ops.mean(inputs_t, axis=axes, keepdims=self.keepdims)
 
         return _wrap(out)
 
@@ -1079,7 +1158,10 @@ class GlobalMaxPooling1D(Layer):
     """
 
     def __init__(
-        self, data_format: DataFormatSpec = None, keepdims: bool = False, **kwargs: TensorLike
+        self,
+        data_format: DataFormatSpec = None,
+        keepdims: bool = False,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GlobalMaxPooling1D layer.
 
@@ -1093,7 +1175,12 @@ class GlobalMaxPooling1D(Layer):
         self.data_format = data_format or "channels_last"
         self.keepdims = bool(keepdims)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the global maximum across the 1D temporal axis of ``inputs``.
 
         Args:
@@ -1104,14 +1191,14 @@ class GlobalMaxPooling1D(Layer):
         Returns:
             TensorLike: Pooled 2D (or 3D if ``keepdims=True``) tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             axes = tuple(range(2, 2 + self.rank))
         else:
             axes = tuple(range(1, 1 + self.rank))
 
-        out = ops.max(inputs, axis=axes, keepdims=self.keepdims)
+        out = ops.max(inputs_t, axis=axes, keepdims=self.keepdims)
 
         return _wrap(out)
 
@@ -1162,7 +1249,10 @@ class GlobalMaxPooling2D(Layer):
     """
 
     def __init__(
-        self, data_format: DataFormatSpec = None, keepdims: bool = False, **kwargs: TensorLike
+        self,
+        data_format: DataFormatSpec = None,
+        keepdims: bool = False,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GlobalMaxPooling2D layer.
 
@@ -1176,7 +1266,12 @@ class GlobalMaxPooling2D(Layer):
         self.data_format = data_format or "channels_last"
         self.keepdims = bool(keepdims)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the global maximum across the 2D spatial axes of ``inputs``.
 
         Args:
@@ -1187,14 +1282,14 @@ class GlobalMaxPooling2D(Layer):
         Returns:
             TensorLike: Pooled 2D (or 4D if ``keepdims=True``) tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             axes = tuple(range(2, 2 + self.rank))
         else:
             axes = tuple(range(1, 1 + self.rank))
 
-        out = ops.max(inputs, axis=axes, keepdims=self.keepdims)
+        out = ops.max(inputs_t, axis=axes, keepdims=self.keepdims)
 
         return _wrap(out)
 
@@ -1246,7 +1341,10 @@ class GlobalMaxPooling3D(Layer):
     """
 
     def __init__(
-        self, data_format: DataFormatSpec = None, keepdims: bool = False, **kwargs: TensorLike
+        self,
+        data_format: DataFormatSpec = None,
+        keepdims: bool = False,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the GlobalMaxPooling3D layer.
 
@@ -1260,7 +1358,12 @@ class GlobalMaxPooling3D(Layer):
         self.data_format = data_format or "channels_last"
         self.keepdims = bool(keepdims)
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Compute the global maximum across the 3D spatial axes of ``inputs``.
 
         Args:
@@ -1271,14 +1374,14 @@ class GlobalMaxPooling3D(Layer):
         Returns:
             TensorLike: Pooled 2D (or 5D if ``keepdims=True``) tensor.
         """
-        inputs = _to_tensor(inputs)
+        inputs_t = _as_eval_tensor(inputs)
 
         if self.data_format == "channels_first":
             axes = tuple(range(2, 2 + self.rank))
         else:
             axes = tuple(range(1, 1 + self.rank))
 
-        out = ops.max(inputs, axis=axes, keepdims=self.keepdims)
+        out = ops.max(inputs_t, axis=axes, keepdims=self.keepdims)
 
         return _wrap(out)
 
@@ -1292,7 +1395,7 @@ class _AdaptivePoolingBase(Layer):
         mode: str,
         output_size: int | Sequence[int],
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the adaptive pooling base layer.
 
@@ -1312,7 +1415,12 @@ class _AdaptivePoolingBase(Layer):
             self.output_size = tuple(int(v) for v in output_size)
         self.data_format = data_format or "channels_last"
 
-    def call(self, inputs: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
         """Apply adaptive pooling over the spatial dimensions of ``inputs``.
 
         Args:
@@ -1324,7 +1432,7 @@ class _AdaptivePoolingBase(Layer):
             TensorLike: Pooled output tensor.
         """
         _ = args, kwargs
-        t = _to_tensor(inputs)
+        t = _as_eval_tensor(inputs)
         if self.mode == "avg":
             out = ops.adaptive_average_pool(t, self.output_size, data_format=self.data_format)
         else:
@@ -1354,7 +1462,7 @@ class AdaptiveAveragePooling1D(_AdaptivePoolingBase):
         self,
         output_size: int | Sequence[int],
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize AdaptiveAveragePooling1D.
 
@@ -1373,7 +1481,7 @@ class AdaptiveAveragePooling2D(_AdaptivePoolingBase):
         self,
         output_size: int | Sequence[int],
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize AdaptiveAveragePooling2D.
 
@@ -1392,7 +1500,7 @@ class AdaptiveAveragePooling3D(_AdaptivePoolingBase):
         self,
         output_size: int | Sequence[int],
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize AdaptiveAveragePooling3D.
 
@@ -1411,7 +1519,7 @@ class AdaptiveMaxPooling1D(_AdaptivePoolingBase):
         self,
         output_size: int | Sequence[int],
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize AdaptiveMaxPooling1D.
 
@@ -1430,7 +1538,7 @@ class AdaptiveMaxPooling2D(_AdaptivePoolingBase):
         self,
         output_size: int | Sequence[int],
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize AdaptiveMaxPooling2D.
 
@@ -1449,7 +1557,7 @@ class AdaptiveMaxPooling3D(_AdaptivePoolingBase):
         self,
         output_size: int | Sequence[int],
         data_format: DataFormatSpec = None,
-        **kwargs: TensorLike,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize AdaptiveMaxPooling3D.
 

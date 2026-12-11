@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 import builtins
+from collections.abc import Callable, Mapping
+import contextlib
 import math
+from types import ModuleType, TracebackType
+from typing import Protocol, runtime_checkable
 
+from ml_switcheroo_compiler.backends.eager_registry.types_base import (
+    BackendArg,
+    BackendOperand,
+)
+from ml_switcheroo_compiler.backends.registry import BackendRegistry
+from ml_switcheroo_compiler.backends.static_module_bindings import (
+    register_module_binding_extractor,
+)
 import ml_switcheroo_compiler.ops as msc_ops
+from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.core.tensor import Tensor
 from ml_switcheroo_compiler.ops.shape.dynamic_slicing import (
     dynamic_update_slice as _msc_dynamic_slicing_dynamic_update_slice,
@@ -22,11 +34,166 @@ from zero_keras.types import (
     ConfigValue,
     ConvConfigProtocol,
     DTypeLike,
+    DTypePolicyProtocol,
+    EvaluatedTensor,
     ShapeCarrierProtocol,
     ShapeTuple,
     SupportsCall,
+    SupportsUnderlyingTensor,
     TensorLike,
+    parse_dtype_str,
+    parse_shape,
 )
+
+
+@runtime_checkable
+class _RuntimeProtocolModuleProtocol(Protocol):
+    """Protocol for compiler runtime-protocol modules exposing ``extract_numpy_module_bindings``."""
+
+    def extract_numpy_module_bindings(
+        self,
+        mod: ModuleType,
+    ) -> Mapping[str, BackendOperand | ModuleType]:
+        """Extract static runtime symbol bindings for ``mod``.
+
+        Args:
+            mod: Imported runtime backend module.
+
+        Returns:
+            Mapping[str, BackendOperand | ModuleType]: Statically bound symbol table.
+        """
+
+
+_CACHED_BACKEND_MODULES: tuple[str, ...] = (
+    "numpy",
+    "numpy.linalg",
+    "numpy.fft",
+    "numpy.random",
+    "numpy.lib",
+    "numpy.lib.stride_tricks",
+    "scipy",
+    "scipy.special",
+    "scipy.linalg",
+    "scipy.fft",
+    "scipy.signal",
+    "scipy.ndimage",
+)
+
+
+def _install_cached_backend_bindings(
+    proto_mod: ModuleType | BackendArg | _RuntimeProtocolModuleProtocol | None = None,
+) -> bool:
+    """Memoize ``ml_switcheroo_compiler`` static NumPy/SciPy symbol tables per module instance.
+
+    Args:
+        proto_mod: Optional pre-loaded runtime protocol module or test stub.
+
+    Returns:
+        bool: ``True`` when memoized extractors were installed, ``False`` if unavailable.
+    """
+    resolved: ModuleType | BackendArg | _RuntimeProtocolModuleProtocol | None = (
+        proto_mod
+        if proto_mod is not None
+        else BackendRegistry.try_load_optional_module(
+            "ml_switcheroo_compiler.backends.numpy._runtime_protocol"
+        )
+    )
+    if not isinstance(resolved, _RuntimeProtocolModuleProtocol):
+        return False
+
+    raw_extractor = resolved.extract_numpy_module_bindings
+    table_cache: dict[int, Mapping[str, BackendOperand | ModuleType]] = {}
+
+    def _cached_extract(mod: ModuleType) -> Mapping[str, BackendOperand | ModuleType]:
+        """Return memoized static symbol bindings for ``mod``.
+
+        Args:
+            mod: Imported runtime backend module.
+
+        Returns:
+            Mapping[str, BackendOperand | ModuleType]: Cached symbol table for ``mod``.
+        """
+        key = id(mod)
+        cached = table_cache.get(key)
+        if cached is None:
+            cached = raw_extractor(mod)
+            table_cache[key] = cached
+        return cached
+
+    for mod_name in _CACHED_BACKEND_MODULES:
+        register_module_binding_extractor(mod_name, _cached_extract)
+    return True
+
+
+_install_cached_backend_bindings()
+
+
+@runtime_checkable
+class _ArchiveContextManagerProtocol(Protocol):
+    """Protocol for archive objects acting as context managers yielding ``dict[str, Tensor]``."""
+
+    def __enter__(self) -> dict[str, Tensor]:
+        """Enter archive context.
+
+        Returns:
+            dict[str, Tensor]: Loaded archive tensors.
+        """
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> bool | None:
+        """Exit archive context.
+
+        Args:
+            exc_type: Exception class if raised.
+            exc_val: Exception instance if raised.
+            exc_tb: Traceback if raised.
+
+        Returns:
+            bool | None: Optional suppression flag.
+        """
+
+
+def as_eager_tensor(
+    x: TensorLike | OpValue,
+    dtype: DTypeLike = None,
+) -> Tensor:
+    """Coerce ``x`` unconditionally into a concrete compiler ``Tensor``.
+
+    Args:
+        x: Input tensor, symbolic ``KerasTensor``, ``Variable``, array, or scalar.
+        dtype: Optional target dtype specification.
+
+    Returns:
+        Tensor: Concrete compiler ``Tensor`` instance.
+    """
+    from zero_keras.tensors import KerasTensor
+
+    if isinstance(x, SupportsUnderlyingTensor):
+        base: Tensor = x._tensor
+    elif isinstance(x, KerasTensor):
+        if isinstance(x.data, Tensor):
+            base = x.data
+        elif x.data is not None:
+            base = msc_ops.asarray(x.data)
+        else:
+            safe_s = builtins.tuple(
+                int(d) if isinstance(d, int) and d >= 0 else 1 for d in (x.shape or ())
+            )
+            base = msc_ops.zeros(safe_s)
+    elif isinstance(x, Tensor):
+        base = x
+    else:
+        base = msc_ops.asarray(x)
+
+    if dtype is not None:
+        dt_str = parse_dtype_str(dtype)
+        casted: OpValue = msc_ops.cast(base, dt_str)
+        return casted if isinstance(casted, Tensor) else msc_ops.asarray(casted)
+    return base
 
 
 def _compute_spatial_dim(
@@ -63,6 +230,7 @@ def _infer_symbolic_shape(
     in_shape: tuple[int | None, ...],
     call_args: tuple[TensorLike, ...],
     shape_kwargs: dict[str, ConfigValue],
+    conv_cfg: ConvConfigProtocol | None = None,
 ) -> tuple[int | None, ...] | list[tuple[int | None, ...]] | None:
     """Infer symbolic output tensor shape for operations not covered by the compiler registry.
 
@@ -71,17 +239,22 @@ def _infer_symbolic_shape(
         in_shape: Primary input shape tuple.
         call_args: Positional arguments passed to the operation.
         shape_kwargs: Keyword arguments passed to the operation.
+        conv_cfg: Optional convolution configuration object passed positionally.
 
     Returns:
         tuple[int | None, ...] | list[tuple[int | None, ...]] | None: Inferred output shape(s), or ``None`` to fall back.
     """
-    if name in ("conv1d", "conv2d", "conv3d") and len(call_args) >= 2:
+    if name in ("conv1d", "conv2d", "conv3d", "conv_general_dilated") and len(call_args) >= 2:
         kernel = call_args[1]
-        k_shape = kernel.shape if isinstance(kernel, ShapeCarrierProtocol) else None
-        cfg = call_args[2] if len(call_args) >= 3 else shape_kwargs.get("config")
+        k_shape = parse_shape(kernel.shape) if isinstance(kernel, ShapeCarrierProtocol) else None
+        cfg: ConvConfigProtocol | TensorLike | ConfigValue = (
+            conv_cfg
+            if conv_cfg is not None
+            else (call_args[2] if len(call_args) >= 3 else shape_kwargs.get("config"))
+        )
         if k_shape is not None and len(in_shape) >= 3 and len(k_shape) >= 3:
             rank = len(in_shape) - 2
-            out_channels = k_shape[-1]
+            out_channels: int | None = k_shape[-1]
             strides_seq = (
                 cfg.window_strides
                 if isinstance(cfg, ConvConfigProtocol) and cfg.window_strides is not None
@@ -114,38 +287,45 @@ def _infer_symbolic_shape(
         s_raw = shape_kwargs.get("strides")
         p_raw = str(shape_kwargs.get("padding", "VALID"))
         if isinstance(w_raw, (list, builtins.tuple)) and len(w_raw) == len(in_shape):
-            s_seq = s_raw if isinstance(s_raw, (list, builtins.tuple)) else w_raw
-            return builtins.tuple(
-                in_shape[i]
-                if int(w_raw[i]) == 1 and int(s_seq[i]) == 1
-                else _compute_spatial_dim(in_shape[i], int(w_raw[i]), int(s_seq[i]), p_raw)
-                for i in range(len(in_shape))
+            w_ints = [int(v) for v in w_raw if isinstance(v, (int, float))]
+            s_seq = (
+                [int(v) for v in s_raw if isinstance(v, (int, float))]
+                if isinstance(s_raw, (list, builtins.tuple))
+                else w_ints
             )
+            if len(w_ints) == len(in_shape) and len(s_seq) == len(in_shape):
+                return builtins.tuple(
+                    in_shape[i]
+                    if w_ints[i] == 1 and s_seq[i] == 1
+                    else _compute_spatial_dim(in_shape[i], w_ints[i], s_seq[i], p_raw)
+                    for i in range(len(in_shape))
+                )
 
     if name in ("Concatenate", "concatenate") and len(call_args) >= 1:
         seq = call_args[0]
         if isinstance(seq, (list, builtins.tuple)):
-            shapes = [
-                t.shape for t in seq if isinstance(t, ShapeCarrierProtocol) and t.shape is not None
+            shapes: list[ShapeTuple] = [
+                parse_shape(t.shape)
+                for t in seq
+                if isinstance(t, ShapeCarrierProtocol) and t.shape is not None
             ]
             first_s = shapes[0]
             ndim = len(first_s)
             ax_raw = shape_kwargs.get("axis", call_args[1] if len(call_args) > 1 else -1)
             ax = int(ax_raw) if isinstance(ax_raw, int) else -1
             norm_ax = ax if ax >= 0 else ndim + ax
-            axis_dims = [s[norm_ax] for s in shapes if len(s) == ndim]
-            total_dim = (
-                None
-                if any(d is None for d in axis_dims)
-                else builtins.sum(int(d) for d in axis_dims if d is not None)
+            axis_dims: list[int | None] = [s[norm_ax] for s in shapes if len(s) == ndim]
+            known_axis_dims: list[int] = [d for d in axis_dims if d is not None]
+            total_dim: int | None = (
+                None if len(known_axis_dims) != len(axis_dims) else builtins.sum(known_axis_dims)
             )
-            res_list = list(first_s)
+            res_list: list[int | None] = list(first_s)
             res_list[norm_ax] = total_dim
             return builtins.tuple(res_list)
 
     if name in ("matmul", "dot") and len(call_args) >= 2:
         rhs = call_args[1]
-        r_shape = rhs.shape if isinstance(rhs, ShapeCarrierProtocol) else None
+        r_shape = parse_shape(rhs.shape) if isinstance(rhs, ShapeCarrierProtocol) else None
         if r_shape is not None and len(in_shape) >= 1 and len(r_shape) >= 2:
             return (*in_shape[:-1], r_shape[-1])
 
@@ -186,12 +366,212 @@ def _infer_symbolic_shape(
     return None
 
 
+def _broadcast_two_shapes(lhs: ShapeTuple, rhs: ShapeTuple) -> ShapeTuple:
+    """Compute NumPy-compatible broadcast shape between two symbolic shape tuples.
+
+    Args:
+        lhs: Left operand shape tuple.
+        rhs: Right operand shape tuple.
+
+    Returns:
+        ShapeTuple: Broadcast output shape tuple.
+    """
+    rank = builtins.max(len(lhs), len(rhs))
+    padded_l: ShapeTuple = (1,) * (rank - len(lhs)) + lhs
+    padded_r: ShapeTuple = (1,) * (rank - len(rhs)) + rhs
+    result: list[int | None] = []
+    for dl, dr in zip(padded_l, padded_r):
+        if dl == 1:
+            result.append(dr)
+        elif dr == 1 or dl == dr:
+            result.append(dl)
+        else:
+            result.append(None)
+    return builtins.tuple(result)
+
+
+def _coerce_shape_arg(raw: TensorLike | ConfigValue) -> ShapeTuple | None:
+    """Parse a candidate shape tuple/sequence or integer into a ``ShapeTuple``.
+
+    Args:
+        raw: Candidate shape argument from positional or keyword call arguments.
+
+    Returns:
+        ShapeTuple | None: Parsed ``ShapeTuple`` if valid, else ``None``.
+    """
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return (raw,)
+    if isinstance(raw, (list, builtins.tuple)):
+        parsed_dims: list[int | None] = []
+        for d in raw:
+            if d is None:
+                parsed_dims.append(None)
+            elif isinstance(d, int) and not isinstance(d, bool):
+                parsed_dims.append(d)
+            else:
+                return None
+        return builtins.tuple(parsed_dims)
+    return None
+
+
+def compute_shape_propagation(
+    name: str,
+    in_shape: ShapeTuple | None,
+    call_args: tuple[TensorLike, ...] = (),
+    shape_kwargs: dict[str, ConfigValue] | None = None,
+) -> ShapeTuple | list[ShapeTuple]:
+    """Propagate symbolic output tensor shape(s) for operation ``name``.
+
+    Args:
+        name: Canonical operation identifier.
+        in_shape: Primary input tensor shape tuple, or ``None`` if unranked.
+        call_args: Positional arguments passed to the operation.
+        shape_kwargs: Optional keyword configuration arguments passed to the operation.
+
+    Returns:
+        ShapeTuple | list[ShapeTuple]: Inferred output shape tuple (or list of shape tuples).
+    """
+    if in_shape is None:
+        return ()
+    kw: dict[str, ConfigValue] = shape_kwargs if shape_kwargs is not None else {}
+    ndim = len(in_shape)
+
+    if name == "reshape":
+        raw_target = call_args[1] if len(call_args) >= 2 else kw.get("newshape", kw.get("shape"))
+        target = _coerce_shape_arg(raw_target)
+        if target is not None:
+            if -1 in target and builtins.all(d is not None and d >= 0 for d in in_shape):
+                total = math.prod(int(d) for d in in_shape if d is not None)
+                known = [int(d) for d in target if d is not None and d != -1]
+                denom = math.prod(known) if known else 1
+                inferred = (total // denom) if denom > 0 and total % denom == 0 else None
+                return builtins.tuple(inferred if d == -1 else d for d in target)
+            return builtins.tuple(None if d == -1 else d for d in target)
+
+    if name == "expand_dims":
+        ax_raw = call_args[1] if len(call_args) >= 2 else kw.get("axis", 0)
+        if isinstance(ax_raw, int) and not isinstance(ax_raw, bool):
+            out_rank = ndim + 1
+            norm_ax = ax_raw if ax_raw >= 0 else out_rank + ax_raw
+            clamped = builtins.max(0, builtins.min(out_rank, norm_ax))
+            dims = list(in_shape)
+            dims.insert(clamped, 1)
+            return builtins.tuple(dims)
+
+    if name == "squeeze":
+        ax_raw = call_args[1] if len(call_args) >= 2 else kw.get("axis")
+        if ax_raw is None:
+            return builtins.tuple(d for d in in_shape if d != 1)
+        axes = (
+            [int(a) for a in ax_raw if isinstance(a, int)]
+            if isinstance(ax_raw, (list, builtins.tuple))
+            else ([int(ax_raw)] if isinstance(ax_raw, int) else [])
+        )
+        norm_axes = {a if a >= 0 else ndim + a for a in axes}
+        return builtins.tuple(d for i, d in enumerate(in_shape) if not (i in norm_axes and d == 1))
+
+    if name == "transpose":
+        axes_raw = call_args[1] if len(call_args) >= 2 else kw.get("axes")
+        if axes_raw is None:
+            return builtins.tuple(reversed(in_shape))
+        perm = _coerce_shape_arg(axes_raw)
+        if (
+            perm is not None
+            and len(perm) == ndim
+            and builtins.all(p is not None and 0 <= p < ndim for p in perm)
+        ):
+            return builtins.tuple(in_shape[int(p)] for p in perm if p is not None)
+
+    if name in ("ravel", "flatten"):
+        if builtins.all(d is not None and d >= 0 for d in in_shape):
+            return (math.prod(int(d) for d in in_shape if d is not None),)
+        return (None,)
+
+    if name == "broadcast_to":
+        raw_target = call_args[1] if len(call_args) >= 2 else kw.get("shape")
+        target = _coerce_shape_arg(raw_target)
+        if target is not None:
+            return target
+
+    if name == "one_hot":
+        nc_raw = call_args[1] if len(call_args) >= 2 else kw.get("num_classes")
+        if isinstance(nc_raw, int) and not isinstance(nc_raw, bool):
+            return (*in_shape, int(nc_raw))
+
+    if name in ("mean", "var", "std", "argmax", "argmin", "count_nonzero", "logsumexp"):
+        ax_val = kw.get("axis", call_args[1] if len(call_args) >= 2 else None)
+        keep_val = bool(kw.get("keepdims", False))
+        if ax_val is None:
+            return (1,) * ndim if keep_val else ()
+        axes_list = (
+            [int(a) for a in ax_val if isinstance(a, int)]
+            if isinstance(ax_val, (list, builtins.tuple))
+            else ([int(ax_val)] if isinstance(ax_val, int) else [])
+        )
+        norm_axes = {a if a >= 0 else ndim + a for a in axes_list}
+        if keep_val:
+            return builtins.tuple(1 if i in norm_axes else in_shape[i] for i in range(ndim))
+        return builtins.tuple(in_shape[i] for i in range(ndim) if i not in norm_axes)
+
+    out_shape: ShapeTuple = in_shape
+    for extra in call_args[1:]:
+        if isinstance(extra, ShapeCarrierProtocol) and extra.shape is not None:
+            out_shape = _broadcast_two_shapes(out_shape, parse_shape(extra.shape))
+    return out_shape
+
+
+def _coerce_pos_tensor_arg(
+    arg: TensorLike | ConfigValue | DTypeLike | Callable[..., TensorLike],
+) -> TensorLike | None:
+    """Coerce a positional call argument into ``TensorLike`` when applicable for shape inference.
+
+    Args:
+        arg: Candidate positional argument passed to an operation.
+
+    Returns:
+        TensorLike | None: Narrowed ``TensorLike`` (including sequences of tensors) or ``None``.
+    """
+    from zero_keras.tensors import KerasTensor
+
+    if isinstance(
+        arg,
+        (
+            Tensor,
+            KerasTensor,
+            ShapeCarrierProtocol,
+            int,
+            float,
+            bool,
+            complex,
+            bytes,
+        ),
+    ):
+        return arg
+    if isinstance(arg, (list, builtins.tuple)):
+        items: list[TensorLike] = []
+        for elem in arg:
+            coerced = _coerce_pos_tensor_arg(elem)
+            if coerced is None:
+                return None
+            items.append(coerced)
+        return items if isinstance(arg, list) else builtins.tuple(items)
+    return None
+
+
 def _dispatch_op(
     name: str,
-    msc_op: SupportsCall,
+    msc_op: Callable[..., OpValue],
     args: tuple[TensorLike, ...],
     kwargs: dict[str, ConfigValue],
-    bound_params: tuple[tuple[str, TensorLike, TensorLike, bool], ...] = (),
+    bound_params: tuple[
+        tuple[
+            str,
+            TensorLike | ConfigValue | DTypeLike | Callable[..., TensorLike],
+            TensorLike | ConfigValue | DTypeLike | Callable[..., TensorLike],
+            bool,
+        ],
+        ...,
+    ] = (),
 ) -> TensorLike:
     """Execute an operation eagerly or propagate symbolic KerasTensor shapes.
 
@@ -203,13 +583,17 @@ def _dispatch_op(
         bound_params: Optional sequence of ``(name, value, default, is_mandatory)`` tuples.
 
     Returns:
-        TensorLike: Resulting eager Tensor or symbolic KerasTensor.
+        TensorLike: Resulting eager Tensor, symbolic KerasTensor, or list/tuple of tensors.
     """
     import inspect
     from zero_keras.core_layers import KerasTensor
 
-    call_args: list[TensorLike] = list(args[:1])
-    call_kwargs: dict[str, ConfigValue] = dict(kwargs)
+    call_args: list[TensorLike | ConfigValue | DTypeLike | Callable[..., TensorLike]] = list(
+        args[:1]
+    )
+    call_kwargs: dict[str, ConfigValue | TensorLike | DTypeLike | Callable[..., TensorLike]] = dict(
+        kwargs
+    )
     shape_kwargs: dict[str, ConfigValue] = dict(kwargs)
     sig_params: set[str] = set()
     req_pos = 1
@@ -223,18 +607,25 @@ def _dispatch_op(
             in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             and p.default is inspect.Parameter.empty
         )
-    for idx, (p_name, p_val, p_default, is_mandatory) in enumerate(bound_params):
+    for idx, (p_name, p_val_raw, p_default, is_mandatory) in enumerate(bound_params):
         _ = idx
+        p_val: TensorLike | ConfigValue | Callable[..., TensorLike] = (
+            parse_dtype_str(p_val_raw)
+            if isinstance(p_val_raw, (DType, DTypePolicyProtocol))
+            else p_val_raw
+        )
         if is_mandatory:
             if p_val is not None or name == "cast":
                 call_args.append(p_val)
-                shape_kwargs.setdefault(p_name, p_val)
+                if isinstance(p_val, (int, float, bool, str, tuple, list, dict)) or p_val is None:
+                    shape_kwargs.setdefault(p_name, p_val)
         elif (
             (p_val is not None)
             if p_default is None
             else (not isinstance(p_val, type(p_default)) or p_val != p_default)
         ):
-            shape_kwargs.setdefault(p_name, p_val)
+            if isinstance(p_val, (int, float, bool, str, tuple, list, dict)) or p_val is None:
+                shape_kwargs.setdefault(p_name, p_val)
             if len(call_args) < req_pos and p_name not in sig_params:
                 call_args.append(p_val)
             elif p_name in sig_params or (
@@ -246,7 +637,7 @@ def _dispatch_op(
                 call_args.append(p_val)
     call_args.extend(args[1:])
 
-    flat_args: list[TensorLike] = []
+    flat_args: list[TensorLike | ConfigValue | DTypeLike | Callable[..., TensorLike]] = []
     for a in call_args:
         if isinstance(a, (list, tuple)):
             flat_args.extend(a)
@@ -262,22 +653,85 @@ def _dispatch_op(
         if isinstance(x, KerasTensor):
             import zero_keras.ops as _zk_ops
 
+            pos_list: list[TensorLike] = []
+            conv_cfg: ConvConfigProtocol | None = None
+            for a_raw in call_args:
+                a_cand: (
+                    TensorLike
+                    | ConfigValue
+                    | DTypeLike
+                    | Callable[..., TensorLike]
+                    | ConvConfigProtocol
+                ) = a_raw
+                if isinstance(a_cand, ConvConfigProtocol):
+                    conv_cfg = a_cand
+                elif (coerced_a := _coerce_pos_tensor_arg(a_raw)) is not None:
+                    pos_list.append(coerced_a)
+            pos_tensors: tuple[TensorLike, ...] = builtins.tuple(pos_list)
             custom_shape = (
-                _infer_symbolic_shape(name, x.shape, builtins.tuple(call_args), shape_kwargs)
+                _infer_symbolic_shape(name, x.shape, pos_tensors, shape_kwargs, conv_cfg=conv_cfg)
                 if x.shape is not None
                 else None
             )
             shape_or_shapes = (
                 custom_shape
                 if custom_shape is not None
-                else _zk_ops.compute_shape_propagation(
-                    name, x.shape, builtins.tuple(call_args), shape_kwargs
-                )
+                else _zk_ops.compute_shape_propagation(name, x.shape, pos_tensors, shape_kwargs)
             )
             if isinstance(shape_or_shapes, list):
                 return [KerasTensor(s, dtype=x.dtype) for s in shape_or_shapes]
             return KerasTensor(shape_or_shapes, dtype=x.dtype)
-    return msc_op(*call_args, **call_kwargs)
+    out_raw: OpValue = msc_op(*call_args, **call_kwargs)
+    if isinstance(out_raw, (Tensor, KerasTensor)):
+        return out_raw
+    if isinstance(out_raw, (int, float, bool, complex, bytes)):
+        return out_raw
+    if isinstance(out_raw, list):
+        return [
+            item if isinstance(item, (Tensor, KerasTensor)) else as_eager_tensor(item)
+            for item in out_raw
+        ]
+    if isinstance(out_raw, builtins.tuple):
+        return builtins.tuple(
+            item if isinstance(item, (Tensor, KerasTensor)) else as_eager_tensor(item)
+            for item in out_raw
+        )
+    return as_eager_tensor(out_raw)
+
+
+def _dispatch_tensor_op(
+    name: str,
+    msc_op: Callable[..., OpValue],
+    args: tuple[TensorLike, ...],
+    kwargs: dict[str, ConfigValue],
+    bound_params: tuple[
+        tuple[
+            str,
+            TensorLike | ConfigValue | DTypeLike | Callable[..., TensorLike],
+            TensorLike | ConfigValue | DTypeLike | Callable[..., TensorLike],
+            bool,
+        ],
+        ...,
+    ] = (),
+) -> EvaluatedTensor:
+    """Execute a single-tensor operation eagerly or symbolically returning ``EvaluatedTensor``.
+
+    Args:
+        name: Standardized operation name.
+        msc_op: Underlying compiler callable.
+        args: Positional tensor or scalar arguments.
+        kwargs: Keyword configuration arguments.
+        bound_params: Optional sequence of ``(name, value, default, is_mandatory)`` tuples.
+
+    Returns:
+        EvaluatedTensor: Resulting eager ``Tensor`` or symbolic ``KerasTensor``.
+    """
+    from zero_keras.tensors import KerasTensor
+
+    res = _dispatch_op(name, msc_op, args, kwargs, bound_params)
+    if isinstance(res, (Tensor, KerasTensor)):
+        return res
+    return as_eager_tensor(res)
 
 
 def _wrap_op(name: str, msc_op: SupportsCall) -> SupportsCall:
@@ -291,7 +745,7 @@ def _wrap_op(name: str, msc_op: SupportsCall) -> SupportsCall:
         SupportsCall: Wrapped operation callable.
     """
 
-    def wrapper(*args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+    def wrapper(*args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
         """Invoke the wrapped operation.
 
         Args:
@@ -299,9 +753,9 @@ def _wrap_op(name: str, msc_op: SupportsCall) -> SupportsCall:
             **kwargs: Keyword arguments.
 
         Returns:
-            TensorLike: Operation result.
+            EvaluatedTensor: Operation result.
         """
-        return _dispatch_op(name, msc_op, args, kwargs)
+        return _dispatch_tensor_op(name, msc_op, args, kwargs)
 
     return wrapper
 
@@ -309,13 +763,14 @@ def _wrap_op(name: str, msc_op: SupportsCall) -> SupportsCall:
 class _ContextArchiveProtocol:
     """Typed context manager wrapper for loaded ``.npz`` archive dictionaries."""
 
-    def __init__(self, archive: TensorLike) -> None:
+    def __init__(self, archive: OpValue) -> None:
         """Initialize the archive context wrapper.
 
         Args:
             archive: Raw archive object returned by backend ``load``.
         """
-        self._archive = archive
+        self._archive: OpValue | _ArchiveContextManagerProtocol = archive
+        self._stack: contextlib.ExitStack = contextlib.ExitStack()
 
     def __enter__(self) -> dict[str, Tensor]:
         """Enter context and return the mapping of archive array keys to tensors.
@@ -323,14 +778,20 @@ class _ContextArchiveProtocol:
         Returns:
             dict[str, Tensor]: Mapping of array names to tensors.
         """
-        raw: dict[str, Tensor] = self._archive.__enter__()
-        return raw
+        if isinstance(self._archive, _ArchiveContextManagerProtocol):
+            return self._stack.enter_context(self._archive)
+        if isinstance(self._archive, dict):
+            return {
+                str(k): (v if isinstance(v, Tensor) else as_eager_tensor(v))
+                for k, v in self._archive.items()
+            }
+        return {}
 
     def __exit__(
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: TensorLike | None = None,
+        exc_tb: TracebackType | None = None,
     ) -> None:
         """Exit archive context.
 
@@ -339,7 +800,8 @@ class _ContextArchiveProtocol:
             exc_val: Exception instance if raised.
             exc_tb: Traceback object if raised.
         """
-        self._archive.__exit__(exc_type, exc_val, exc_tb)
+        _ = exc_type, exc_val, exc_tb
+        self._stack.close()
 
 
 def associative_scan(
@@ -378,10 +840,10 @@ def associative_scan(
 
 def cast(
     x: TensorLike,
-    dtype: TensorLike | None = None,
+    dtype: DTypeLike | TensorLike = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Cast a tensor to the desired dtype.
 
     Args:
@@ -391,18 +853,25 @@ def cast(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("cast", msc_ops.cast, (x, *args), kwargs, (("dtype", dtype, None, True),))
+    from zero_keras.utils.generic_utils import standardize_dtype
+
+    norm_dtype: TensorLike | str | None = (
+        standardize_dtype(dtype) if isinstance(dtype, (str, DType, DTypePolicyProtocol)) else dtype
+    )
+    return _dispatch_tensor_op(
+        "cast", msc_ops.cast, (x, *args), kwargs, (("dtype", norm_dtype, None, True),)
+    )
 
 
 def cond(
     pred: TensorLike,
-    true_fn: TensorLike | None = None,
-    false_fn: TensorLike | None = None,
+    true_fn: Callable[[], TensorLike] | TensorLike | None = None,
+    false_fn: Callable[[], TensorLike] | TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Conditionally applies `true_fn` or `false_fn`.
 
     Args:
@@ -413,9 +882,9 @@ def cond(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "cond",
         msc_ops.cond,
         (pred, *args),
@@ -424,7 +893,7 @@ def cond(
     )
 
 
-def convert_to_numpy(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def convert_to_numpy(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> OpValue:
     """Convert a tensor to a NumPy array.
 
     Args:
@@ -433,19 +902,23 @@ def convert_to_numpy(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) ->
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``convert_to_numpy``.
+        OpValue: Result backend/NumPy array of ``convert_to_numpy``.
     """
-    return _dispatch_op("convert_to_numpy", msc_ops.convert_to_numpy, (x, *args), kwargs)
+    from zero_keras.tensors import KerasTensor
+
+    if isinstance(x, KerasTensor) and x.data is None:
+        return x
+    return msc_ops.convert_to_numpy(as_eager_tensor(x), *args, **kwargs)
 
 
 def convert_to_tensor(
     x: TensorLike,
-    dtype: TensorLike | None = None,
-    sparse: TensorLike | None = None,
-    ragged: TensorLike | None = None,
+    dtype: DTypeLike | TensorLike = None,
+    sparse: bool | TensorLike | None = None,
+    ragged: bool | TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Convert a NumPy array or Python array to a tensor.
 
     Args:
@@ -457,15 +930,20 @@ def convert_to_tensor(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    from zero_keras.utils.generic_utils import standardize_dtype
+
+    norm_dtype: TensorLike | str | None = (
+        standardize_dtype(dtype) if isinstance(dtype, (str, DType, DTypePolicyProtocol)) else dtype
+    )
+    return _dispatch_tensor_op(
         "convert_to_tensor",
         msc_ops.convert_to_tensor,
         (x, *args),
         kwargs,
         (
-            ("dtype", dtype, None, False),
+            ("dtype", norm_dtype, None, False),
             ("sparse", sparse, None, False),
             ("ragged", ragged, None, False),
         ),
@@ -473,10 +951,10 @@ def convert_to_tensor(
 
 
 def custom_gradient(
-    f: TensorLike,
+    f: Callable[..., TensorLike] | TensorLike,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> Callable[..., EvaluatedTensor] | TensorLike:
     """Decorator to define a function with a custom gradient.
 
     Args:
@@ -485,9 +963,33 @@ def custom_gradient(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        Callable[..., EvaluatedTensor] | TensorLike: Wrapped custom-gradient callable or symbolic tensor.
     """
-    return _dispatch_op("custom_gradient", msc_ops.custom_gradient, (f, *args), kwargs)
+    from zero_keras.tensors import KerasTensor
+
+    if isinstance(f, KerasTensor):
+        return f
+    raw_wrapped = msc_ops.custom_gradient(f, *args, **kwargs)
+    if callable(raw_wrapped):
+
+        def _wrapped_custom_grad(
+            *call_args: TensorLike,
+        ) -> EvaluatedTensor:
+            """Execute the custom-gradient wrapped forward callable.
+
+            Args:
+                *call_args: Positional tensor arguments.
+
+            Returns:
+                EvaluatedTensor: Forward computation output tensor.
+            """
+            res_val = raw_wrapped(*call_args)
+            return (
+                res_val if isinstance(res_val, (Tensor, KerasTensor)) else as_eager_tensor(res_val)
+            )
+
+        return _wrapped_custom_grad
+    return as_eager_tensor(raw_wrapped)
 
 
 def dtype(x: TensorLike) -> str:
@@ -514,7 +1016,7 @@ def dynamic_update_slice(
     start_indices: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Update a slice of ``inputs`` with ``update`` starting at ``start_indices``.
 
     Args:
@@ -525,12 +1027,12 @@ def dynamic_update_slice(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Tensor with the updated slice.
+        EvaluatedTensor: Tensor with the updated slice.
     """
     pos = (
         (inputs, update, *args) if start_indices is None else (inputs, update, start_indices, *args)
     )
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "dynamic_update_slice", _msc_dynamic_slicing_dynamic_update_slice, pos, kwargs
     )
 
@@ -608,7 +1110,7 @@ def map(
     xs: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Map a function over leading array axes.
 
     Args:
@@ -618,12 +1120,12 @@ def map(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("map", msc_ops.map, (f, *args), kwargs, (("xs", xs, None, True),))
+    return _dispatch_tensor_op("map", msc_ops.map, (f, *args), kwargs, (("xs", xs, None, True),))
 
 
-def rearrange(tensor: TensorLike, pattern: str, **axes_lengths: ConfigValue) -> TensorLike:
+def rearrange(tensor: TensorLike, pattern: str, **axes_lengths: ConfigValue) -> EvaluatedTensor:
     """Einops-style tensor rearrangement according to ``pattern``.
 
     Args:
@@ -632,7 +1134,7 @@ def rearrange(tensor: TensorLike, pattern: str, **axes_lengths: ConfigValue) -> 
         **axes_lengths: Explicit dimension sizes for decomposed axes.
 
     Returns:
-        TensorLike: Rearranged tensor.
+        EvaluatedTensor: Rearranged tensor.
     """
     from zero_keras.ops.numpy import copy
 
@@ -640,7 +1142,7 @@ def rearrange(tensor: TensorLike, pattern: str, **axes_lengths: ConfigValue) -> 
     return copy(tensor)
 
 
-def saturate_cast(x: TensorLike, dtype: DTypeLike) -> TensorLike:
+def saturate_cast(x: TensorLike, dtype: DTypeLike) -> EvaluatedTensor:
     """Perform a safe saturating cast of ``x`` to ``dtype``.
 
     Args:
@@ -648,9 +1150,10 @@ def saturate_cast(x: TensorLike, dtype: DTypeLike) -> TensorLike:
         dtype: Target data type.
 
     Returns:
-        TensorLike: Cast tensor.
+        EvaluatedTensor: Cast tensor.
     """
-    return cast(x, dtype)
+    _cast_op = cast
+    return _cast_op(x, dtype)
 
 
 def scan(
@@ -699,7 +1202,7 @@ def scatter(
     shape: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Returns a tensor of shape `shape` where `indices` are set to `values`.
 
     Args:
@@ -710,9 +1213,9 @@ def scatter(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "scatter",
         _msc_scatter_scatter,
         (indices, *args),
@@ -728,7 +1231,7 @@ def scatter_update(
     reduction: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Update inputs via updates at scattered (sparse) indices.
 
     Args:
@@ -740,9 +1243,9 @@ def scatter_update(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "scatter_update",
         _msc_scatter_tensor_scatter_update,
         (inputs, *args),
@@ -764,12 +1267,12 @@ def shape(x: TensorLike) -> ShapeTuple:
     Returns:
         ShapeTuple: Shape tuple of dimensions.
     """
-    from zero_keras.types import SymbolicTensorProtocol
+    from zero_keras.types import SymbolicTensorProtocol, parse_shape
 
     if isinstance(x, (Tensor, SymbolicTensorProtocol)):
-        return tuple(x.shape)
+        return parse_shape(x.shape)
     t = convert_to_tensor(x)
-    return tuple(t.shape)
+    return parse_shape(t.shape)
 
 
 def slice(
@@ -778,7 +1281,7 @@ def slice(
     shape: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Return a slice of an input tensor.
 
     Args:
@@ -789,9 +1292,9 @@ def slice(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "slice",
         _msc_slicing_slice,
         (inputs, *args),
@@ -806,7 +1309,7 @@ def slice_update(
     updates: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Update an input by slicing in a tensor of updated values.
 
     Args:
@@ -817,9 +1320,9 @@ def slice_update(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "slice_update",
         _msc_dynamic_slicing_dynamic_update_slice,
         (inputs, *args),
@@ -832,7 +1335,7 @@ def stop_gradient(
     variable: TensorLike,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Stops gradient computation.
 
     Args:
@@ -841,9 +1344,9 @@ def stop_gradient(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op("stop_gradient", msc_ops.stop_gradient, (variable, *args), kwargs)
+    return _dispatch_tensor_op("stop_gradient", msc_ops.stop_gradient, (variable, *args), kwargs)
 
 
 def switch(
@@ -901,7 +1404,7 @@ def vectorized_map(
     elements: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Parallel map of `function` on axis 0 of tensor(s) `elements`.
 
     Args:
@@ -911,9 +1414,9 @@ def vectorized_map(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "vectorized_map",
         msc_ops.vectorized_map,
         (function, *args),
@@ -922,7 +1425,7 @@ def vectorized_map(
     )
 
 
-def view(x: TensorLike, dtype: DTypeLike = None) -> TensorLike:
+def view(x: TensorLike, dtype: DTypeLike = None) -> EvaluatedTensor:
     """Return a view of tensor ``x`` reinterpreted as ``dtype``.
 
     Args:
@@ -930,16 +1433,19 @@ def view(x: TensorLike, dtype: DTypeLike = None) -> TensorLike:
         dtype: Optional target data type.
 
     Returns:
-        TensorLike: Reinterpreted tensor view.
+        EvaluatedTensor: Reinterpreted tensor view.
     """
     if dtype is None:
         from zero_keras.ops.numpy import copy
 
-        return copy(x)
-    return _dispatch_op("bitcast", msc_ops.bitcast, (x, dtype), {})
+        return as_eager_tensor(copy(x)) if not isinstance(x, Tensor) else copy(x)
+    dt_str = parse_dtype_str(dtype)
+    return _dispatch_tensor_op(
+        "bitcast", msc_ops.bitcast, (x,), {}, (("dtype", dt_str, None, True),)
+    )
 
 
-def view_as_complex(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def view_as_complex(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Converts a real tensor with shape `(..., 2)` to a complex tensor, where the last dimension represents the real and imaginary components of a complex tensor.
 
     Args:
@@ -948,12 +1454,12 @@ def view_as_complex(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> 
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``view_as_complex``.
+        EvaluatedTensor: Result tensor of ``view_as_complex``.
     """
-    return _dispatch_op("view_as_complex", msc_ops.view_as_complex, (x, *args), kwargs)
+    return _dispatch_tensor_op("view_as_complex", msc_ops.view_as_complex, (x, *args), kwargs)
 
 
-def view_as_real(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
+def view_as_real(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
     """Converts a complex tensor to a real tensor with shape `(..., 2)`, where the last dimension represents the real and imaginary components.
 
     Args:
@@ -962,9 +1468,9 @@ def view_as_real(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Ten
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Result tensor of ``view_as_real``.
+        EvaluatedTensor: Result tensor of ``view_as_real``.
     """
-    return _dispatch_op("view_as_real", msc_ops.view_as_real, (x, *args), kwargs)
+    return _dispatch_tensor_op("view_as_real", msc_ops.view_as_real, (x, *args), kwargs)
 
 
 def while_loop(

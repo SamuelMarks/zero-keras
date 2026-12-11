@@ -1,13 +1,20 @@
 """NASNet architectures (NASNetMobile, NASNetLarge) for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
 
+from collections.abc import Sequence
 
 from zero_keras import backend, layers
 from zero_keras.applications import imagenet_utils
 from zero_keras.core_layers import name_scope
 from zero_keras.models import Functional
+from zero_keras.types import (
+    ActivationSpec,
+    EvaluatedTensor,
+    ShapeCarrierProtocol,
+    TensorLike,
+    parse_shape,
+)
 from zero_keras.utils import file_utils, generic_utils, operation_utils
 
 BASE_WEIGHTS_PATH = "https://storage.googleapis.com/tensorflow/keras-applications/nasnet/"
@@ -18,21 +25,21 @@ NASNET_LARGE_WEIGHT_PATH_NO_TOP = f"{BASE_WEIGHTS_PATH}NASNet-large-no-top.h5"
 
 
 def NASNet(
-    input_shape: ShapeTuple | TensorLike | None = None,
-    penultimate_filters: TensorLike = 4032,
-    num_blocks: TensorLike = 6,
-    stem_block_filters: TensorLike = 96,
+    input_shape: Sequence[int | None] | None = None,
+    penultimate_filters: int = 4032,
+    num_blocks: int = 6,
+    stem_block_filters: int = 96,
     skip_reduction: bool = True,
-    filter_multiplier: TensorLike = 2,
+    filter_multiplier: int = 2,
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
+    classes: int = 1000,
     default_size: int | None = None,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = "NASNet",
-) -> TensorLike:
+) -> Functional:
     """Instantiates a NASNet model.
 
     Reference:
@@ -151,6 +158,7 @@ def NASNet(
         weights=weights,
     )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -169,7 +177,7 @@ def NASNet(
     channel_dim = 1 if backend.image_data_format() == "channels_first" else -1
     filters = penultimate_filters // 24
 
-    x = layers.Conv2D(
+    x: TensorLike = layers.Conv2D(
         stem_block_filters,
         (3, 3),
         strides=(2, 2),
@@ -183,7 +191,7 @@ def NASNet(
         x
     )
 
-    p = None
+    p: TensorLike | None = None
     x, p = _reduction_a_cell(x, p, filters // (filter_multiplier**2), block_id="stem_1")
     x, p = _reduction_a_cell(x, p, filters // filter_multiplier, block_id="stem_2")
 
@@ -233,6 +241,7 @@ def NASNet(
 
     # Ensure that the model takes into account
     # any potential predecessors of `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -283,15 +292,15 @@ def NASNet(
 
 
 def NASNetMobile(
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classes: int = 1000,
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = "nasnet_mobile",
-) -> TensorLike:
+) -> Functional:
     """Instantiates a Mobile NASNet model in ImageNet mode.
 
     Reference:
@@ -367,15 +376,15 @@ def NASNetMobile(
 
 
 def NASNetLarge(
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
     pooling: str | None = None,
-    classes: TensorLike = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classes: int = 1000,
+    classifier_activation: ActivationSpec = "softmax",
     name: str | None = "nasnet_large",
-) -> TensorLike:
+) -> Functional:
     """Instantiates a NASNet model in ImageNet mode.
 
     Reference:
@@ -450,9 +459,9 @@ def NASNetLarge(
 
 def _separable_conv_block(
     ip: TensorLike,
-    filters: TensorLike,
-    kernel_size: TensorLike = (3, 3),
-    strides: TensorLike = (1, 1),
+    filters: int,
+    kernel_size: tuple[int, int] | int = (3, 3),
+    strides: tuple[int, int] | int = (1, 1),
     block_id: str | int | None = None,
 ) -> TensorLike:
     """Adds 2 blocks of [relu-separable conv-batchnorm].
@@ -511,7 +520,7 @@ def _separable_conv_block(
 
 
 def _adjust_block(
-    p: TensorLike, ip: TensorLike, filters: TensorLike, block_id: str | int | None = None
+    p: TensorLike | None, ip: TensorLike, filters: int, block_id: str | int | None = None
 ) -> TensorLike:
     """Adjusts the input `previous path` to match the shape of the `input`.
 
@@ -531,7 +540,9 @@ def _adjust_block(
     with name_scope("adjust_block"):
         if p is None:
             p = ip
-        elif p.shape[channel_dim] != filters:
+        elif (
+            parse_shape(p.shape)[channel_dim] if isinstance(p, ShapeCarrierProtocol) else None
+        ) != filters:
             with name_scope(f"adjust_projection_block_{block_id}"):
                 p = layers.Activation("relu")(p)
                 p = layers.Conv2D(
@@ -553,8 +564,8 @@ def _adjust_block(
 
 
 def _normal_a_cell(
-    ip: TensorLike, p: TensorLike, filters: TensorLike, block_id: str | int | None = None
-) -> TensorLike:
+    ip: TensorLike, p: TensorLike | None, filters: int, block_id: str | int | None = None
+) -> tuple[TensorLike, TensorLike]:
     """Adds a Normal cell for NASNet-A (Fig. 4 in the paper).
 
     Args:
@@ -640,8 +651,8 @@ def _normal_a_cell(
 
 
 def _reduction_a_cell(
-    ip: TensorLike, p: TensorLike, filters: TensorLike, block_id: str | int | None = None
-) -> TensorLike:
+    ip: TensorLike, p: TensorLike | None, filters: int, block_id: str | int | None = None
+) -> tuple[TensorLike, TensorLike]:
     """Adds a Reduction cell for NASNet-A (Fig. 4 in the paper).
 
     Args:
@@ -757,7 +768,7 @@ def _reduction_a_cell(
         return x, ip
 
 
-def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLike:
+def preprocess_input(x: TensorLike, data_format: str | None = None) -> EvaluatedTensor:
     """Preprocess an image batch for NASNet by scaling pixels between -1 and 1.
 
     Args:
@@ -765,12 +776,12 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
         data_format: Optional image data format (``"channels_first"`` or ``"channels_last"``).
 
     Returns:
-        TensorLike: Preprocessed image tensor.
+        EvaluatedTensor: Preprocessed image tensor.
     """
     return imagenet_utils.preprocess_input(x, data_format=data_format, mode="tf")
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for NASNet.
 
     Args:
@@ -778,6 +789,6 @@ def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
         top: Number of top predictions to return per sample.
 
     Returns:
-        TensorLike: List of lists of ``(class_id, class_name, score)`` tuples.
+        list[list[tuple[str, str, float]]]: List of lists of ``(class_id, class_name, score)`` tuples.
     """
     return imagenet_utils.decode_predictions(preds, top=top)

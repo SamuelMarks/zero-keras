@@ -1,17 +1,31 @@
 """EfficientNetV2 architectures (B0-B3, S, M, L) for Keras applications."""
 
 from __future__ import annotations
-from zero_keras.types import ShapeTuple, TensorLike
 
+from collections.abc import Callable, Sequence
 import copy
 import math
+from typing import Literal, TypedDict
 
-from zero_keras import backend
-
-from zero_keras import initializers, layers
+from zero_keras import backend, layers
 from zero_keras.applications import imagenet_utils
 from zero_keras.models import Functional
+from zero_keras.types import ActivationSpec, ConfigDict, TensorLike
 from zero_keras.utils import file_utils, generic_utils, operation_utils
+
+
+class BlockArgs(TypedDict):
+    """Configuration dictionary for an EfficientNetV2 residual block stage."""
+
+    kernel_size: int
+    num_repeat: int
+    input_filters: int
+    output_filters: int
+    expand_ratio: int
+    se_ratio: float
+    strides: int
+    conv_type: int
+
 
 BASE_WEIGHTS_PATH = "https://storage.googleapis.com/tensorflow/keras-applications/efficientnet_v2/"
 
@@ -46,7 +60,7 @@ WEIGHTS_HASHES = {
     ),
 }
 
-DEFAULT_BLOCKS_ARGS = {
+DEFAULT_BLOCKS_ARGS: dict[str, list[BlockArgs]] = {
     "efficientnetv2-s": [
         {
             "kernel_size": 3,
@@ -503,7 +517,7 @@ DEFAULT_BLOCKS_ARGS = {
     ],
 }
 
-CONV_KERNEL_INITIALIZER = {
+CONV_KERNEL_INITIALIZER: ConfigDict = {
     "class_name": "VarianceScaling",
     "config": {
         "scale": 2.0,
@@ -512,7 +526,7 @@ CONV_KERNEL_INITIALIZER = {
     },
 }
 
-DENSE_KERNEL_INITIALIZER = {
+DENSE_KERNEL_INITIALIZER: ConfigDict = {
     "class_name": "VarianceScaling",
     "config": {
         "scale": 1.0 / 3.0,
@@ -636,10 +650,10 @@ def MBConvBlock(
     strides: int = 1,
     se_ratio: float = 0.0,
     bn_momentum: float = 0.9,
-    activation: str | TensorLike | None = "swish",
+    activation: ActivationSpec = "swish",
     survival_probability: float = 0.8,
     name: str | None = None,
-) -> TensorLike:
+) -> Callable[[TensorLike], TensorLike]:
     """MBConv block: Mobile Inverted Residual Bottleneck.
 
     Args:
@@ -655,12 +669,12 @@ def MBConvBlock(
         name: Optional block name prefix.
 
     Returns:
-        TensorLike: Callable applying the MBConvBlock transformation.
+        Callable[[TensorLike], TensorLike]: Callable applying the MBConvBlock transformation.
     """
     bn_axis = 3 if backend.image_data_format() == "channels_last" else 1
 
     if name is None:
-        name = backend.get_uid("block0")
+        name = str(backend.get_uid("block0"))
 
     def apply(inputs: TensorLike) -> TensorLike:
         """Apply the MBConv inverted residual block to ``inputs``.
@@ -673,12 +687,13 @@ def MBConvBlock(
         """
         # Expansion phase
         filters = input_filters * expand_ratio
+        x: TensorLike
         if expand_ratio != 1:
             x = layers.Conv2D(
                 filters=filters,
                 kernel_size=1,
                 strides=1,
-                kernel_initializer=CONV_KERNEL_INITIALIZER,
+                kernel_initializer="he_normal",
                 padding="same",
                 data_format=backend.image_data_format(),
                 use_bias=False,
@@ -697,7 +712,7 @@ def MBConvBlock(
         x = layers.DepthwiseConv2D(
             kernel_size=kernel_size,
             strides=strides,
-            depthwise_initializer=CONV_KERNEL_INITIALIZER,
+            depthwise_initializer="he_normal",
             padding="same",
             data_format=backend.image_data_format(),
             use_bias=False,
@@ -709,7 +724,7 @@ def MBConvBlock(
         # Squeeze and excite
         if 0 < se_ratio <= 1:
             filters_se = max(1, int(input_filters * se_ratio))
-            se = layers.GlobalAveragePooling2D(name=f"{name}se_squeeze")(x)
+            se: TensorLike = layers.GlobalAveragePooling2D(name=f"{name}se_squeeze")(x)
             se_shape = (filters, 1, 1) if bn_axis == 1 else (1, 1, filters)
             se = layers.Reshape(se_shape, name=f"{name}se_reshape")(se)
 
@@ -718,7 +733,7 @@ def MBConvBlock(
                 1,
                 padding="same",
                 activation=activation,
-                kernel_initializer=CONV_KERNEL_INITIALIZER,
+                kernel_initializer="he_normal",
                 name=f"{name}se_reduce",
             )(se)
             se = layers.Conv2D(
@@ -726,7 +741,7 @@ def MBConvBlock(
                 1,
                 padding="same",
                 activation="sigmoid",
-                kernel_initializer=CONV_KERNEL_INITIALIZER,
+                kernel_initializer="he_normal",
                 name=f"{name}se_expand",
             )(se)
 
@@ -737,7 +752,7 @@ def MBConvBlock(
             filters=output_filters,
             kernel_size=1,
             strides=1,
-            kernel_initializer=CONV_KERNEL_INITIALIZER,
+            kernel_initializer="he_normal",
             padding="same",
             data_format=backend.image_data_format(),
             use_bias=False,
@@ -769,10 +784,10 @@ def FusedMBConvBlock(
     strides: int = 1,
     se_ratio: float = 0.0,
     bn_momentum: float = 0.9,
-    activation: str | TensorLike | None = "swish",
+    activation: ActivationSpec = "swish",
     survival_probability: float = 0.8,
     name: str | None = None,
-) -> TensorLike:
+) -> Callable[[TensorLike], TensorLike]:
     """Fuses the proj conv1x1 and depthwise_conv into a conv2d.
 
     Args:
@@ -788,12 +803,12 @@ def FusedMBConvBlock(
         name: Optional block name prefix.
 
     Returns:
-        TensorLike: Callable applying the FusedMBConvBlock transformation.
+        Callable[[TensorLike], TensorLike]: Callable applying the FusedMBConvBlock transformation.
     """
     bn_axis = 3 if backend.image_data_format() == "channels_last" else 1
 
     if name is None:
-        name = backend.get_uid("block0")
+        name = str(backend.get_uid("block0"))
 
     def apply(inputs: TensorLike) -> TensorLike:
         """Apply the FusedMBConv residual block to ``inputs``.
@@ -805,12 +820,13 @@ def FusedMBConvBlock(
             TensorLike: Output feature tensor.
         """
         filters = input_filters * expand_ratio
+        x: TensorLike
         if expand_ratio != 1:
             x = layers.Conv2D(
                 filters,
                 kernel_size=kernel_size,
                 strides=strides,
-                kernel_initializer=CONV_KERNEL_INITIALIZER,
+                kernel_initializer="he_normal",
                 data_format=backend.image_data_format(),
                 padding="same",
                 use_bias=False,
@@ -826,7 +842,7 @@ def FusedMBConvBlock(
         # Squeeze and excite
         if 0 < se_ratio <= 1:
             filters_se = max(1, int(input_filters * se_ratio))
-            se = layers.GlobalAveragePooling2D(name=f"{name}se_squeeze")(x)
+            se: TensorLike = layers.GlobalAveragePooling2D(name=f"{name}se_squeeze")(x)
             se_shape = (filters, 1, 1) if bn_axis == 1 else (1, 1, filters)
             se = layers.Reshape(se_shape, name=f"{name}se_reshape")(se)
 
@@ -835,7 +851,7 @@ def FusedMBConvBlock(
                 1,
                 padding="same",
                 activation=activation,
-                kernel_initializer=CONV_KERNEL_INITIALIZER,
+                kernel_initializer="he_normal",
                 name=f"{name}se_reduce",
             )(se)
             se = layers.Conv2D(
@@ -843,7 +859,7 @@ def FusedMBConvBlock(
                 1,
                 padding="same",
                 activation="sigmoid",
-                kernel_initializer=CONV_KERNEL_INITIALIZER,
+                kernel_initializer="he_normal",
                 name=f"{name}se_expand",
             )(se)
 
@@ -854,7 +870,7 @@ def FusedMBConvBlock(
             output_filters,
             kernel_size=1 if expand_ratio != 1 else kernel_size,
             strides=1 if expand_ratio != 1 else strides,
-            kernel_initializer=CONV_KERNEL_INITIALIZER,
+            kernel_initializer="he_normal",
             padding="same",
             use_bias=False,
             name=f"{name}project_conv",
@@ -888,19 +904,19 @@ def EfficientNetV2(
     depth_divisor: int = 8,
     min_depth: int = 8,
     bn_momentum: float = 0.9,
-    activation: str | TensorLike | None = "swish",
-    blocks_args: str | TensorLike = "default",
+    activation: ActivationSpec = "swish",
+    blocks_args: Sequence[BlockArgs] | Literal["default"] = "default",
     name: str = "efficientnetv2",
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     weights_name: str | None = None,
-) -> TensorLike:
+) -> Functional:
     """Instantiate the EfficientNetV2 architecture using given scaling coefficients.
 
     Args:
@@ -947,8 +963,11 @@ def EfficientNetV2(
     Returns:
         A model instance.
     """
+    resolved_blocks_args: list[BlockArgs]
     if blocks_args == "default":
-        blocks_args = DEFAULT_BLOCKS_ARGS[name]
+        resolved_blocks_args = copy.deepcopy(DEFAULT_BLOCKS_ARGS[name])
+    else:
+        resolved_blocks_args = copy.deepcopy(list(blocks_args))
 
     if not (weights in {"imagenet", None} or file_utils.exists(weights)):
         raise ValueError(
@@ -974,6 +993,7 @@ def EfficientNetV2(
         weights=weights,
     )
 
+    img_input: TensorLike
     if input_tensor is None:
         img_input = layers.Input(shape=input_shape)
     else:
@@ -984,7 +1004,7 @@ def EfficientNetV2(
 
     bn_axis = 3 if backend.image_data_format() == "channels_last" else 1
 
-    x = img_input
+    x: TensorLike = img_input
 
     if include_preprocessing:
         # Apply original V1 preprocessing for Bx variants
@@ -1004,7 +1024,7 @@ def EfficientNetV2(
 
     # Build stem
     stem_filters = round_filters(
-        filters=blocks_args[0]["input_filters"],
+        filters=resolved_blocks_args[0]["input_filters"],
         width_coefficient=width_coefficient,
         min_depth=min_depth,
         depth_divisor=depth_divisor,
@@ -1013,7 +1033,7 @@ def EfficientNetV2(
         filters=stem_filters,
         kernel_size=3,
         strides=2,
-        kernel_initializer=CONV_KERNEL_INITIALIZER,
+        kernel_initializer="he_normal",
         padding="same",
         use_bias=False,
         name="stem_conv",
@@ -1026,11 +1046,10 @@ def EfficientNetV2(
     x = layers.Activation(activation, name="stem_activation")(x)
 
     # Build blocks
-    blocks_args = copy.deepcopy(blocks_args)
     b = 0
-    blocks = float(sum(args["num_repeat"] for args in blocks_args))
+    blocks = float(sum(args["num_repeat"] for args in resolved_blocks_args))
 
-    for i, args in enumerate(blocks_args):
+    for i, args in enumerate(resolved_blocks_args):
         if args["num_repeat"] <= 0:
             raise ValueError(
                 f"The number of repeats in `EfficientNetV2` must be > 0. "
@@ -1038,35 +1057,41 @@ def EfficientNetV2(
             )
 
         # Update block input and output filters based on depth multiplier.
-        args["input_filters"] = round_filters(
+        input_filters = round_filters(
             filters=args["input_filters"],
             width_coefficient=width_coefficient,
             min_depth=min_depth,
             depth_divisor=depth_divisor,
         )
-        args["output_filters"] = round_filters(
+        output_filters = round_filters(
             filters=args["output_filters"],
             width_coefficient=width_coefficient,
             min_depth=min_depth,
             depth_divisor=depth_divisor,
         )
+        strides = args["strides"]
 
         # Determine which conv type to use:
-        block = {0: MBConvBlock, 1: FusedMBConvBlock}[args.pop("conv_type")]
-        repeats = round_repeats(repeats=args.pop("num_repeat"), depth_coefficient=depth_coefficient)
+        block_fn = {0: MBConvBlock, 1: FusedMBConvBlock}[args["conv_type"]]
+        repeats = round_repeats(repeats=args["num_repeat"], depth_coefficient=depth_coefficient)
         for j in range(repeats):
             # The first block needs to take care of stride and filter size
             # increase.
             if j > 0:
-                args["strides"] = 1
-                args["input_filters"] = args["output_filters"]
+                strides = 1
+                input_filters = output_filters
 
-            x = block(
-                activation=activation,
+            x = block_fn(
+                input_filters=input_filters,
+                output_filters=output_filters,
+                expand_ratio=args["expand_ratio"],
+                kernel_size=args["kernel_size"],
+                strides=strides,
+                se_ratio=args["se_ratio"],
                 bn_momentum=bn_momentum,
+                activation=activation,
                 survival_probability=drop_connect_rate * b / blocks,
                 name=f"block{i + 1}{chr(j + 97)}_",
-                **args,
             )(x)
             b += 1
 
@@ -1081,7 +1106,7 @@ def EfficientNetV2(
         filters=top_filters,
         kernel_size=1,
         strides=1,
-        kernel_initializer=CONV_KERNEL_INITIALIZER,
+        kernel_initializer="he_normal",
         padding="same",
         data_format=backend.image_data_format(),
         use_bias=False,
@@ -1102,8 +1127,8 @@ def EfficientNetV2(
         x = layers.Dense(
             classes,
             activation=classifier_activation,
-            kernel_initializer=DENSE_KERNEL_INITIALIZER,
-            bias_initializer=initializers.Constant(0.0),
+            kernel_initializer="lecun_uniform",
+            bias_initializer="zeros",
             name="predictions",
         )(x)
     else:
@@ -1114,6 +1139,7 @@ def EfficientNetV2(
 
     # Ensure that the model takes into account
     # any potential predecessors of `input_tensor`.
+    inputs: TensorLike
     if input_tensor is not None:
         inputs = operation_utils.get_source_inputs(input_tensor)
     else:
@@ -1124,12 +1150,13 @@ def EfficientNetV2(
 
     # Load weights.
     if weights == "imagenet":
+        weights_key = weights_name if weights_name is not None else ""
         if include_top:
             file_suffix = ".h5"
-            file_hash = WEIGHTS_HASHES[weights_name][0]
+            file_hash = WEIGHTS_HASHES[weights_key][0]
         else:
             file_suffix = "_notop.h5"
-            file_hash = WEIGHTS_HASHES[weights_name][1]
+            file_hash = WEIGHTS_HASHES[weights_key][1]
         file_name = name + file_suffix
         weights_path = generic_utils.get_file(
             file_name,
@@ -1148,13 +1175,13 @@ def EfficientNetV2B0(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "efficientnetv2-b0",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the EfficientNetV2B0 architecture.
 
     Args:
@@ -1192,13 +1219,13 @@ def EfficientNetV2B1(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "efficientnetv2-b1",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the EfficientNetV2B1 architecture.
 
     Args:
@@ -1236,13 +1263,13 @@ def EfficientNetV2B2(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "efficientnetv2-b2",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the EfficientNetV2B2 architecture.
 
     Args:
@@ -1280,13 +1307,13 @@ def EfficientNetV2B3(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "efficientnetv2-b3",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the EfficientNetV2B3 architecture.
 
     Args:
@@ -1324,13 +1351,13 @@ def EfficientNetV2S(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "efficientnetv2-s",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the EfficientNetV2S architecture.
 
     Args:
@@ -1368,13 +1395,13 @@ def EfficientNetV2M(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "efficientnetv2-m",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the EfficientNetV2M architecture.
 
     Args:
@@ -1412,13 +1439,13 @@ def EfficientNetV2L(
     include_top: bool = True,
     weights: str | None = "imagenet",
     input_tensor: TensorLike | None = None,
-    input_shape: ShapeTuple | TensorLike | None = None,
+    input_shape: Sequence[int | None] | None = None,
     pooling: str | None = None,
     classes: int = 1000,
-    classifier_activation: str | TensorLike | None = "softmax",
+    classifier_activation: ActivationSpec = "softmax",
     include_preprocessing: bool = True,
     name: str = "efficientnetv2-l",
-) -> TensorLike:
+) -> Functional:
     """Instantiates the EfficientNetV2L architecture.
 
     Args:
@@ -1466,7 +1493,7 @@ def preprocess_input(x: TensorLike, data_format: str | None = None) -> TensorLik
     return x
 
 
-def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
+def decode_predictions(preds: TensorLike, top: int = 5) -> list[list[tuple[str, str, float]]]:
     """Decode top-k ImageNet predictions for EfficientNetV2.
 
     Args:
@@ -1474,6 +1501,6 @@ def decode_predictions(preds: TensorLike, top: TensorLike = 5) -> TensorLike:
         top: Number of top predictions to return per sample.
 
     Returns:
-        TensorLike: List of lists of ``(class_id, class_name, score)`` tuples.
+        list[list[tuple[str, str, float]]]: List of lists of ``(class_id, class_name, score)`` tuples.
     """
     return imagenet_utils.decode_predictions(preds, top=top)

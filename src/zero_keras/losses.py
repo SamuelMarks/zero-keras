@@ -1,17 +1,36 @@
-"""Keras losses."""
+"""Loss functions, ``Loss`` base/subclass hierarchy, and serialization utilities for zero_keras."""
 
 from __future__ import annotations
 
-from zero_keras.types import ConfigDict, TensorLike
+from collections.abc import Callable, Mapping
+from typing import TypeVar, Union
+
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import Tensor
 
 from zero_keras import ops
+from zero_keras.ops.core import as_eager_tensor
+from zero_keras.types import (
+    ConfigDict,
+    ConfigValue,
+    DTypeLike,
+    EvaluatedTensor,
+    LossProtocol,
+    TensorLike,
+    parse_int_shape,
+    parse_shape,
+)
 
-from .activations import _to_tensor, _wrap
+from .activations import _to_tensor
+
+_LossSelfT = TypeVar("_LossSelfT", bound="Loss")
+_LossIdT = TypeVar("_LossIdT")
+_LossKwarg = Union[ConfigValue, TensorLike]
 
 
 def _reduce(
     loss: TensorLike, reduction: str | None, sample_weight: TensorLike | None = None
-) -> TensorLike:
+) -> Tensor:
     """Apply loss reduction and optional sample weighting across batch elements.
 
     Args:
@@ -20,21 +39,21 @@ def _reduce(
         sample_weight: Optional per-sample weight tensor.
 
     Returns:
-        TensorLike: Reduced scalar or unreduced per-sample loss tensor.
+        Tensor: Reduced scalar or unreduced per-sample loss tensor.
     """
-    loss = _to_tensor(loss)
+    loss_t = _to_tensor(loss)
     if sample_weight is not None:
-        sample_weight = _to_tensor(sample_weight)
-        loss = ops.multiply(loss, sample_weight)
+        sw_t = _to_tensor(sample_weight)
+        loss_t = ops.multiply(loss_t, sw_t)
 
     if reduction == "none":
-        return _wrap(loss)
+        return as_eager_tensor(loss_t)
     if reduction == "sum":
-        return _wrap(ops.sum(loss))
-    return _wrap(ops.mean(loss))
+        return as_eager_tensor(ops.sum(loss_t))
+    return as_eager_tensor(ops.mean(loss_t))
 
 
-def mean_squared_error(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def mean_squared_error(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the mean squared error between labels and predictions.
 
     Formula:
@@ -60,7 +79,7 @@ def mean_squared_error(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     return ops.mean(ops.square(y_true - y_pred), axis=-1)
 
 
-def mean_absolute_error(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def mean_absolute_error(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the mean absolute error between labels and predictions.
 
     ```python
@@ -84,7 +103,7 @@ def mean_absolute_error(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     return ops.mean(ops.abs(y_true - y_pred), axis=-1)
 
 
-def mean_absolute_percentage_error(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def mean_absolute_percentage_error(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the mean absolute percentage error between `y_true` & `y_pred`.
 
     Formula:
@@ -116,7 +135,7 @@ def mean_absolute_percentage_error(y_true: TensorLike, y_pred: TensorLike) -> Te
     return 100.0 * ops.mean(diff, axis=-1)
 
 
-def mean_squared_logarithmic_error(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def mean_squared_logarithmic_error(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the mean squared logarithmic error between `y_true` & `y_pred`.
 
     Formula:
@@ -149,7 +168,7 @@ def mean_squared_logarithmic_error(y_true: TensorLike, y_pred: TensorLike) -> Te
     return ops.mean(ops.square(first_log - second_log), axis=-1)
 
 
-def huber(y_true: TensorLike, y_pred: TensorLike, delta: float = 1.0) -> TensorLike:
+def huber(y_true: TensorLike, y_pred: TensorLike, delta: float = 1.0) -> EvaluatedTensor:
     """Computes Huber loss value.
 
     Formula:
@@ -189,7 +208,7 @@ def huber(y_true: TensorLike, y_pred: TensorLike, delta: float = 1.0) -> TensorL
     return ops.mean(0.5 * ops.square(quadratic) + delta * linear, axis=-1)
 
 
-def log_cosh(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def log_cosh(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Logarithm of the hyperbolic cosine of the prediction error.
 
     Formula:
@@ -224,7 +243,7 @@ def log_cosh(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     )
 
 
-def hinge(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def hinge(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the hinge loss between `y_true` & `y_pred`.
 
     Formula:
@@ -252,7 +271,7 @@ def hinge(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     return ops.mean(ops.maximum(1.0 - y_true * y_pred, 0.0), axis=-1)
 
 
-def squared_hinge(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def squared_hinge(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the squared hinge loss between `y_true` & `y_pred`.
 
     Formula:
@@ -280,7 +299,7 @@ def squared_hinge(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     return ops.mean(ops.square(ops.maximum(1.0 - y_true * y_pred, 0.0)), axis=-1)
 
 
-def categorical_hinge(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def categorical_hinge(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the categorical hinge loss between `y_true` & `y_pred`.
 
     Formula:
@@ -313,7 +332,7 @@ def categorical_hinge(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     return ops.maximum(neg - pos + 1.0, 0.0)
 
 
-def poisson(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def poisson(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes the Poisson loss between y_true and y_pred.
 
     Formula:
@@ -344,7 +363,7 @@ def poisson(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     return ops.mean(y_pred - y_true * ops.log(y_pred + 1e-7), axis=-1)
 
 
-def kl_divergence(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def kl_divergence(y_true: TensorLike, y_pred: TensorLike) -> EvaluatedTensor:
     """Computes Kullback-Leibler divergence loss between `y_true` & `y_pred`.
 
     Formula:
@@ -381,7 +400,7 @@ def kl_divergence(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
     return ops.sum(y_true * ops.log(y_true / y_pred), axis=-1)
 
 
-def cosine_similarity(y_true: TensorLike, y_pred: TensorLike, axis: int = -1) -> TensorLike:
+def cosine_similarity(y_true: TensorLike, y_pred: TensorLike, axis: int = -1) -> EvaluatedTensor:
     """Computes the cosine similarity between labels and predictions.
 
     Formula:
@@ -423,7 +442,7 @@ def binary_crossentropy(
     y_pred: TensorLike,
     from_logits: bool = False,
     label_smoothing: float = 0.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the binary crossentropy loss.
 
     Args:
@@ -471,7 +490,7 @@ def categorical_crossentropy(
     y_pred: TensorLike,
     from_logits: bool = False,
     label_smoothing: float = 0.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the categorical crossentropy loss.
 
     Args:
@@ -499,7 +518,9 @@ def categorical_crossentropy(
     """
     y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
     if label_smoothing > 0.0:
-        num_classes = ops.cast(ops.full_like(y_pred, y_pred.shape[-1]), dtype=y_pred.dtype)
+        num_classes = ops.cast(
+            ops.full_like(y_pred, parse_int_shape(y_pred.shape)[-1]), dtype=y_pred.dtype
+        )
         y_true = y_true * (1.0 - label_smoothing) + (label_smoothing / num_classes)
 
     if from_logits:
@@ -518,7 +539,7 @@ def sparse_categorical_crossentropy(
     y_pred: TensorLike,
     from_logits: bool = False,
     ignore_class: int | None = None,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the sparse categorical crossentropy loss.
 
     Args:
@@ -547,7 +568,9 @@ def sparse_categorical_crossentropy(
 
     """
     y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
-    if len(y_true.shape) == len(y_pred.shape) and y_true.shape[-1] == 1:
+    yt_shape = parse_shape(y_true.shape)
+    yp_shape = parse_shape(y_pred.shape)
+    if len(yt_shape) == len(yp_shape) and yt_shape[-1] == 1:
         y_true = ops.squeeze(y_true, axis=-1)
     y_true_raw = ops.cast(y_true, dtype="int32")
     if ignore_class is not None:
@@ -579,7 +602,7 @@ def binary_focal_crossentropy(
     gamma: float = 2.0,
     from_logits: bool = False,
     label_smoothing: float = 0.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the binary focal crossentropy loss.
 
     According to [Lin et al., 2018](https://arxiv.org/pdf/1708.02002.pdf), it
@@ -675,7 +698,7 @@ def categorical_focal_crossentropy(
     gamma: float = 2.0,
     from_logits: bool = False,
     label_smoothing: float = 0.0,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Computes the categorical focal crossentropy loss.
 
     Args:
@@ -712,7 +735,9 @@ def categorical_focal_crossentropy(
     """
     y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
     if label_smoothing > 0.0:
-        num_classes = ops.cast(ops.full_like(y_pred, y_pred.shape[-1]), dtype=y_pred.dtype)
+        num_classes = ops.cast(
+            ops.full_like(y_pred, parse_int_shape(y_pred.shape)[-1]), dtype=y_pred.dtype
+        )
         y_true = y_true * (1.0 - label_smoothing) + (label_smoothing / num_classes)
 
     if from_logits:
@@ -726,7 +751,7 @@ def categorical_focal_crossentropy(
         y_pred_prob = ops.clip(y_pred, 1e-7, 1.0 - 1e-7)
         cce = -y_true * ops.log(y_pred_prob)
 
-    focal_loss = alpha * ops.power(1.0 - y_pred_prob, gamma) * cce
+    focal_loss = _to_tensor(alpha) * ops.power(1.0 - y_pred_prob, gamma) * cce
     return ops.sum(focal_loss, axis=-1)
 
 
@@ -790,45 +815,48 @@ class Loss:
         return y_pred
 
     @classmethod
-    def from_config(cls, config: TensorLike) -> TensorLike:
+    def from_config(cls: type[_LossSelfT], config: ConfigDict) -> _LossSelfT:
         """Instantiate a ``Loss`` from its configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            TensorLike: Reconstructed ``Loss`` instance.
+            _LossSelfT: Reconstructed ``Loss`` instance.
         """
         return cls(**config)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return the serializable configuration of the ``Loss``.
 
         Returns:
-            TensorLike: Configuration dictionary containing ``name`` and ``reduction``.
+            ConfigDict: Configuration dictionary containing ``name`` and ``reduction``.
         """
         return {"name": self.name, "reduction": self.reduction}
 
     def __init__(
         self,
-        reduction: str | None = "sum_over_batch_size",
-        name: str | None = None,
-        dtype: str | None = None,
+        reduction: str | ConfigValue | None = "sum_over_batch_size",
+        name: str | ConfigValue | None = None,
+        dtype: DTypeLike | ConfigValue = None,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the base ``Loss`` instance.
 
         Args:
             reduction: Reduction mode applied across batch samples.
             name: Optional name for the loss instance.
-            dtype: Computation dtype string; defaults to ``"float32"``.
+            dtype: Computation dtype string; defaults to ``None``.
+            **kwargs: Additional keyword arguments.
         """
-        self.reduction: str | None = reduction
-        self.name: str = name if name is not None else type(self).__name__
-        self.dtype: str | None = dtype
+        _ = kwargs
+        self.reduction: str | None = str(reduction) if reduction is not None else None
+        self.name: str = str(name) if name is not None else type(self).__name__
+        self.dtype: str | None = str(dtype) if dtype is not None else None
 
     def __call__(
         self, y_true: TensorLike, y_pred: TensorLike, sample_weight: TensorLike | None = None
-    ) -> TensorLike:
+    ) -> Tensor:
         """Compute reduced loss between ``y_true`` and ``y_pred``.
 
         Args:
@@ -837,7 +865,7 @@ class Loss:
             sample_weight: Optional per-sample weight tensor.
 
         Returns:
-            TensorLike: Reduced loss value.
+            Tensor: Reduced loss value.
         """
         unreduced = self.call(y_true, y_pred)
         return _reduce(_to_tensor(unreduced), self.reduction, sample_weight)
@@ -942,7 +970,7 @@ class BinaryCrossentropy(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "binary_crossentropy",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the BinaryCrossentropy loss.
 
@@ -980,7 +1008,7 @@ class BinaryCrossentropy(Loss):
             label_smoothing=self.label_smoothing,
         )
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``BinaryCrossentropy``.
 
         Returns:
@@ -1029,7 +1057,7 @@ class MeanSquaredError(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "mean_squared_error",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the MeanSquaredError loss.
 
@@ -1207,7 +1235,7 @@ class BinaryFocalCrossentropy(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "binary_focal_crossentropy",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the BinaryFocalCrossentropy loss.
 
@@ -1253,7 +1281,7 @@ class BinaryFocalCrossentropy(Loss):
             label_smoothing=self.label_smoothing,
         )
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``BinaryFocalCrossentropy``.
 
         Returns:
@@ -1299,7 +1327,7 @@ class CTC(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "ctc",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the CTC loss.
 
@@ -1322,7 +1350,7 @@ class CTC(Loss):
         Returns:
             TensorLike: Unreduced CTC loss tensor.
         """
-        return ctc(y_true, y_pred)
+        return as_eager_tensor(ctc(y_true, y_pred))
 
 
 class CategoricalCrossentropy(Loss):
@@ -1402,7 +1430,7 @@ class CategoricalCrossentropy(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "categorical_crossentropy",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the CategoricalCrossentropy loss.
 
@@ -1440,7 +1468,7 @@ class CategoricalCrossentropy(Loss):
             label_smoothing=self.label_smoothing,
         )
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``CategoricalCrossentropy``.
 
         Returns:
@@ -1577,7 +1605,7 @@ class CategoricalFocalCrossentropy(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "categorical_focal_crossentropy",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the CategoricalFocalCrossentropy loss.
 
@@ -1621,16 +1649,19 @@ class CategoricalFocalCrossentropy(Loss):
             label_smoothing=self.label_smoothing,
         )
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``CategoricalFocalCrossentropy``.
 
         Returns:
             TensorLike: Configuration dictionary.
         """
         cfg = dict(super().get_config())
+        alpha_cfg: ConfigValue = (
+            float(self.alpha) if isinstance(self.alpha, (int, float)) else str(self.alpha)
+        )
         cfg.update(
             {
-                "alpha": self.alpha,
+                "alpha": alpha_cfg,
                 "gamma": self.gamma,
                 "from_logits": self.from_logits,
                 "label_smoothing": self.label_smoothing,
@@ -1698,7 +1729,7 @@ class CategoricalGeneralizedCrossEntropy(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "categorical_generalized_cross_entropy",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the CategoricalGeneralizedCrossEntropy loss.
 
@@ -1729,7 +1760,7 @@ class CategoricalGeneralizedCrossEntropy(Loss):
         q_tensor = _to_tensor(self.q)
         return ops.divide(ops.subtract(_to_tensor(1.0), ops.power(p, q_tensor)), q_tensor)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``CategoricalGeneralizedCrossEntropy``.
 
         Returns:
@@ -1774,7 +1805,7 @@ class CategoricalHinge(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "categorical_hinge",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the CategoricalHinge loss.
 
@@ -1864,7 +1895,7 @@ class Circle(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "circle",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the Circle loss.
 
@@ -1895,7 +1926,7 @@ class Circle(Loss):
         """
         return circle(y_true, y_pred, margin=self.margin, gamma=self.gamma)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``Circle``.
 
         Returns:
@@ -1954,7 +1985,7 @@ class CosineSimilarity(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "cosine_similarity",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the CosineSimilarity loss.
 
@@ -1981,7 +2012,7 @@ class CosineSimilarity(Loss):
         """
         return cosine_similarity(y_true, y_pred, axis=self.axis)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``CosineSimilarity``.
 
         Returns:
@@ -2052,7 +2083,7 @@ class Dice(Loss):
         name: str = "dice",
         axis: int | tuple[int, ...] | None = None,
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the Dice loss.
 
@@ -2087,7 +2118,7 @@ class Dice(Loss):
         )
         return ops.subtract(_to_tensor(1.0), dice_val)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``Dice``.
 
         Returns:
@@ -2133,7 +2164,7 @@ class Hinge(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "hinge",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the Hinge loss.
 
@@ -2201,7 +2232,7 @@ class Huber(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "huber_loss",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the Huber loss.
 
@@ -2228,7 +2259,7 @@ class Huber(Loss):
         """
         return huber(y_true, y_pred, delta=self.delta)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``Huber``.
 
         Returns:
@@ -2275,7 +2306,7 @@ class KLDivergence(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "kl_divergence",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the KLDivergence loss.
 
@@ -2335,7 +2366,7 @@ class LogCosh(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "log_cosh",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the LogCosh loss.
 
@@ -2393,7 +2424,7 @@ class MeanAbsoluteError(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "mean_absolute_error",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the MeanAbsoluteError loss.
 
@@ -2451,7 +2482,7 @@ class MeanAbsolutePercentageError(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "mean_absolute_percentage_error",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the MeanAbsolutePercentageError loss.
 
@@ -2509,7 +2540,7 @@ class MeanSquaredLogarithmicError(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "mean_squared_logarithmic_error",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the MeanSquaredLogarithmicError loss.
 
@@ -2567,7 +2598,7 @@ class Poisson(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "poisson",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the Poisson loss.
 
@@ -2669,7 +2700,7 @@ class SparseCategoricalCrossentropy(Loss):
         axis: int = -1,
         name: str = "sparse_categorical_crossentropy",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the SparseCategoricalCrossentropy loss.
 
@@ -2702,7 +2733,7 @@ class SparseCategoricalCrossentropy(Loss):
             y_true, y_pred, from_logits=self.from_logits, ignore_class=self.ignore_class
         )
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``SparseCategoricalCrossentropy``.
 
         Returns:
@@ -2754,7 +2785,7 @@ class SquaredHinge(Loss):
         reduction: str | None = "sum_over_batch_size",
         name: str = "squared_hinge",
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the SquaredHinge loss.
 
@@ -2826,7 +2857,7 @@ class Tversky(Loss):
         name: str = "tversky",
         axis: int | tuple[int, ...] | None = None,
         dtype: str | None = None,
-        **kwargs: TensorLike,
+        **kwargs: _LossKwarg,
     ) -> None:
         """Initialize the Tversky loss.
 
@@ -2875,7 +2906,7 @@ class Tversky(Loss):
         tversky_val = ops.divide(ops.add(true_pos, eps), ops.add(denom, eps))
         return ops.subtract(_to_tensor(1.0), tversky_val)
 
-    def get_config(self) -> TensorLike:
+    def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``Tversky``.
 
         Returns:
@@ -2913,14 +2944,36 @@ _LOSS_REGISTRY: dict[str, type[Loss]] = {
 }
 
 
-def serialize(loss: TensorLike) -> TensorLike:
+LossCallable = Callable[..., TensorLike]
+LossIdentifier = Union[
+    Loss,
+    LossProtocol,
+    LossCallable,
+    ConfigDict,
+    ConfigValue,
+    TensorLike,
+    str,
+    None,
+]
+CustomLossEntry = Union[
+    type[Loss],
+    Callable[..., Union[Loss, ConfigValue, TensorLike]],
+    str,
+    int,
+    float,
+    bool,
+    None,
+]
+
+
+def serialize(loss: LossIdentifier) -> ConfigDict | str | None:
     """Serialize a loss instance or identifier into a configuration dictionary.
 
     Args:
         loss: Loss instance, callable, or string identifier.
 
     Returns:
-        TensorLike: Serialized loss dictionary, string, or None.
+        ConfigDict | str | None: Serialized loss dictionary, string, or ``None``.
     """
     if loss is None:
         return None
@@ -2933,8 +2986,9 @@ def serialize(loss: TensorLike) -> TensorLike:
 
 
 def deserialize(
-    config: TensorLike, custom_objects: ConfigDict | TensorLike | None = None
-) -> TensorLike:
+    config: LossIdentifier | _LossIdT,
+    custom_objects: Mapping[str, CustomLossEntry] | ConfigValue | TensorLike | None = None,
+) -> LossIdentifier | _LossIdT:
     """Deserialize a loss from its configuration dictionary or string identifier.
 
     Args:
@@ -2942,12 +2996,12 @@ def deserialize(
         custom_objects: Optional mapping of custom loss classes.
 
     Returns:
-        TensorLike: Reconstructed loss instance or original config.
+        LossIdentifier | _LossIdT: Reconstructed loss instance or original config.
     """
     if config is None:
         return None
     if isinstance(config, str):
-        if isinstance(custom_objects, dict) and config in custom_objects:
+        if isinstance(custom_objects, Mapping) and config in custom_objects:
             custom_cls = custom_objects[config]
             return custom_cls() if callable(custom_cls) else custom_cls
         return get(config)
@@ -2955,7 +3009,7 @@ def deserialize(
         class_name = config.get("class_name")
         conf = config.get("config", {})
         if isinstance(class_name, str) and isinstance(conf, dict):
-            if isinstance(custom_objects, dict) and class_name in custom_objects:
+            if isinstance(custom_objects, Mapping) and class_name in custom_objects:
                 custom_cls = custom_objects[class_name]
                 if callable(custom_cls):
                     return custom_cls(**conf)
@@ -2965,20 +3019,20 @@ def deserialize(
     return config
 
 
-def get(identifier: TensorLike) -> TensorLike:
+def get(identifier: LossIdentifier | _LossIdT) -> LossIdentifier | _LossIdT:
     """Retrieve a Keras loss object via an identifier.
 
     Args:
         identifier: Loss instance, callable, or string identifier.
 
     Returns:
-        TensorLike: Resolved loss instance, callable, or None.
+        LossIdentifier | _LossIdT: Resolved loss instance, callable, or ``None``.
     """
     if identifier is None:
         return None
     if isinstance(identifier, str):
-        identifier = identifier.lower()
-        mapping = {
+        low = identifier.lower()
+        mapping: dict[str, type[Loss]] = {
             "mse": MeanSquaredError,
             "mean_squared_error": MeanSquaredError,
             "mae": MeanAbsoluteError,
@@ -3008,13 +3062,13 @@ def get(identifier: TensorLike) -> TensorLike:
             "circle": Circle,
             "categorical_generalized_cross_entropy": CategoricalGeneralizedCrossEntropy,
         }
-        if identifier in mapping:
-            return mapping[identifier]()
+        if low in mapping:
+            return mapping[low]()
         return identifier
     return identifier
 
 
-def dice(y_true: TensorLike, y_pred: TensorLike, axis: int | tuple[int, ...] = -1) -> TensorLike:
+def dice(y_true: TensorLike, y_pred: TensorLike, axis: int | tuple[int, ...] = -1) -> Tensor:
     """Compute functional Dice loss between ``y_true`` and ``y_pred``.
 
     Args:
@@ -3023,17 +3077,17 @@ def dice(y_true: TensorLike, y_pred: TensorLike, axis: int | tuple[int, ...] = -
         axis: Axis or axes along which Dice overlap is computed.
 
     Returns:
-        TensorLike: Dice loss tensor.
+        Tensor: Dice loss tensor.
     """
-    y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
+    yt, yp = as_eager_tensor(y_true), as_eager_tensor(y_pred)
     from ml_switcheroo_compiler.ops.nn.loss import dice_loss
 
-    return dice_loss(y_true, y_pred, axis=axis)
+    return as_eager_tensor(dice_loss(yt, yp, axis=axis))
 
 
 def tversky(
     y_true: TensorLike, y_pred: TensorLike, alpha: float = 0.5, beta: float = 0.5
-) -> TensorLike:
+) -> Tensor:
     """Compute functional Tversky loss between ``y_true`` and ``y_pred``.
 
     Args:
@@ -3043,15 +3097,15 @@ def tversky(
         beta: False positive penalty weight.
 
     Returns:
-        TensorLike: Tversky loss tensor.
+        Tensor: Tversky loss tensor.
     """
-    y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
+    yt, yp = as_eager_tensor(y_true), as_eager_tensor(y_pred)
     from ml_switcheroo_compiler.ops.nn.loss import tversky_loss
 
-    return tversky_loss(y_true, y_pred, alpha=alpha, beta=beta)
+    return as_eager_tensor(tversky_loss(yt, yp, alpha=alpha, beta=beta))
 
 
-def ctc(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def ctc(y_true: TensorLike, y_pred: TensorLike) -> TensorLike | OpValue:
     """Compute functional Connectionist Temporal Classification (CTC) loss.
 
     Args:
@@ -3059,25 +3113,22 @@ def ctc(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
         y_pred: Predicted sequence log-probabilities or logits.
 
     Returns:
-        TensorLike: CTC loss tensor.
+        TensorLike | OpValue: CTC loss tensor.
     """
-    y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
+    yt, yp = as_eager_tensor(y_true), as_eager_tensor(y_pred)
     from ml_switcheroo_compiler.ops.creation import ones
-    from ml_switcheroo_compiler.ops.loss import ctc_loss
-    from zero_keras.types import ShapeCarrierProtocol
+    from ml_switcheroo_compiler.ops.nn.nlp import ctc_loss
 
-    y_true_len = (
-        ones((y_true.shape[0],)) if isinstance(y_true, ShapeCarrierProtocol) else ones((1,))
-    )
-    y_pred_len = (
-        ones((y_pred.shape[0],)) if isinstance(y_pred, ShapeCarrierProtocol) else ones((1,))
-    )
-    return ctc_loss(y_true, y_pred, y_true_len, y_pred_len)
+    yt_b = parse_int_shape(yt.shape)[0] if yt.shape else 1
+    yp_b = parse_int_shape(yp.shape)[0] if yp.shape else 1
+    y_true_len = ones((yt_b,))
+    y_pred_len = ones((yp_b,))
+    return ctc_loss(yt, yp, y_true_len, y_pred_len)
 
 
 def circle(
     y_true: TensorLike, y_pred: TensorLike, margin: float = 0.25, gamma: float = 256.0
-) -> TensorLike:
+) -> Tensor:
     """Compute functional Circle loss for metric learning embeddings.
 
     Args:
@@ -3087,15 +3138,15 @@ def circle(
         gamma: Scale factor for similarity scores.
 
     Returns:
-        TensorLike: Circle loss tensor.
+        Tensor: Circle loss tensor.
     """
-    y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
-    from ml_switcheroo_compiler.ops.loss import circle_loss
+    yt, yp = as_eager_tensor(y_true), as_eager_tensor(y_pred)
+    from ml_switcheroo_compiler.ops.nn.loss import circle_loss
 
-    return circle_loss(y_true, y_pred, margin=margin, gamma=gamma)
+    return as_eager_tensor(circle_loss(yt, yp, margin=margin, gamma=gamma))
 
 
-def categorical_generalized_cross_entropy(y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+def categorical_generalized_cross_entropy(y_true: TensorLike, y_pred: TensorLike) -> Tensor:
     """Compute functional Generalized Cross Entropy (GCE) loss.
 
     Args:
@@ -3103,11 +3154,64 @@ def categorical_generalized_cross_entropy(y_true: TensorLike, y_pred: TensorLike
         y_pred: Predicted class probabilities.
 
     Returns:
-        TensorLike: Generalized Cross Entropy loss tensor.
+        Tensor: Generalized Cross Entropy loss tensor.
     """
-    y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
-    from ml_switcheroo_compiler.ops.loss import (
+    yt, yp = as_eager_tensor(y_true), as_eager_tensor(y_pred)
+    from ml_switcheroo_compiler.ops.nn.loss import (
         categorical_generalized_cross_entropy as gce,
     )
 
-    return gce(y_true, y_pred)
+    return as_eager_tensor(gce(yt, yp))
+
+
+__all__ = [
+    "BinaryCrossentropy",
+    "BinaryFocalCrossentropy",
+    "CTC",
+    "CategoricalCrossentropy",
+    "CategoricalFocalCrossentropy",
+    "CategoricalGeneralizedCrossEntropy",
+    "CategoricalHinge",
+    "Circle",
+    "CosineSimilarity",
+    "Dice",
+    "Hinge",
+    "Huber",
+    "KLDivergence",
+    "LogCosh",
+    "Loss",
+    "MeanAbsoluteError",
+    "MeanAbsolutePercentageError",
+    "MeanSquaredError",
+    "MeanSquaredLogarithmicError",
+    "Poisson",
+    "Reduction",
+    "SparseCategoricalCrossentropy",
+    "SquaredHinge",
+    "Tversky",
+    "binary_crossentropy",
+    "binary_focal_crossentropy",
+    "categorical_crossentropy",
+    "categorical_focal_crossentropy",
+    "categorical_generalized_cross_entropy",
+    "categorical_hinge",
+    "circle",
+    "cosine_similarity",
+    "ctc",
+    "deserialize",
+    "dice",
+    "get",
+    "hinge",
+    "huber",
+    "kl_divergence",
+    "log_cosh",
+    "mean_absolute_error",
+    "mean_absolute_percentage_error",
+    "mean_squared_error",
+    "mean_squared_logarithmic_error",
+    "poisson",
+    "serialize",
+    "sparse_categorical_crossentropy",
+    "squared_hinge",
+    "tversky",
+]

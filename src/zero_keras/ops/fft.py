@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from __future__ import annotations
-
 
 import ml_switcheroo_compiler.ops as msc_ops
 
 from zero_keras.types import (
+    EvaluatedTensor,
     ConfigValue,
     TensorLike,
 )
-from zero_keras.ops.core import _dispatch_op
+from zero_keras.ops.core import _dispatch_op, _dispatch_tensor_op
 
 
 def fft(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
@@ -61,7 +60,7 @@ def irfft(
     fft_length: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Inverse real-valued Fast Fourier transform along the last axis.
 
     Args:
@@ -71,9 +70,9 @@ def irfft(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "irfft", msc_ops.Irfft(), (x, *args), kwargs, (("fft_length", fft_length, None, False),)
     )
 
@@ -88,7 +87,7 @@ def istft(
     center: bool | TensorLike = True,
     *args: TensorLike,
     **kwargs: ConfigValue,
-) -> TensorLike:
+) -> EvaluatedTensor:
     """Inverse Short-Time Fourier Transform along the last axis of the input.
 
     Args:
@@ -103,9 +102,9 @@ def istft(
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        EvaluatedTensor: Operation result.
     """
-    return _dispatch_op(
+    return _dispatch_tensor_op(
         "istft",
         msc_ops.istft,
         (x, *args),

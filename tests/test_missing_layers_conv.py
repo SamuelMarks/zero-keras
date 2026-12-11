@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from zero_keras import layers, random
+from zero_keras import layers, ops, random
 
 
 def test_conv1d_basic() -> None:
@@ -10,12 +10,12 @@ def test_conv1d_basic() -> None:
     layer = layers.Conv1D(filters=4, kernel_size=3)
     x = random.uniform((2, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 8, 4)
+    assert ops.shape(out) == (2, 8, 4)
 
     layer_cf = layers.Conv1D(filters=4, kernel_size=3, data_format="channels_first")
     x_cf = random.uniform((2, 3, 10), dtype="float32")
     out_cf = layer_cf(x_cf)
-    assert out_cf.shape == (2, 4, 8)
+    assert ops.shape(out_cf) == (2, 4, 8)
 
 
 def test_conv1d_transpose_basic() -> None:
@@ -34,7 +34,7 @@ def test_conv2d_basic() -> None:
     layer = layers.Conv2D(filters=4, kernel_size=3)
     x = random.uniform((2, 10, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 8, 8, 4)
+    assert ops.shape(out) == (2, 8, 8, 4)
 
     layer_cf = layers.Conv2D(filters=4, kernel_size=3, data_format="channels_first")
     x_cf = random.uniform((2, 3, 10, 10), dtype="float32")
@@ -57,7 +57,7 @@ def test_conv3d_basic() -> None:
     layer = layers.Conv3D(filters=4, kernel_size=3)
     x = random.uniform((2, 10, 10, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 8, 8, 8, 4)
+    assert ops.shape(out) == (2, 8, 8, 8, 4)
 
     layer_cf = layers.Conv3D(filters=4, kernel_size=3, data_format="channels_first")
     x_cf = random.uniform((2, 3, 10, 10, 10), dtype="float32")
@@ -134,7 +134,7 @@ def test_separable_conv1d() -> None:
     layer = layers.SeparableConv1D(filters=4, kernel_size=3)
     x = random.uniform((2, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 8, 4)
+    assert ops.shape(out) == (2, 8, 4)
 
 
 def test_separable_conv2d() -> None:
@@ -142,7 +142,7 @@ def test_separable_conv2d() -> None:
     layer = layers.SeparableConv2D(filters=4, kernel_size=3)
     x = random.uniform((2, 10, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 8, 8, 4)
+    assert ops.shape(out) == (2, 8, 8, 4)
 
 
 def test_upsampling1d() -> None:
@@ -150,7 +150,7 @@ def test_upsampling1d() -> None:
     layer = layers.UpSampling1D(size=2)
     x = random.uniform((2, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 20, 3)
+    assert ops.shape(out) == (2, 20, 3)
 
 
 def test_upsampling2d() -> None:
@@ -158,7 +158,7 @@ def test_upsampling2d() -> None:
     layer = layers.UpSampling2D(size=(2, 2))
     x = random.uniform((2, 10, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 20, 20, 3)
+    assert ops.shape(out) == (2, 20, 20, 3)
 
 
 def test_upsampling3d() -> None:
@@ -166,7 +166,7 @@ def test_upsampling3d() -> None:
     layer = layers.UpSampling3D(size=(2, 2, 2))
     x = random.uniform((2, 10, 10, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 20, 20, 20, 3)
+    assert ops.shape(out) == (2, 20, 20, 20, 3)
 
 
 def test_zeropadding1d() -> None:
@@ -174,7 +174,7 @@ def test_zeropadding1d() -> None:
     layer = layers.ZeroPadding1D(padding=1)
     x = random.uniform((2, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 12, 3)
+    assert ops.shape(out) == (2, 12, 3)
 
 
 def test_zeropadding2d() -> None:
@@ -182,7 +182,7 @@ def test_zeropadding2d() -> None:
     layer = layers.ZeroPadding2D(padding=(1, 1))
     x = random.uniform((2, 10, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 12, 12, 3)
+    assert ops.shape(out) == (2, 12, 12, 3)
 
 
 def test_zeropadding3d() -> None:
@@ -190,7 +190,7 @@ def test_zeropadding3d() -> None:
     layer = layers.ZeroPadding3D(padding=(1, 1, 1))
     x = random.uniform((2, 10, 10, 10, 3), dtype="float32")
     out = layer(x)
-    assert out.shape == (2, 12, 12, 12, 3)
+    assert ops.shape(out) == (2, 12, 12, 12, 3)
 
 
 def test_conv_built_and_call_direct() -> None:
@@ -240,21 +240,21 @@ def test_channels_first_padding_cropping() -> None:
     """Test ``channels_first_padding_cropping`` behavior and edge cases in ``test_missing_layers_conv``."""
     x1 = random.uniform((2, 3, 10), dtype="float32")
     out = layers.ZeroPadding1D(padding=1, data_format="channels_first")(x1)
-    assert out.shape == (2, 3, 12)
+    assert ops.shape(out) == (2, 3, 12)
     out = layers.Cropping1D(cropping=1, data_format="channels_first")(x1)
-    assert out.shape == (2, 3, 8)
+    assert ops.shape(out) == (2, 3, 8)
 
     x2 = random.uniform((2, 3, 10, 10), dtype="float32")
     out = layers.ZeroPadding2D(padding=1, data_format="channels_first")(x2)
-    assert out.shape == (2, 3, 12, 12)
+    assert ops.shape(out) == (2, 3, 12, 12)
     out = layers.Cropping2D(cropping=1, data_format="channels_first")(x2)
-    assert out.shape == (2, 3, 8, 8)
+    assert ops.shape(out) == (2, 3, 8, 8)
 
     x3 = random.uniform((2, 3, 10, 10, 10), dtype="float32")
     out = layers.ZeroPadding3D(padding=1, data_format="channels_first")(x3)
-    assert out.shape == (2, 3, 12, 12, 12)
+    assert ops.shape(out) == (2, 3, 12, 12, 12)
     out = layers.Cropping3D(cropping=1, data_format="channels_first")(x3)
-    assert out.shape == (2, 3, 8, 8, 8)
+    assert ops.shape(out) == (2, 3, 8, 8, 8)
 
 
 def test_padding_cropping_tuple_of_tuples() -> None:

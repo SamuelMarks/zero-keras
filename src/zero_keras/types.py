@@ -8,10 +8,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import builtins
-from typing import Literal, Protocol, Union, runtime_checkable
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, Union, runtime_checkable
 
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.shape import OpValue, SymNode
 from ml_switcheroo_compiler.core.tensor import Tensor
+
+if TYPE_CHECKING:
+    from zero_keras.operations import Node
+    from zero_keras.tensors import KerasTensor, Variable
+
+_ConfigSelfT = TypeVar("_ConfigSelfT", covariant=True)
+LayerT = TypeVar("LayerT")
+MetricT = TypeVar("MetricT")
+OptimizerT = TypeVar("OptimizerT")
 
 Scalar = Union[int, float, bool, complex, bytes]
 ScalarValue = Union[int, float, bool, str]
@@ -61,11 +71,11 @@ class SymbolicTensorProtocol(Protocol):
     """Structural protocol for symbolic or eager tensor objects."""
 
     @property
-    def shape(self) -> tuple[int | None, ...]:
+    def shape(self) -> tuple[int | str | SymNode | None, ...]:
         """Return the tensor shape tuple.
 
         Returns:
-            tuple[int | None, ...]: Dimensions of the tensor.
+            tuple[int | str | SymNode | None, ...]: Dimensions of the tensor.
         """
 
     @property
@@ -94,11 +104,11 @@ class SupportsShapeAndDType(Protocol):
     """Structural protocol for objects exposing ``shape`` and ``dtype``."""
 
     @property
-    def shape(self) -> tuple[int | None, ...]:
+    def shape(self) -> tuple[int | str | SymNode | None, ...]:
         """Return the shape tuple.
 
         Returns:
-            tuple[int | None, ...]: Shape dimensions.
+            tuple[int | str | SymNode | None, ...]: Shape dimensions.
         """
 
     @property
@@ -114,11 +124,11 @@ class SupportsShapeAndDType(Protocol):
 class SupportsToNumpy(Protocol):
     """Structural protocol for objects exposing a ``numpy()`` conversion method."""
 
-    def numpy(self) -> Tensor:
-        """Convert the underlying data to a NumPy/backend tensor.
+    def numpy(self) -> OpValue:
+        """Convert the underlying data to a NumPy/backend array.
 
         Returns:
-            Tensor: Converted tensor.
+            OpValue: Converted backend array or tensor.
         """
 
 
@@ -186,11 +196,11 @@ class ShapeCarrierProtocol(Protocol):
     """Structural protocol for objects exposing a ``shape`` attribute."""
 
     @property
-    def shape(self) -> tuple[int | None, ...]:
+    def shape(self) -> tuple[int | str | SymNode | None, ...]:
         """Return the shape tuple.
 
         Returns:
-            tuple[int | None, ...]: Shape dimensions.
+            tuple[int | str | SymNode | None, ...]: Shape dimensions.
         """
 
 
@@ -237,14 +247,14 @@ class ValueCarrierProtocol(Protocol):
 class InboundNodesCarrierProtocol(Protocol):
     """Structural protocol for operations tracking ``_inbound_nodes``."""
 
-    _inbound_nodes: list[TensorLike]
+    _inbound_nodes: list[Node]
 
 
 @runtime_checkable
 class KerasHistoryProtocol(Protocol):
     """Structural protocol for symbolic tensors carrying ``_keras_history``."""
 
-    _keras_history: TensorLike
+    _keras_history: Node | None
 
 
 @runtime_checkable
@@ -262,15 +272,24 @@ class ConvConfigProtocol(Protocol):
 class ComputeOutputShapeProtocol(Protocol):
     """Structural protocol for layers/operations exposing ``compute_output_shape``."""
 
-    def compute_output_shape(self, *args: TensorLike, **kwargs: ConfigValue) -> TensorLike:
-        """Compute the output shape for given inputs.
+    def compute_output_shape(
+        self,
+        input_shape: ShapeTuple | None,
+    ) -> (
+        ShapeLike
+        | Sequence[ShapeTuple | None]
+        | Mapping[str, ShapeTuple | None]
+        | TensorLike
+        | None
+    ):
+        """Compute the output shape for ``input_shape``.
 
         Args:
-            *args: Positional input shape arguments.
-            **kwargs: Keyword arguments.
+            input_shape: Input shape specification.
 
         Returns:
-            TensorLike: Computed output shape.
+            ShapeLike | Sequence[ShapeTuple | None] | Mapping[str, ShapeTuple | None] | TensorLike | None:
+                Computed output shape.
         """
 
 
@@ -321,11 +340,11 @@ class VariablesCarrierProtocol(Protocol):
     """Structural protocol for optimizers/layers exposing a ``variables`` sequence."""
 
     @property
-    def variables(self) -> Sequence[TensorLike]:
+    def variables(self) -> Sequence[Variable | TensorLike]:
         """Return tracked state variables.
 
         Returns:
-            Sequence[TensorLike]: Sequence of variables.
+            Sequence[Variable | TensorLike]: Sequence of variables.
         """
 
 
@@ -347,11 +366,11 @@ class NameCarrierProtocol(Protocol):
     """Structural protocol for named Keras objects."""
 
     @property
-    def name(self) -> str:
+    def name(self) -> str | None:
         """Return the object's name.
 
         Returns:
-            str: Name string.
+            str | None: Name string or ``None``.
         """
 
 
@@ -363,18 +382,18 @@ class KwargsCarrierProtocol(Protocol):
 
 
 @runtime_checkable
-class FromConfigProtocol(Protocol):
+class FromConfigProtocol(Protocol, Generic[_ConfigSelfT]):
     """Structural protocol for classes exposing ``from_config``."""
 
     @classmethod
-    def from_config(cls, config: ConfigDict) -> TensorLike:
+    def from_config(cls, config: ConfigDict) -> _ConfigSelfT:
         """Instantiate from a configuration dictionary.
 
         Args:
             config: Configuration dictionary.
 
         Returns:
-            TensorLike: Reconstructed instance.
+            _ConfigSelfT: Reconstructed instance.
         """
 
 
@@ -465,13 +484,57 @@ class ScheduleFnProtocol(Protocol):
 PaddingSpec = Union[PaddingMode, int, Sequence[int], Sequence[tuple[int, int]]]
 DataFormatSpec = DataFormat
 
+
+@runtime_checkable
+class VariableCarrierProtocol(Protocol):
+    """Structural protocol for mutable variable objects exposing ``shape``, ``dtype``, ``value``, and ``assign``."""
+
+    @property
+    def shape(self) -> tuple[int | str | SymNode | None, ...]:
+        """Return the variable shape tuple.
+
+        Returns:
+            tuple[int | str | SymNode | None, ...]: Shape dimensions.
+        """
+
+    @property
+    def dtype(self) -> str:
+        """Return the variable dtype string.
+
+        Returns:
+            str: Data type name.
+        """
+
+    @property
+    def value(self) -> Tensor:
+        """Return the underlying variable tensor value.
+
+        Returns:
+            Tensor: Backing tensor.
+        """
+
+    def assign(self, value: TensorLike) -> TensorLike | None:
+        """Assign a new tensor value in-place.
+
+        Args:
+            value: Replacement tensor or scalar value.
+
+        Returns:
+            TensorLike | None: Updated variable or None.
+        """
+
+
 KerasTensorProtocol = SymbolicTensorProtocol
 VariableProtocol = SupportsAssign
 
+EvaluatedTensor = Union[Tensor, "KerasTensor"]
+TensorOrVariable = Union[Tensor, "KerasTensor", "Variable"]
 NumericTensor = Union[Tensor, SymbolicTensorProtocol]
 
 ArrayLike = Union[
     Tensor,
+    "KerasTensor",
+    "Variable",
     SymbolicTensorProtocol,
     Sequence[float],
     Sequence[int],
@@ -484,15 +547,17 @@ ArrayLike = Union[
 
 TensorOrArray = ArrayLike
 
-SymbolicOrEagerTensor = Union[Tensor, KerasTensorProtocol, VariableProtocol]
+SymbolicOrEagerTensor = Union[
+    Tensor, "KerasTensor", "Variable", KerasTensorProtocol, VariableCarrierProtocol
+]
 
 TensorLike = Union[
     Tensor,
-    KerasTensorProtocol,
-    VariableProtocol,
+    "KerasTensor",
+    "Variable",
     SymbolicTensorProtocol,
+    VariableCarrierProtocol,
     SupportsShapeAndDType,
-    SupportsNumpy,
     Scalar,
     Sequence["TensorLike"],
 ]
@@ -875,6 +940,102 @@ ConfigSerializableProtocol = SupportsGetConfig
 StatefulMetricProtocol = MetricProtocol
 
 
+def parse_shape(
+    raw: ShapeLike | Sequence[int | str | SymNode | None] | None,
+) -> ShapeTuple:
+    """Parse a permissive public ``ShapeLike`` specification into a closed ``ShapeTuple``.
+
+    Args:
+        raw: Integer dimension, sequence of dimensions, or ``None``.
+
+    Returns:
+        ShapeTuple: Normalized tuple of ``int | None`` dimensions.
+    """
+    if raw is None:
+        return ()
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return (raw,)
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        dims: list[int | None] = []
+        for d in raw:
+            if isinstance(d, int) and not isinstance(d, bool):
+                dims.append(d)
+            elif isinstance(d, str) and d.lstrip("-").isdigit():
+                dims.append(int(d))
+            else:
+                dims.append(None)
+        return tuple(dims)
+    return ()
+
+
+def parse_int_shape(
+    raw: ShapeLike | Sequence[int | str | SymNode | None] | None,
+    dynamic_fallback: int = 1,
+) -> tuple[int, ...]:
+    """Parse a shape specification into a concrete ``tuple[int, ...]``.
+
+    Args:
+        raw: Integer dimension, sequence of dimensions, or ``None``.
+        dynamic_fallback: Positive fallback integer substituted for ``None`` dimensions.
+
+    Returns:
+        tuple[int, ...]: Concrete integer shape tuple.
+    """
+    parsed = parse_shape(raw)
+    return tuple(d if d is not None else dynamic_fallback for d in parsed)
+
+
+def parse_axes(
+    axis: AxisSpec,
+    rank: int | None = None,
+) -> tuple[int, ...] | None:
+    """Parse a permissive ``AxisSpec`` into a normalized ``tuple[int, ...]`` or ``None``.
+
+    Args:
+        axis: Single integer axis, sequence of axes, or ``None``.
+        rank: Optional tensor rank used to normalize negative axis indices.
+
+    Returns:
+        tuple[int, ...] | None: Normalized axis tuple, or ``None`` when ``axis is None``.
+    """
+    if axis is None:
+        return None
+    if isinstance(axis, bool):
+        raw_axes: tuple[int, ...] = (int(axis),)
+    elif isinstance(axis, int):
+        raw_axes = (axis,)
+    else:
+        raw_axes = tuple(int(a) for a in axis)
+    if rank is None:
+        return raw_axes
+    return tuple((a + rank if a < 0 else a) for a in raw_axes)
+
+
+def parse_dtype_str(
+    dtype: DTypeLike,
+    default: str = "float32",
+) -> str:
+    """Parse a permissive ``DTypeLike`` specification into a canonical lowercase dtype string.
+
+    Args:
+        dtype: Dtype string, compiler ``DType``, ``DTypePolicyProtocol``, or ``None``.
+        default: Fallback dtype string when ``dtype is None``.
+
+    Returns:
+        str: Canonical lowercase dtype string (e.g. ``"float32"``).
+    """
+    if dtype is None:
+        return default
+    if isinstance(dtype, DTypePolicyProtocol):
+        return str(dtype.compute_dtype)
+    if isinstance(dtype, DType):
+        return str(dtype.value)
+    clean = str(dtype).strip()
+    if not clean:
+        return default
+    return str(DType.from_str(clean).value)
+
+
 __all__ = [
     "ActivationProtocol",
     "ActivationSpec",
@@ -902,6 +1063,7 @@ __all__ = [
     "EagerModeConfigProtocol",
     "EndpointCallableProtocol",
     "EpochLogCallbackProtocol",
+    "EvaluatedTensor",
     "FromConfigProtocol",
     "IdCarrierProtocol",
     "InboundNodesCarrierProtocol",
@@ -913,6 +1075,7 @@ __all__ = [
     "KwargsCarrierProtocol",
     "LayerConfigDict",
     "LayerProtocol",
+    "LayerT",
     "LearningRateScheduleProtocol",
     "LearningRateSpec",
     "LossProtocol",
@@ -921,12 +1084,14 @@ __all__ = [
     "MaskComputeProtocol",
     "MetricProtocol",
     "MetricSpec",
+    "MetricT",
     "NameCarrierProtocol",
     "NestedTensor",
     "NumericTensor",
     "OptimizerBuildProtocol",
     "OptimizerProtocol",
     "OptimizerSpec",
+    "OptimizerT",
     "PaddingMode",
     "PaddingSpec",
     "RNNCellProtocol",
@@ -955,7 +1120,13 @@ __all__ = [
     "TensorIndex",
     "TensorLike",
     "TensorOrArray",
+    "TensorOrVariable",
     "ValueCarrierProtocol",
+    "VariableCarrierProtocol",
     "VariableProtocol",
     "VariablesCarrierProtocol",
+    "parse_axes",
+    "parse_dtype_str",
+    "parse_int_shape",
+    "parse_shape",
 ]

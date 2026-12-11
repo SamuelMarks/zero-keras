@@ -23,10 +23,10 @@ def test_layers_io() -> None:
 def test_new_layers() -> None:
     """Test ``new_layers`` behavior and edge cases in ``test_layers_extra_io``."""
     gqa = layers.GroupQueryAttention(head_dim=2, num_query_heads=2, num_key_value_heads=2)
-    res = gqa(None, None)
-    assert res is None
-    res1, _res2 = gqa(None, None, return_attention_scores=True)
-    assert res1 is None
+    res = gqa(None, value=None)
+    assert res is not None
+    res_pair = gqa(None, value=None, return_attention_scores=True)
+    assert isinstance(res_pair, tuple) and len(res_pair) == 2
 
     hc = layers.HashedCrossing(num_bins=10)
     # Stub test

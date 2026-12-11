@@ -93,7 +93,7 @@ def test_progbar() -> None:
 
 
 @mock.patch("zero_keras.utils.plot_model")
-def test_plot_model(mock_plot_model: TensorLike) -> None:
+def test_plot_model(mock_plot_model: mock.MagicMock) -> None:
     """Test ``plot_model`` behavior and edge cases in ``test_utils``.
 
     Args:
@@ -103,11 +103,11 @@ def test_plot_model(mock_plot_model: TensorLike) -> None:
     mock_plot_model.assert_called_once_with(None)
 
 
-def test_dataset_utils() -> TensorLike:
+def test_dataset_utils() -> None:
     """Test ``dataset_utils`` behavior and edge cases in ``test_utils``."""
 
 
-def test_set_random_seed_no_numpy(monkeypatch: TensorLike) -> None:
+def test_set_random_seed_no_numpy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test ``set_random_seed_no_numpy`` behavior and edge cases in ``test_utils``.
 
     Args:
@@ -139,22 +139,15 @@ def test_get_file_tar() -> None:
         utils.get_file("test.tar", "file://" + tar_path, untar=True, cache_dir=d)
 
 
-def test_to_categorical_exceptions(monkeypatch: TensorLike) -> None:
+def test_to_categorical_exceptions(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test ``to_categorical_exceptions`` behavior and edge cases in ``test_utils``.
 
     Args:
         monkeypatch: Pytest ``MonkeyPatch`` fixture for attribute patching.
     """
 
-    class BadMaxObj:
-        """Test helper class `BadMaxObj` for utils."""
-
-        def max(self) -> TensorLike:
-            """Compute the maximum element value of ``BadMaxObj``."""
-            raise Exception("bad max")
-
     def mock_ops_max(x: TensorLike, *args: TensorLike, **kwargs: TensorLike) -> TensorLike:
-        """Execute test helper ``mock_ops_max`` in ``test_utils``.
+        """Return a mock maximum wrapper object for ``to_categorical`` testing.
 
         Args:
             x: Input tensor or feature array.
@@ -162,18 +155,36 @@ def test_to_categorical_exceptions(monkeypatch: TensorLike) -> None:
             **kwargs: Keyword arguments forwarded to helper.
 
         Returns:
-            TensorLike: Result from `mock_ops_max`.
+            TensorLike: Mocked ``OpsMaxObj`` instance.
         """
         _ = x, args, kwargs
 
         class OpsMaxObj:
             """Test helper class `OpsMaxObj` for utils."""
 
-            def __int__(self) -> TensorLike:
+            @property
+            def shape(self) -> tuple[int, ...]:
+                """Return empty shape tuple for ``SupportsShapeAndDType``.
+
+                Returns:
+                    tuple[int, ...]: Empty shape tuple.
+                """
+                return ()
+
+            @property
+            def dtype(self) -> str:
+                """Return int32 dtype string for ``SupportsShapeAndDType``.
+
+                Returns:
+                    str: Data type string ``int32``.
+                """
+                return "int32"
+
+            def __int__(self) -> int:
                 """Convert ``OpsMaxObj`` to a Python ``int``.
 
                 Returns:
-                    TensorLike: Result from `__int__`.
+                    int: Integer ``1``.
                 """
                 return 1
 
@@ -182,7 +193,7 @@ def test_to_categorical_exceptions(monkeypatch: TensorLike) -> None:
     monkeypatch.setattr(msc_ops, "max", mock_ops_max)
 
     with pytest.raises(TypeError):
-        utils.to_categorical(BadMaxObj())
+        utils.to_categorical(b"bad_max")
 
 
 def test_to_categorical_no_num_classes_tensor() -> None:
