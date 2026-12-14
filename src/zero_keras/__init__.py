@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+__version__: str = "3.15.1"
+
 from ml_switcheroo_compiler.core.config import config as msc_config
 
 msc_config.eager_mode = True
@@ -63,8 +65,6 @@ from zero_keras.metrics import Metric
 from zero_keras.models import Sequential
 from zero_keras.optimizers import Optimizer
 from zero_keras.regularizers import Regularizer
-
-__version__ = "3.8.0"
 
 __all__ = [
     "DTypePolicy",

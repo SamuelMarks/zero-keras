@@ -1320,7 +1320,9 @@ def version() -> str:
     Returns:
         str: Package version string.
     """
-    return "3.0.0"
+    import zero_keras
+
+    return zero_keras.__version__
 
 
 class Wrapper(Layer):

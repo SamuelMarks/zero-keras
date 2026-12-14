@@ -34,6 +34,7 @@ from zero_keras.core_layers import (
     NestedTensorLike,
     WeightEntry,
     deserialize,
+    version,
 )
 from zero_keras.dtype_policies import DTypePolicy
 from zero_keras.operations import Node
@@ -1293,7 +1294,7 @@ class Model(Layer):
             raise ValueError("Expected `self` to be a `Model` instance.")
 
         metadata = {
-            "keras_version": "3.0.0",
+            "keras_version": version(),
             "date_saved": "2026-06-18",
         }
 

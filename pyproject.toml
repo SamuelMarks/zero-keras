@@ -4,16 +4,28 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero-keras"
-version = "0.1.0"
 description = "Zero-dependency pure Python implementation of the Keras API surface."
+readme = "README.md"
+license = "Apache-2.0 OR MIT"
 authors = [{ name = "Samuel Marks" }]
 requires-python = ">=3.10"
-dynamic = ["dependencies", "optional-dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
+
+[tool.hatch.version]
+path = "src/zero_keras/__init__.py"
+pattern = "^__version__(?::\\s*str)?\\s*=\\s*[\"'](?P<version>[^\"']+)[\"']"
+
+[tool.hatch.build.targets.sdist]
+artifacts = ["requirements*.txt"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zero_keras"]
 
 [tool.hatch.metadata.hooks.requirements_txt]
 files = ["requirements.txt"]
 
 [tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
+dev = ["requirements-dev.txt", "requirements-test.txt"]
 test = ["requirements-test.txt"]
 parity = ["requirements-parity.txt"]
 

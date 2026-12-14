@@ -266,7 +266,7 @@ wheels = [
 
 [[package]]
 name = "griffe"
-version = "2.4.1"
+version = "2.2.0"
 source = { git = "https://github.com/SamuelMarks/griffe.git?rev=rest#fe352482ee26a7c3d5fb2b6238073cf2363cdb56" }
 dependencies = [
     { name = "colorama" },
@@ -1956,7 +1956,6 @@ wheels = [
 
 [[package]]
 name = "zero-keras"
-version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "ml-switcheroo-compiler" },
@@ -1964,6 +1963,15 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+dev = [
+    { name = "build" },
+    { name = "interrogate" },
+    { name = "ml-ecosystem-snapshots" },
+    { name = "mypy" },
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "ruff" },
+]
 parity = [
     { name = "jax", version = "0.6.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "jax", version = "0.7.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
@@ -1976,32 +1984,31 @@ parity = [
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 test = [
-    { name = "build" },
-    { name = "interrogate" },
     { name = "ml-ecosystem-snapshots" },
-    { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-cov" },
-    { name = "ruff" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "build", marker = "extra == 'test'" },
-    { name = "interrogate", marker = "extra == 'test'" },
+    { name = "build", marker = "extra == 'dev'" },
+    { name = "interrogate", marker = "extra == 'dev'" },
     { name = "jax", marker = "extra == 'parity'", specifier = ">=0.4.30" },
     { name = "keras", marker = "extra == 'parity'", specifier = ">=3.0.0" },
+    { name = "ml-ecosystem-snapshots", marker = "extra == 'dev'", url = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" },
     { name = "ml-ecosystem-snapshots", marker = "extra == 'test'", url = "https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" },
     { name = "ml-switcheroo-compiler", url = "https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl" },
     { name = "ml-switcheroo-ir", url = "https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl" },
-    { name = "mypy", marker = "extra == 'test'" },
+    { name = "mypy", marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'parity'" },
+    { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest", marker = "extra == 'test'" },
+    { name = "pytest-cov", marker = "extra == 'dev'" },
     { name = "pytest-cov", marker = "extra == 'test'" },
-    { name = "ruff", marker = "extra == 'test'" },
+    { name = "ruff", marker = "extra == 'dev'" },
     { name = "scipy", marker = "extra == 'parity'" },
 ]
-provides-extras = ["parity", "test"]
+provides-extras = ["dev", "parity", "test"]
 
 [[package]]
 name = "zipp"

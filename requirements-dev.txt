@@ -1,0 +1,6 @@
+-r requirements.txt
+-r requirements-test.txt
+build
+interrogate
+mypy
+ruff

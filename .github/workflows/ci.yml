@@ -2,68 +2,86 @@ name: CI
 
 on:
   push:
-    branches: [ master ]
+    branches:
+      - master
+      - main
+    tags:
+      - "v*"
   pull_request:
-    branches: [ master ]
+    branches:
+      - master
+      - main
 
 permissions:
   contents: write
-
-env:
-  UV_DYNAMIC_VERSIONING_BYPASS: "2.2.0"
-  PDM_BUILD_SCM_VERSION: "2.2.0"
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-    - name: Set up Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: '3.12'
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
 
-    - name: Install Dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install ruff pytest pytest-cov interrogate mypy build
-        pip install -e ".[test,parity]"
+      - name: Install Dependencies
+        env:
+          UV_DYNAMIC_VERSIONING_BYPASS: "2.2.0"
+          PDM_BUILD_SCM_VERSION: "2.2.0"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,parity]"
 
-    - name: Check Disallowed 3rd-Party Imports
-      run: python scripts/check_imports.py
+      - name: Check Disallowed 3rd-Party Imports
+        run: python scripts/check_imports.py
 
-    - name: Check Code Formatting (Ruff)
-      run: ruff format --check .
+      - name: Check Code Formatting (Ruff)
+        run: ruff format --check .
 
-    - name: Check Linting (Ruff)
-      run: ruff check .
+      - name: Check Linting (Ruff)
+        run: ruff check .
 
-    - name: Check Docstring Coverage (Interrogate & AST Docstrings)
-      run: |
-        interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests
-        python scripts/check_docstrings.py
+      - name: Check Docstring Coverage (Interrogate & AST Docstrings)
+        run: |
+          interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests
+          python scripts/check_docstrings.py
 
-    - name: Check Static Typing (Mypy & AST Typing Linter)
-      run: |
-        python scripts/lint_typing.py
-        mypy src tests scripts
+      - name: Check Static Typing (Mypy & AST Typing Linter)
+        run: |
+          python scripts/lint_typing.py
+          mypy src tests scripts
 
-    - name: Check Snapshot Compliance
-      run: python scripts/check_compliance.py
+      - name: Check Snapshot Compliance
+        run: python scripts/check_compliance.py
 
-    - name: Test & Coverage (100% Line, Branch, Function)
-      run: |
-        pytest --cov=src/zero_keras --cov=scripts --cov-branch --cov-fail-under=100 --cov-report=xml --cov-report=json
-        python scripts/check_function_coverage.py coverage.json src/zero_keras scripts
+      - name: Test & Coverage (100% Line, Branch, Function)
+        run: |
+          pytest --cov=src/zero_keras --cov=scripts --cov-branch --cov-fail-under=100 --cov-report=xml --cov-report=json
+          python scripts/check_function_coverage.py coverage.json src/zero_keras scripts
 
-    - name: Update Badges
-      run: |
-        python scripts/update_badges.py
-        if ! git diff --exit-code README.md; then
-          echo "Coverage badges in README.md are out of date. Please run pre-commit or the update badges script locally and commit the changes."
-          exit 1
-        fi
+      - name: Update Badges
+        run: |
+          python scripts/update_badges.py
+          if ! git diff --exit-code README.md; then
+            echo "Coverage badges in README.md are out of date. Please run pre-commit or the update badges script locally and commit the changes."
+            exit 1
+          fi
 
-    - name: Build Package
-      run: python -m build
+      - name: Build Universal Wheel
+        run: |
+          rm -rf dist
+          python -m build
+          ls -la dist/*-none-any.whl
+
+      - name: Upload Universal Wheel to GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/*-none-any.whl --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*-none-any.whl --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
