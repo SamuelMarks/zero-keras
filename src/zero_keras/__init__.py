@@ -4,9 +4,34 @@ from __future__ import annotations
 
 __version__: str = "3.15.1"
 
-from ml_switcheroo_compiler.core.config import config as msc_config
+import os
 
-msc_config.eager_mode = True
+from ml_switcheroo_compiler.core.config import config as msc_config
+from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+
+def _configure_default_eager_mode(
+    eager_env: str | None = None,
+    tracing_active: bool | None = None,
+) -> bool:
+    """Enable compiler eager execution by default unless tracing or disabled via environment.
+
+    Args:
+        eager_env: Optional explicit value overriding ``SWITCHEROO_EAGER_MODE``.
+        tracing_active: Optional explicit boolean overriding ``global_tracing_state.is_tracing``.
+
+    Returns:
+        bool: ``True`` if ``msc_config.eager_mode`` was enabled, ``False`` otherwise.
+    """
+    resolved_env = os.environ.get("SWITCHEROO_EAGER_MODE") if eager_env is None else eager_env
+    is_tr = global_tracing_state.is_tracing if tracing_active is None else tracing_active
+    should_enable = resolved_env != "0" and not is_tr
+    if should_enable:
+        msc_config.eager_mode = True
+    return should_enable
+
+
+_configure_default_eager_mode()
 
 
 from zero_keras import (

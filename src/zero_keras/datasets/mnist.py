@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
-
 from zero_keras import ops
 from zero_keras.types import TensorLike
 from zero_keras.utils.generic_utils import get_file
@@ -28,7 +26,6 @@ def load_data(
         file_hash="731c5ac602752760c8e48fbffcf8c3b8",
     )
     archive = ops.load(resolved_path, allow_pickle=True)
-    assert isinstance(archive, AbstractContextManager)
     with archive as f:
         x_train, y_train = f["x_train"], f["y_train"]
         x_test, y_test = f["x_test"], f["y_test"]

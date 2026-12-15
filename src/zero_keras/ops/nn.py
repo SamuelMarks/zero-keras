@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable, Sequence
+import math
 
+from ml_switcheroo_ir.typeclasses import Err
 import ml_switcheroo_compiler.ops as msc_ops
 from ml_switcheroo_compiler.ops import RNNConfig as _MSC_RNNConfig
 from ml_switcheroo_compiler.ops.nn.rnn_utils import rnn as _msc_rnn
@@ -55,6 +57,7 @@ from ml_switcheroo_compiler.ops.unary.arithmetic import (
     Softsign as _msc_arithmetic_Softsign,
 )
 
+from zero_keras.errors import ConfigurationFault, ShapeUnificationFault, raise_on_fault
 from zero_keras.types import (
     EvaluatedTensor,
     ConfigValue,
@@ -62,11 +65,11 @@ from zero_keras.types import (
     TensorLike,
 )
 from zero_keras.ops.core import (
+    _attach_symbolic_unary_history,
     _dispatch_op,
     _dispatch_tensor_op,
     cast,
     convert_to_tensor,
-    dtype,
     shape,
 )
 from zero_keras.ops.math import (
@@ -81,11 +84,14 @@ from zero_keras.ops.math import (
 )
 from zero_keras.ops.numpy import (
     amax,
+    arange,
     argmax,
-    copy,
+    concatenate,
     ndim,
+    reshape,
     squeeze,
-    zeros,
+    take,
+    transpose,
 )
 
 
@@ -105,6 +111,118 @@ def _parse_pool_output_size(out_size: TensorLike | ConfigValue) -> builtins.tupl
 RNNConfig = _MSC_RNNConfig
 
 
+def _adaptive_pool_along_axis(
+    cur: EvaluatedTensor,
+    spatial_ax: int,
+    in_dim: int | None,
+    out_dim: int,
+    mode: str,
+) -> EvaluatedTensor:
+    """Pool ``cur`` adaptively along ``spatial_ax`` from ``in_dim`` down to ``out_dim``.
+
+    Args:
+        cur: Input tensor.
+        spatial_ax: Normalized spatial axis index to pool.
+        in_dim: Input spatial dimension size (or ``None`` if unknown).
+        out_dim: Target output spatial dimension size (``>= 1``).
+        mode: Either ``"avg"`` (mean reduction) or ``"max"`` (max reduction).
+
+    Returns:
+        EvaluatedTensor: Tensor with ``spatial_ax`` pooled to ``out_dim``.
+    """
+    if in_dim is not None and in_dim == out_dim:
+        return cur
+    if out_dim == 1:
+        return (
+            mean(cur, axis=spatial_ax, keepdims=True)
+            if mode == "avg"
+            else amax(cur, axis=spatial_ax, keepdims=True)
+        )
+    cur_s = shape(cur)
+    if in_dim is not None and in_dim > 0 and in_dim % out_dim == 0:
+        stride = in_dim // out_dim
+        split_shape = builtins.tuple(
+            *(
+                (
+                    *(d if d is not None else -1 for d in cur_s[:spatial_ax]),
+                    out_dim,
+                    stride,
+                    *(d if d is not None else -1 for d in cur_s[spatial_ax + 1 :]),
+                ),
+            )
+        )
+        split_t = reshape(cur, split_shape)
+        return (
+            mean(split_t, axis=spatial_ax + 1, keepdims=False)
+            if mode == "avg"
+            else amax(split_t, axis=spatial_ax + 1, keepdims=False)
+        )
+    eff_in = in_dim if (in_dim is not None and in_dim > 0) else out_dim
+    bins: list[EvaluatedTensor] = []
+    for idx in range(out_dim):
+        start_i = (idx * eff_in) // out_dim
+        end_i = builtins.max(
+            start_i + 1, builtins.min(eff_in, math.ceil(((idx + 1) * eff_in) / out_dim))
+        )
+        win = take(cur, arange(start_i, end_i, dtype="int32"), axis=spatial_ax)
+        pooled_bin = (
+            mean(win, axis=spatial_ax, keepdims=True)
+            if mode == "avg"
+            else amax(win, axis=spatial_ax, keepdims=True)
+        )
+        bins.append(pooled_bin)
+    return concatenate(bins, axis=spatial_ax)
+
+
+def _run_adaptive_pool(
+    inputs: TensorLike,
+    output_size: int | Sequence[int] | TensorLike,
+    data_format: str | None,
+    mode: str,
+) -> EvaluatedTensor:
+    """Execute 1D/2D/3D adaptive average or max pooling via compiler reshape/slice/reduce ops.
+
+    Args:
+        inputs: Input tensor with spatial dimensions.
+        output_size: Target spatial output size ``int`` or tuple of ``int``.
+        data_format: Data format (``"channels_last"`` or ``"channels_first"``).
+        mode: Pooling reduction mode (``"avg"`` or ``"max"``).
+
+    Returns:
+        EvaluatedTensor: Adaptively pooled tensor.
+    """
+    from ml_switcheroo_compiler.core.tensor import Tensor
+    from zero_keras.core_layers import KerasTensor
+
+    df = str(data_format or "channels_last")
+    raw_sz = _parse_pool_output_size(output_size)
+    s = shape(inputs)
+    spatial_rank = builtins.max(1, len(s) - 2) if len(s) >= 3 else len(raw_sz)
+    sz = raw_sz * spatial_rank if len(raw_sz) == 1 and spatial_rank > 1 else raw_sz[:spatial_rank]
+    new_s = (s[0], s[1], *sz) if df == "channels_first" else (s[0], *sz, s[-1])
+    if isinstance(inputs, KerasTensor) and inputs.is_keras_symbolic:
+        op_name = "adaptive_average_pool" if mode == "avg" else "adaptive_max_pool"
+        sym_res = KerasTensor(new_s, dtype=inputs.dtype)
+        _attach_symbolic_unary_history(
+            op_name,
+            inputs,
+            sym_res,
+            lambda rt: _run_adaptive_pool(rt, sz, df, mode),
+        )
+        return sym_res
+
+    cur: EvaluatedTensor = (
+        inputs if isinstance(inputs, (Tensor, KerasTensor)) else convert_to_tensor(inputs)
+    )
+    spatial_start = 2 if df == "channels_first" else 1
+    for k, out_d in enumerate(sz):
+        ax = spatial_start + k
+        cur_shape = shape(cur)
+        in_d = cur_shape[ax] if ax < len(cur_shape) else None
+        cur = _adaptive_pool_along_axis(cur, ax, in_d, builtins.max(1, out_d), mode)
+    return cur
+
+
 def adaptive_average_pool(
     inputs: TensorLike,
     output_size: int | Sequence[int] | TensorLike,
@@ -120,16 +238,7 @@ def adaptive_average_pool(
     Returns:
         EvaluatedTensor: Adaptively average-pooled tensor.
     """
-    from zero_keras.core_layers import KerasTensor
-
-    df = str(data_format or "channels_last")
-    sz = _parse_pool_output_size(output_size)
-    s = shape(inputs)
-    new_s = (s[0], s[1], *sz) if df == "channels_first" else (s[0], *sz, s[-1])
-    if isinstance(inputs, KerasTensor):
-        return KerasTensor(new_s, dtype=inputs.dtype)
-    concrete_s = tuple(int(d or 1) for d in new_s)
-    return zeros(concrete_s, dtype=dtype(inputs))
+    return _run_adaptive_pool(inputs, output_size, data_format, "avg")
 
 
 def adaptive_max_pool(
@@ -147,16 +256,7 @@ def adaptive_max_pool(
     Returns:
         EvaluatedTensor: Adaptively max-pooled tensor.
     """
-    from zero_keras.core_layers import KerasTensor
-
-    df = str(data_format or "channels_last")
-    sz = _parse_pool_output_size(output_size)
-    s = shape(inputs)
-    new_s = (s[0], s[1], *sz) if df == "channels_first" else (s[0], *sz, s[-1])
-    if isinstance(inputs, KerasTensor):
-        return KerasTensor(new_s, dtype=inputs.dtype)
-    concrete_s = tuple(int(d or 1) for d in new_s)
-    return zeros(concrete_s, dtype=dtype(inputs))
+    return _run_adaptive_pool(inputs, output_size, data_format, "max")
 
 
 def average_pool(
@@ -595,18 +695,103 @@ def depth_to_space(
     block_size: int | TensorLike = 2,
     data_format: str = "channels_last",
 ) -> EvaluatedTensor:
-    """Rearrange data from depth into blocks of spatial data.
+    """Rearrange data from depth into blocks of spatial data via ``reshape`` and ``transpose``.
 
     Args:
         x: 4D input tensor.
-        block_size: Spatial block size factor.
+        block_size: Spatial block size factor (``>= 1``).
         data_format: Channel layout (``"channels_last"`` or ``"channels_first"``).
 
     Returns:
-        EvaluatedTensor: Spatial-rearranged tensor.
+        EvaluatedTensor: Spatial-rearranged 4D tensor.
     """
-    _ = block_size, data_format
-    return copy(x)
+    from ml_switcheroo_compiler.core.tensor import Tensor
+    from zero_keras.core_layers import KerasTensor
+
+    bs = (
+        int(block_size)
+        if isinstance(block_size, (int, float)) and not isinstance(block_size, bool)
+        else 0
+    )
+    if bs <= 0:
+        raise_on_fault(
+            Err(
+                ConfigurationFault(
+                    "ops.depth_to_space",
+                    "block_size",
+                    f"Expected positive integer block_size, got {block_size!r}.",
+                )
+            )
+        )
+    t: EvaluatedTensor = x if isinstance(x, (Tensor, KerasTensor)) else convert_to_tensor(x)
+    s = shape(t)
+    if len(s) != 4:
+        raise_on_fault(
+            Err(
+                ShapeUnificationFault(
+                    operation="ops.depth_to_space",
+                    expected="(B, H, W, C) or (B, C, H, W)",
+                    actual=s,
+                    reason="depth_to_space requires a 4D input tensor.",
+                )
+            )
+        )
+    bs_sq = bs * bs
+    b_dim = s[0] if s[0] is not None else -1
+    if data_format == "channels_first":
+        c_in, h_in, w_in = s[1], s[2], s[3]
+        if c_in is None or c_in % bs_sq != 0:
+            raise_on_fault(
+                Err(
+                    ShapeUnificationFault(
+                        operation="ops.depth_to_space",
+                        expected=f"channel dim divisible by {bs_sq}",
+                        actual=s,
+                        reason=f"Channel dimension {c_in!r} is not divisible by block_size**2 ({bs_sq}).",
+                    )
+                )
+            )
+        out_c = (c_in or bs_sq) // bs_sq
+        h_val = h_in if h_in is not None else 1
+        w_val = w_in if w_in is not None else 1
+        step1 = reshape(t, (b_dim, out_c, bs, bs, h_val, w_val))
+        step2 = transpose(step1, axes=(0, 1, 4, 2, 5, 3))
+        return reshape(
+            step2,
+            (
+                b_dim,
+                out_c,
+                (h_in * bs) if h_in is not None else -1,
+                (w_in * bs) if w_in is not None else -1,
+            ),
+        )
+
+    h_in, w_in, c_in = s[1], s[2], s[3]
+    if c_in is None or c_in % bs_sq != 0:
+        raise_on_fault(
+            Err(
+                ShapeUnificationFault(
+                    operation="ops.depth_to_space",
+                    expected=f"channel dim divisible by {bs_sq}",
+                    actual=s,
+                    reason=f"Channel dimension {c_in!r} is not divisible by block_size**2 ({bs_sq}).",
+                )
+            )
+        )
+    out_c = (c_in or bs_sq) // bs_sq
+    h_val = h_in if h_in is not None else 1
+    w_val = w_in if w_in is not None else 1
+    step1 = reshape(t, (b_dim, h_val, w_val, bs, bs, out_c))
+    step2 = transpose(step1, axes=(0, 1, 3, 2, 4, 5))
+    return reshape(
+        step2,
+        (
+            b_dim,
+            (h_in * bs) if h_in is not None else -1,
+            (w_in * bs) if w_in is not None else -1,
+            out_c,
+        ),
+    )
 
 
 def depthwise_conv(
@@ -1343,7 +1528,9 @@ def rnn(
     from zero_keras.tensors import KerasTensor
 
     _ = mask, input_length, zero_output_for_mask, kwargs
-    if isinstance(inputs, KerasTensor) or isinstance(initial_state, KerasTensor):
+    if (isinstance(inputs, KerasTensor) and inputs.is_keras_symbolic) or (
+        isinstance(initial_state, KerasTensor) and initial_state.is_keras_symbolic
+    ):
         return (inputs, inputs, initial_state)
     cfg = _MSC_RNNConfig(
         time_major=time_major,
@@ -1546,18 +1733,86 @@ def space_to_depth(
     block_size: int | TensorLike = 2,
     data_format: str = "channels_last",
 ) -> EvaluatedTensor:
-    """Rearrange blocks of spatial data into depth.
+    """Rearrange blocks of spatial data into depth via ``reshape`` and ``transpose``.
 
     Args:
         x: 4D input tensor.
-        block_size: Spatial block size factor.
+        block_size: Spatial block size factor (``>= 1``).
         data_format: Channel layout (``"channels_last"`` or ``"channels_first"``).
 
     Returns:
-        EvaluatedTensor: Depth-rearranged tensor.
+        EvaluatedTensor: Depth-rearranged 4D tensor.
     """
-    _ = block_size, data_format
-    return copy(x)
+    from ml_switcheroo_compiler.core.tensor import Tensor
+    from zero_keras.core_layers import KerasTensor
+
+    bs = (
+        int(block_size)
+        if isinstance(block_size, (int, float)) and not isinstance(block_size, bool)
+        else 0
+    )
+    if bs <= 0:
+        raise_on_fault(
+            Err(
+                ConfigurationFault(
+                    "ops.space_to_depth",
+                    "block_size",
+                    f"Expected positive integer block_size, got {block_size!r}.",
+                )
+            )
+        )
+    t: EvaluatedTensor = x if isinstance(x, (Tensor, KerasTensor)) else convert_to_tensor(x)
+    s = shape(t)
+    if len(s) != 4:
+        raise_on_fault(
+            Err(
+                ShapeUnificationFault(
+                    operation="ops.space_to_depth",
+                    expected="(B, H, W, C) or (B, C, H, W)",
+                    actual=s,
+                    reason="space_to_depth requires a 4D input tensor.",
+                )
+            )
+        )
+    b_dim = s[0] if s[0] is not None else -1
+    if data_format == "channels_first":
+        c_in, h_in, w_in = s[1], s[2], s[3]
+        if c_in is None or h_in is None or w_in is None or h_in % bs != 0 or w_in % bs != 0:
+            raise_on_fault(
+                Err(
+                    ShapeUnificationFault(
+                        operation="ops.space_to_depth",
+                        expected=f"spatial dims divisible by {bs} with static channel count",
+                        actual=s,
+                        reason=f"Spatial dims ({h_in!r}, {w_in!r}) must be divisible by block_size ({bs}).",
+                    )
+                )
+            )
+        c_val = c_in or 1
+        out_h = (h_in or bs) // bs
+        out_w = (w_in or bs) // bs
+        step1 = reshape(t, (b_dim, c_val, out_h, bs, out_w, bs))
+        step2 = transpose(step1, axes=(0, 1, 3, 5, 2, 4))
+        return reshape(step2, (b_dim, c_val * bs * bs, out_h, out_w))
+
+    h_in, w_in, c_in = s[1], s[2], s[3]
+    if c_in is None or h_in is None or w_in is None or h_in % bs != 0 or w_in % bs != 0:
+        raise_on_fault(
+            Err(
+                ShapeUnificationFault(
+                    operation="ops.space_to_depth",
+                    expected=f"spatial dims divisible by {bs} with static channel count",
+                    actual=s,
+                    reason=f"Spatial dims ({h_in!r}, {w_in!r}) must be divisible by block_size ({bs}).",
+                )
+            )
+        )
+    c_val = c_in or 1
+    out_h = (h_in or bs) // bs
+    out_w = (w_in or bs) // bs
+    step1 = reshape(t, (b_dim, out_h, bs, out_w, bs, c_val))
+    step2 = transpose(step1, axes=(0, 1, 3, 2, 4, 5))
+    return reshape(step2, (b_dim, out_h, out_w, c_val * bs * bs))
 
 
 def sparse_categorical_crossentropy(

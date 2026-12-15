@@ -299,6 +299,12 @@ def test_flatten_in_save() -> None:
     class NestedLayer(Layer):
         """Test helper class `NestedLayer` for core layers extra."""
 
+        def __init__(self) -> None:
+            """Initialize ``NestedLayer`` with a single nested-list trainable weight stub."""
+            super().__init__()
+            self._trainable_weights = [NestedWeight()]
+            self._non_trainable_weights = []
+
         @property
         def weights(self) -> list[WeightEntry]:
             """Return all tracked weight variables of ``NestedLayer``.
@@ -306,25 +312,7 @@ def test_flatten_in_save() -> None:
             Returns:
                 list[WeightEntry]: List containing a nested-list weight stub.
             """
-            return [NestedWeight()]
-
-        @property
-        def _trainable_weights(self) -> list[WeightEntry]:
-            """Return the trainable weight variables of ``NestedLayer``.
-
-            Returns:
-                list[WeightEntry]: Trainable weight list.
-            """
-            return self.weights
-
-        @property
-        def _non_trainable_weights(self) -> list[WeightEntry]:
-            """Return the non-trainable weight variables of ``NestedLayer``.
-
-            Returns:
-                list[WeightEntry]: Empty non-trainable weight list.
-            """
-            return []
+            return list(self._trainable_weights)
 
     model = Sequential([NestedLayer()])
     model.save("test_flatten.keras")
@@ -1676,18 +1664,19 @@ def test_kerastensor_array_fallback() -> None:
     """Test ``kerastensor_array_fallback`` behavior and edge cases in ``test_core_layers``."""
     import sys
 
-    t = KerasTensor((2,))
+    t_unbacked = KerasTensor((2,))
+    t_backed = KerasTensor((2,), data=ops.zeros((2,)))
 
     with patch(
         "ml_switcheroo_compiler.core.tensor.Tensor.numpy",
         return_value=ops.convert_to_numpy(ops.convert_to_tensor([1.0])),
     ):
-        arr = t.to_backend_array(dtype="float32", copy=True)
+        arr = t_unbacked.to_backend_array(dtype="float32", copy=True)
         assert arr is not None
 
         old_numpy = sys.modules.pop("numpy", None)
         try:
-            arr2 = t.to_backend_array()
+            arr2 = t_backed.to_backend_array()
             assert to_flat_floats(arr2) == [1.0]
         finally:
             if old_numpy is not None:

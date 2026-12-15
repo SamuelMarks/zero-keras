@@ -199,10 +199,11 @@ def test_custom_composed_ops_branches() -> None:
     assert ops.copy(x) is not None
     assert ops.copy(x=x) is not None
     assert ops.copy(kt) is not None
-    assert ops.depth_to_space(x, 2) is not None
-    assert ops.depth_to_space(x=x, block_size=2) is not None
-    assert ops.space_to_depth(x, 2) is not None
-    assert ops.space_to_depth(x=x, block_size=2) is not None
+    x4d = ops.ones((1, 4, 4, 4), dtype="float32")
+    assert ops.depth_to_space(x4d, 2).shape == (1, 8, 8, 1)
+    assert ops.depth_to_space(x=x4d, block_size=2).shape == (1, 8, 8, 1)
+    assert ops.space_to_depth(x4d, 2).shape == (1, 2, 2, 16)
+    assert ops.space_to_depth(x=x4d, block_size=2).shape == (1, 2, 2, 16)
 
     # dtype (Tensor, KerasTensor, raw python list)
     assert ops.dtype(x) == "float32"

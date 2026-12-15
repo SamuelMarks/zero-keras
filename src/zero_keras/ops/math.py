@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import builtins
+import math
 
+from ml_switcheroo_compiler.core.tensor import Tensor
 import ml_switcheroo_compiler.ops as msc_ops
 from ml_switcheroo_compiler.ops.info_and_histograms import (
     trapezoid as _msc_info_and_histograms_trapezoid,
@@ -907,6 +909,34 @@ def mean(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+    from zero_keras.ops.core import _contains_keras_tensor, _unwrap_concrete_arg
+
+    if global_tracing_state.is_tracing and not _contains_keras_tensor(x):
+        x_u = _unwrap_concrete_arg(x)
+        if isinstance(x_u, Tensor) and len(x_u.shape) > 0:
+            rank = len(x_u.shape)
+            axes_idx: list[int] = (
+                list(builtins.range(rank))
+                if axis is None
+                else (
+                    [int(axis) + rank if int(axis) < 0 else int(axis)]
+                    if isinstance(axis, int) and not isinstance(axis, bool)
+                    else (
+                        [
+                            int(a) + rank if int(a) < 0 else int(a)
+                            for a in axis
+                            if isinstance(a, int)
+                        ]
+                        if isinstance(axis, (list, builtins.tuple))
+                        else []
+                    )
+                )
+            )
+            red_dims = [x_u.shape[i] for i in axes_idx if 0 <= i < rank]
+            if red_dims and builtins.all(isinstance(d, int) and d > 0 for d in red_dims):
+                denom = float(math.prod(int(d) for d in red_dims if isinstance(d, int)))
+                return multiply(sum(x_u, axis=axis, keepdims=keepdims), 1.0 / denom)
     return _dispatch_tensor_op(
         "mean",
         msc_ops.mean,
@@ -1194,6 +1224,10 @@ def rsqrt(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedT
     Returns:
         EvaluatedTensor: Result tensor of ``rsqrt``.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+    if global_tracing_state.is_tracing:
+        return reciprocal(sqrt(x))
     return _dispatch_tensor_op("rsqrt", msc_ops.rsqrt, (x, *args), kwargs)
 
 
@@ -1636,6 +1670,14 @@ def var(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+    if global_tracing_state.is_tracing:
+        from zero_keras.ops.numpy import mean as _np_mean
+
+        m = _np_mean(x, axis=axis, keepdims=True)
+        diff = subtract(x, m)
+        return _np_mean(multiply(diff, diff), axis=axis, keepdims=keepdims)
     return _dispatch_tensor_op(
         "var",
         msc_ops.variance,

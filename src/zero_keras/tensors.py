@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-import math
 from typing import Protocol, TypeVar, runtime_checkable
 
 from ml_switcheroo_compiler.core.dtype import DType
@@ -146,20 +145,16 @@ class KerasTensor(TensorComparisonMixin):
         self._sparse: bool = bool(sparse)
         self._ragged: bool = bool(ragged)
         self._keras_history: Node | None = None
-        if data is not None:
-            self.data: TensorLike | None = data
-        elif (
-            self.shape is not None
-            and all(isinstance(d, int) and d >= 0 for d in self.shape)
-            and math.prod(int(d) for d in self.shape if d is not None) <= 64
-        ):
-            concrete = tuple(int(d) for d in self.shape if d is not None)
-            try:
-                self.data = backend_ops.zeros(concrete)
-            except Exception:
-                self.data = None
-        else:
-            self.data = None
+        self.data: TensorLike | None = data
+
+    @property
+    def is_keras_symbolic(self) -> bool:
+        """Return whether this ``KerasTensor`` is an unbacked Functional-API symbolic placeholder.
+
+        Returns:
+            bool: ``True`` when ``self.data is None``, else ``False``.
+        """
+        return self.data is None
 
     def __iter__(self) -> Iterator[KerasTensor]:
         """Disallow iteration over a symbolic ``KerasTensor``.
@@ -190,16 +185,31 @@ class KerasTensor(TensorComparisonMixin):
     def reshape(
         self,
         shape: ShapeLike | Sequence[int | str | SymNode | None] | None,
-    ) -> KerasTensor:
-        """Return a reshaped symbolic ``KerasTensor``.
+    ) -> EvaluatedTensor:
+        """Return a reshaped tensor or symbolic ``KerasTensor`` preserving graph history.
 
         Args:
             shape: Target shape tuple.
 
         Returns:
-            KerasTensor: Reshaped symbolic tensor.
+            EvaluatedTensor: Reshaped evaluated or symbolic tensor.
         """
-        return KerasTensor(shape=shape, dtype=self.dtype, name=self.name)
+        from zero_keras import ops
+
+        target = parse_shape(shape) if shape is not None else ()
+        if not self.is_keras_symbolic:
+            concrete_target = tuple(-1 if d is None else int(d) for d in target)
+            return ops.reshape(self, concrete_target)
+        res = KerasTensor(shape=shape, dtype=self.dtype, name=self.name)
+        from zero_keras.ops.core import _attach_symbolic_unary_history
+
+        _attach_symbolic_unary_history(
+            "reshape",
+            self,
+            res,
+            lambda rt: ops.reshape(rt, tuple(-1 if d is None else int(d) for d in target)),
+        )
+        return res
 
     @property
     def sparse(self) -> bool:
@@ -210,17 +220,30 @@ class KerasTensor(TensorComparisonMixin):
         """
         return self._sparse
 
-    def squeeze(self, axis: AxisSpec = None) -> KerasTensor:
+    def squeeze(self, axis: AxisSpec = None) -> EvaluatedTensor:
         """Remove dimensions of size 1 from the tensor shape.
 
         Args:
             axis: Optional axis or sequence of axes to squeeze.
 
         Returns:
-            KerasTensor: Squeezed symbolic tensor.
+            EvaluatedTensor: Squeezed evaluated or symbolic tensor.
         """
+        from zero_keras import ops
+
+        if not self.is_keras_symbolic:
+            return ops.squeeze(self, axis=axis)
         if self.shape is None:
-            return KerasTensor(shape=None, dtype=self.dtype, name=self.name)
+            res_unranked = KerasTensor(shape=None, dtype=self.dtype, name=self.name)
+            from zero_keras.ops.core import _attach_symbolic_unary_history
+
+            _attach_symbolic_unary_history(
+                "squeeze",
+                self,
+                res_unranked,
+                lambda rt: ops.squeeze(rt, axis=axis),
+            )
+            return res_unranked
         allowed_axes: set[int] | None = None
         if axis is not None:
             raw_axes = [axis] if isinstance(axis, int) else list(axis)
@@ -230,7 +253,16 @@ class KerasTensor(TensorComparisonMixin):
             for i, s in enumerate(self.shape)
             if s != 1 or (allowed_axes is not None and i not in allowed_axes)
         )
-        return KerasTensor(shape=new_shape, dtype=self.dtype, name=self.name)
+        res = KerasTensor(shape=new_shape, dtype=self.dtype, name=self.name)
+        from zero_keras.ops.core import _attach_symbolic_unary_history
+
+        _attach_symbolic_unary_history(
+            "squeeze",
+            self,
+            res,
+            lambda rt: ops.squeeze(rt, axis=axis),
+        )
+        return res
 
     def __call__(
         self,
@@ -272,11 +304,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Sum tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return backend_ops.add(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.add(self, other)
 
     def __radd__(self, other: TensorLike) -> EvaluatedTensor:
         """Add this tensor to ``other``.
@@ -287,12 +317,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Sum tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.add(_to_tensor(self), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.add(other, self)
 
     def __sub__(self, other: TensorLike) -> EvaluatedTensor:
         """Subtract ``other`` from this tensor.
@@ -303,23 +330,22 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Difference tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return backend_ops.subtract(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.subtract(self, other)
 
-    def __rsub__(self, other: TensorLike) -> KerasTensor:
+    def __rsub__(self, other: TensorLike) -> EvaluatedTensor:
         """Subtract this tensor from ``other``.
 
         Args:
             other: Left-hand operand.
 
         Returns:
-            KerasTensor: Difference symbolic tensor.
+            EvaluatedTensor: Difference tensor or symbolic ``KerasTensor``.
         """
-        _ = other
-        return KerasTensor(self.shape, self.dtype)
+        from zero_keras import ops
+
+        return ops.subtract(other, self)
 
     def __mul__(self, other: TensorLike) -> EvaluatedTensor:
         """Multiply this tensor by ``other``.
@@ -330,12 +356,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Product tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.multiply(_to_tensor(self), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.multiply(self, other)
 
     def __rmul__(self, other: TensorLike) -> EvaluatedTensor:
         """Multiply ``other`` by this tensor.
@@ -346,12 +369,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Product tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.multiply(_to_tensor(self), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.multiply(other, self)
 
     def __truediv__(self, other: TensorLike) -> EvaluatedTensor:
         """Divide this tensor by ``other``.
@@ -362,11 +382,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Quotient tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return backend_ops.true_divide(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.true_divide(self, other)
 
     def __rtruediv__(self, other: TensorLike) -> EvaluatedTensor:
         """Divide ``other`` by this tensor.
@@ -377,12 +395,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Quotient tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.true_divide(_to_tensor(self), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.true_divide(other, self)
 
     def __floordiv__(self, other: TensorLike) -> EvaluatedTensor:
         """Floor-divide this tensor by ``other``.
@@ -393,12 +408,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Floor-quotient tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.floor_divide(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.floor_divide(self, other)
 
     def __rfloordiv__(self, other: TensorLike) -> EvaluatedTensor:
         """Floor-divide ``other`` by this tensor.
@@ -409,12 +421,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Floor-quotient tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.floor_divide(_to_tensor(other), _to_tensor(self.data))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.floor_divide(other, self)
 
     def __mod__(self, other: TensorLike) -> EvaluatedTensor:
         """Compute elementwise remainder ``self % other``.
@@ -425,36 +434,35 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Remainder tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.mod(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.mod(self, other)
 
-    def __pow__(self, other: TensorLike) -> KerasTensor:
+    def __pow__(self, other: TensorLike) -> EvaluatedTensor:
         """Raise this tensor to the power ``other``.
 
         Args:
             other: Exponent operand.
 
         Returns:
-            KerasTensor: Symbolic tensor result.
+            EvaluatedTensor: Power tensor or symbolic ``KerasTensor``.
         """
-        _ = other
-        return KerasTensor(self.shape, self.dtype)
+        from zero_keras import ops
 
-    def __rpow__(self, other: TensorLike) -> KerasTensor:
+        return ops.power(self, other)
+
+    def __rpow__(self, other: TensorLike) -> EvaluatedTensor:
         """Raise ``other`` to the power of this tensor.
 
         Args:
             other: Base operand.
 
         Returns:
-            KerasTensor: Symbolic tensor result.
+            EvaluatedTensor: Power tensor or symbolic ``KerasTensor``.
         """
-        _ = other
-        return KerasTensor(self.shape, self.dtype)
+        from zero_keras import ops
+
+        return ops.power(other, self)
 
     def __matmul__(self, other: TensorLike) -> EvaluatedTensor:
         """Matrix-multiply this tensor with ``other``.
@@ -465,20 +473,32 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Matrix product tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.matmul(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.matmul(self, other)
 
-    def __neg__(self) -> KerasTensor:
-        """Negate this symbolic tensor.
+    def __rmatmul__(self, other: TensorLike) -> EvaluatedTensor:
+        """Matrix-multiply ``other`` with this tensor.
+
+        Args:
+            other: Left-hand matrix/tensor operand.
 
         Returns:
-            KerasTensor: Negated symbolic tensor.
+            EvaluatedTensor: Matrix product tensor or symbolic ``KerasTensor``.
         """
-        return KerasTensor(self.shape, self.dtype)
+        from zero_keras import ops
+
+        return ops.matmul(other, self)
+
+    def __neg__(self) -> EvaluatedTensor:
+        """Negate this tensor.
+
+        Returns:
+            EvaluatedTensor: Negated tensor or symbolic ``KerasTensor``.
+        """
+        from zero_keras import ops
+
+        return ops.negative(self)
 
     def __abs__(self) -> EvaluatedTensor:
         """Compute elementwise absolute value of this tensor.
@@ -486,12 +506,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Absolute value tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.abs(_to_tensor(self.data))
-        return KerasTensor(self.shape, self.dtype)
+        return ops.abs(self)
 
     def __lt__(self, other: TensorLike) -> EvaluatedTensor:
         """Compare ``self < other`` elementwise.
@@ -502,12 +519,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Boolean comparison tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.less(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, "bool")
+        return ops.less(self, other)
 
     def __le__(self, other: TensorLike) -> EvaluatedTensor:
         """Compare ``self <= other`` elementwise.
@@ -518,12 +532,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Boolean comparison tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.less_equal(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, "bool")
+        return ops.less_equal(self, other)
 
     def __gt__(self, other: TensorLike) -> EvaluatedTensor:
         """Compare ``self > other`` elementwise.
@@ -534,12 +545,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Boolean comparison tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.greater(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, "bool")
+        return ops.greater(self, other)
 
     def __ge__(self, other: TensorLike) -> EvaluatedTensor:
         """Compare ``self >= other`` elementwise.
@@ -550,12 +558,9 @@ class KerasTensor(TensorComparisonMixin):
         Returns:
             EvaluatedTensor: Boolean comparison tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras import ops
-            from zero_keras.activations import _to_tensor
+        from zero_keras import ops
 
-            return ops.greater_equal(_to_tensor(self.data), _to_tensor(other))
-        return KerasTensor(self.shape, "bool")
+        return ops.greater_equal(self, other)
 
     def _eq(self, other: OpValue) -> Tensor:
         """Compare elementwise equality ``self == other`` returning a compiler ``Tensor``.
@@ -672,19 +677,31 @@ class KerasTensor(TensorComparisonMixin):
         return self.to_backend_array(dtype=dtype, copy=copy)
 
     def __getitem__(self, key: TensorIndex | OpValue) -> EvaluatedTensor:
-        """Index into the backing tensor data.
+        """Index into the backing tensor data or record a symbolic slice node.
 
         Args:
             key: Slice or index key.
 
         Returns:
-            EvaluatedTensor: Indexed sub-tensor or ``KerasTensor`` scalar when unbacked.
+            EvaluatedTensor: Indexed sub-tensor or symbolic ``KerasTensor``.
         """
-        if self.data is not None:
-            from zero_keras.ops.core import as_eager_tensor
+        from zero_keras.ops.core import (
+            _attach_symbolic_unary_history,
+            _infer_getitem_shape,
+            as_eager_tensor,
+        )
 
+        if self.data is not None:
             return as_eager_tensor(self.data)[key]
-        return KerasTensor((), self.dtype, data=0.0)
+        out_shape = _infer_getitem_shape(self.shape, key)
+        res = KerasTensor(out_shape, self.dtype)
+        _attach_symbolic_unary_history(
+            "getitem",
+            self,
+            res,
+            lambda rt: as_eager_tensor(rt)[key],
+        )
+        return res
 
 
 def Input(

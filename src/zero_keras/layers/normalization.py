@@ -5,20 +5,31 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
+from ml_switcheroo_compiler.core.config import config as msc_config
+from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
 from zero_keras import ops
 from zero_keras.activations import _to_tensor, _wrap
 from zero_keras.core_layers import (
     DTypePolicy,
+    KerasTensor,
     Layer,
     NestedShapeLike,
     NestedTensorLike,
+    Variable,
     Wrapper,
 )
+from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     ConfigValue,
+    ConstraintSpec,
     EvaluatedTensor,
+    InitializerSpec,
+    RegularizerSpec,
     ShapeCarrierProtocol,
     ShapeTuple,
+    SupportsAssign,
     TensorLike,
     parse_int_shape,
     parse_shape,
@@ -165,12 +176,12 @@ class LayerNormalization(Layer):
         epsilon: float = 1e-3,
         center: bool = True,
         scale: bool = True,
-        beta_initializer: str = "zeros",
-        gamma_initializer: str = "ones",
-        beta_regularizer: TensorLike | None = None,
-        gamma_regularizer: TensorLike | None = None,
-        beta_constraint: TensorLike | None = None,
-        gamma_constraint: TensorLike | None = None,
+        beta_initializer: InitializerSpec = "zeros",
+        gamma_initializer: InitializerSpec = "ones",
+        beta_regularizer: RegularizerSpec = None,
+        gamma_regularizer: RegularizerSpec = None,
+        beta_constraint: ConstraintSpec = None,
+        gamma_constraint: ConstraintSpec = None,
         **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the LayerNormalization layer.
@@ -188,33 +199,98 @@ class LayerNormalization(Layer):
             gamma_constraint: Optional constraint for ``gamma`` weight.
             **kwargs: Base layer keyword arguments.
         """
-        _ = (
-            center,
-            scale,
-            beta_initializer,
-            gamma_initializer,
-            beta_regularizer,
-            gamma_regularizer,
-            beta_constraint,
-            gamma_constraint,
-        )
         super().__init__(**kwargs)
-        self.axis = axis
-        self.epsilon = float(epsilon)
+        self.axis: int | Sequence[int] = axis
+        self.epsilon: float = float(epsilon)
+        self.center: bool = bool(center)
+        self.scale: bool = bool(scale)
+        self.beta_initializer: InitializerSpec = beta_initializer
+        self.gamma_initializer: InitializerSpec = gamma_initializer
+        self.beta_regularizer: RegularizerSpec = beta_regularizer
+        self.gamma_regularizer: RegularizerSpec = gamma_regularizer
+        self.beta_constraint: ConstraintSpec = beta_constraint
+        self.gamma_constraint: ConstraintSpec = gamma_constraint
         self.gamma: TensorLike | None = None
         self.beta: TensorLike | None = None
 
+    def _normalized_axes(self, rank: int) -> tuple[int, ...]:
+        """Resolve ``self.axis`` against input ``rank`` into non-negative axis indices.
+
+        Args:
+            rank: Rank of the input tensor.
+
+        Returns:
+            tuple[int, ...]: Normalized non-negative axis tuple.
+        """
+        raw = (self.axis,) if isinstance(self.axis, int) else tuple(int(a) for a in self.axis)
+        if rank <= 0:
+            return (0,)
+        return tuple((a + rank if a < 0 else a) for a in raw)
+
     def build(self, input_shape: NestedShapeLike) -> None:
-        """Create ``gamma`` and ``beta`` normalization weights.
+        """Create optional ``gamma`` and ``beta`` normalization weights.
 
         Args:
             input_shape: Shape tuple of the input tensor.
         """
+        if self.built:
+            return
         parsed_shape = _parse_nested_shape(input_shape)
-        input_dim = parsed_shape[-1]
-        self.gamma = self.add_weight(shape=(input_dim,), initializer="ones", name="gamma")
-        self.beta = self.add_weight(shape=(input_dim,), initializer="zeros", name="beta")
+        rank = len(parsed_shape)
+        norm_axes = self._normalized_axes(rank)
+        param_shape: ShapeTuple = (
+            tuple(parsed_shape[a] for a in norm_axes if 0 <= a < rank) if rank > 0 else (None,)
+        )
+        if self.scale:
+            self.gamma = self.add_weight(
+                shape=param_shape,
+                initializer=self.gamma_initializer,
+                regularizer=self.gamma_regularizer,
+                constraint=self.gamma_constraint,
+                trainable=True,
+                name="gamma",
+            )
+        else:
+            self.gamma = None
+        if self.center:
+            self.beta = self.add_weight(
+                shape=param_shape,
+                initializer=self.beta_initializer,
+                regularizer=self.beta_regularizer,
+                constraint=self.beta_constraint,
+                trainable=True,
+                name="beta",
+            )
+        else:
+            self.beta = None
         self.built = True
+
+    def _broadcast_affine_param(
+        self,
+        param: EvaluatedTensor,
+        t_shape: ShapeTuple,
+    ) -> EvaluatedTensor:
+        """Reshape ``param`` for broadcasting across ``t_shape`` along ``self.axis`` when needed.
+
+        Args:
+            param: ``gamma`` or ``beta`` weight tensor.
+            t_shape: Parsed shape of the normalized tensor.
+
+        Returns:
+            EvaluatedTensor: Broadcast-ready parameter tensor.
+        """
+        rank = len(t_shape)
+        norm_axes = self._normalized_axes(rank)
+        trailing = tuple(range(rank - len(norm_axes), rank))
+        if rank <= 1 or norm_axes == trailing:
+            return param
+        p_shape = parse_shape(param.shape)
+        ax_to_dim: dict[int, int] = {}
+        for idx, ax in enumerate(norm_axes):
+            d_val = p_shape[idx] if idx < len(p_shape) else None
+            ax_to_dim[ax] = d_val if d_val is not None else -1
+        bcast_dims = tuple(ax_to_dim.get(i, 1) for i in range(rank))
+        return ops.reshape(param, bcast_dims)
 
     def call(
         self,
@@ -222,7 +298,7 @@ class LayerNormalization(Layer):
         *args: TensorLike,
         **kwargs: ConfigValue | TensorLike,
     ) -> TensorLike:
-        """Normalize ``inputs`` across ``self.axis``.
+        """Normalize ``inputs`` across ``self.axis`` and apply affine ``gamma`` / ``beta``.
 
         Args:
             inputs: Input tensor.
@@ -234,9 +310,15 @@ class LayerNormalization(Layer):
         """
         _ = args, kwargs
         t = _as_eval_tensor(inputs)
+        t_shape = parse_shape(t.shape)
         mean = ops.mean(t, axis=self.axis, keepdims=True)
         var = ops.var(t, axis=self.axis, keepdims=True)
-        return _wrap((t - mean) / ops.sqrt(var + self.epsilon))
+        out = ops.divide(ops.subtract(t, mean), ops.sqrt(ops.add(var, self.epsilon)))
+        if self.scale and self.gamma is not None:
+            out = ops.multiply(out, self._broadcast_affine_param(_to_tensor(self.gamma), t_shape))
+        if self.center and self.beta is not None:
+            out = ops.add(out, self._broadcast_affine_param(_to_tensor(self.beta), t_shape))
+        return _wrap(out)
 
 
 class BatchNormalization(Layer):
@@ -359,14 +441,14 @@ class BatchNormalization(Layer):
         epsilon: float = 1e-3,
         center: bool = True,
         scale: bool = True,
-        beta_initializer: str | TensorLike = "zeros",
-        gamma_initializer: str | TensorLike = "ones",
-        moving_mean_initializer: str | TensorLike = "zeros",
-        moving_variance_initializer: str | TensorLike = "ones",
-        beta_regularizer: TensorLike | None = None,
-        gamma_regularizer: TensorLike | None = None,
-        beta_constraint: TensorLike | None = None,
-        gamma_constraint: TensorLike | None = None,
+        beta_initializer: InitializerSpec | TensorLike = "zeros",
+        gamma_initializer: InitializerSpec | TensorLike = "ones",
+        moving_mean_initializer: InitializerSpec | TensorLike = "zeros",
+        moving_variance_initializer: InitializerSpec | TensorLike = "ones",
+        beta_regularizer: RegularizerSpec = None,
+        gamma_regularizer: RegularizerSpec = None,
+        beta_constraint: ConstraintSpec = None,
+        gamma_constraint: ConstraintSpec = None,
         renorm: bool = False,
         renorm_clipping: TensorLike | None = None,
         renorm_momentum: float = 0.99,
@@ -395,30 +477,26 @@ class BatchNormalization(Layer):
             synchronized: Whether to synchronize batch statistics across replicas.
             **kwargs: Base layer keyword arguments.
         """
-        _ = (
-            center,
-            scale,
-            beta_initializer,
-            gamma_initializer,
-            moving_mean_initializer,
-            moving_variance_initializer,
-            beta_regularizer,
-            gamma_regularizer,
-            beta_constraint,
-            gamma_constraint,
-            renorm,
-            renorm_clipping,
-            renorm_momentum,
-            synchronized,
-        )
+        _ = renorm, renorm_clipping, renorm_momentum
         super().__init__(**kwargs)
-        self.axis = int(axis)
-        self.momentum = float(momentum)
-        self.epsilon = float(epsilon)
-        self.gamma: TensorLike | None = None
-        self.beta: TensorLike | None = None
-        self.moving_mean: TensorLike | None = None
-        self.moving_variance: TensorLike | None = None
+        self.axis: int = int(axis)
+        self.momentum: float = float(momentum)
+        self.epsilon: float = float(epsilon)
+        self.center: bool = bool(center)
+        self.scale: bool = bool(scale)
+        self.beta_initializer: InitializerSpec | TensorLike = beta_initializer
+        self.gamma_initializer: InitializerSpec | TensorLike = gamma_initializer
+        self.moving_mean_initializer: InitializerSpec | TensorLike = moving_mean_initializer
+        self.moving_variance_initializer: InitializerSpec | TensorLike = moving_variance_initializer
+        self.beta_regularizer: RegularizerSpec = beta_regularizer
+        self.gamma_regularizer: RegularizerSpec = gamma_regularizer
+        self.beta_constraint: ConstraintSpec = beta_constraint
+        self.gamma_constraint: ConstraintSpec = gamma_constraint
+        self.synchronized: bool = bool(synchronized)
+        self.gamma: EvaluatedTensor | Variable | None = None
+        self.beta: EvaluatedTensor | Variable | None = None
+        self.moving_mean: EvaluatedTensor | Variable | None = None
+        self.moving_variance: EvaluatedTensor | Variable | None = None
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``gamma``, ``beta``, ``moving_mean``, and ``moving_variance`` weights.
@@ -426,17 +504,90 @@ class BatchNormalization(Layer):
         Args:
             input_shape: Shape tuple of the input tensor.
         """
+        if self.built:
+            return
         parsed_shape = _parse_nested_shape(input_shape)
-        input_dim = parsed_shape[-1]
-        self.gamma = self.add_weight(shape=(input_dim,), initializer="ones", name="gamma")
-        self.beta = self.add_weight(shape=(input_dim,), initializer="zeros", name="beta")
+        input_dim = parsed_shape[self.axis] if parsed_shape else None
+        if self.scale:
+            self.gamma = self.add_weight(
+                shape=(input_dim,),
+                initializer=self.gamma_initializer,
+                regularizer=self.gamma_regularizer,
+                constraint=self.gamma_constraint,
+                trainable=True,
+                name="gamma",
+            )
+        else:
+            self.gamma = None
+        if self.center:
+            self.beta = self.add_weight(
+                shape=(input_dim,),
+                initializer=self.beta_initializer,
+                regularizer=self.beta_regularizer,
+                constraint=self.beta_constraint,
+                trainable=True,
+                name="beta",
+            )
+        else:
+            self.beta = None
         self.moving_mean = self.add_weight(
-            shape=(input_dim,), initializer="zeros", name="moving_mean"
+            shape=(input_dim,),
+            initializer=self.moving_mean_initializer,
+            trainable=False,
+            name="moving_mean",
         )
         self.moving_variance = self.add_weight(
-            shape=(input_dim,), initializer="ones", name="moving_variance"
+            shape=(input_dim,),
+            initializer=self.moving_variance_initializer,
+            trainable=False,
+            name="moving_variance",
         )
         self.built = True
+
+    def _broadcast_channel_param(
+        self,
+        param: EvaluatedTensor,
+        rank: int,
+        norm_axis: int,
+    ) -> EvaluatedTensor:
+        """Reshape 1D channel vector ``param`` to broadcast along ``norm_axis`` of a ``rank``-D tensor.
+
+        Args:
+            param: 1D channel weight or buffer tensor.
+            rank: Rank of the activation tensor.
+            norm_axis: Normalized non-negative channel axis.
+
+        Returns:
+            EvaluatedTensor: Broadcast-compatible channel tensor.
+        """
+        if rank <= 1 or norm_axis == rank - 1:
+            return param
+        p_shape = parse_shape(param.shape)
+        c_dim = p_shape[0] if (len(p_shape) > 0 and p_shape[0] is not None) else -1
+        bcast = tuple(c_dim if i == norm_axis else 1 for i in range(rank))
+        return ops.reshape(param, bcast)
+
+    def _commit_moving_stat(
+        self,
+        slot_name: str,
+        cur_buf: EvaluatedTensor | Variable,
+        updated: EvaluatedTensor,
+    ) -> None:
+        """Update a moving-statistic buffer in-place in eager mode or functionally during tracing.
+
+        Args:
+            slot_name: Attribute name (``"moving_mean"`` or ``"moving_variance"``).
+            cur_buf: Current buffer tensor or variable.
+            updated: Newly computed moving average tensor.
+        """
+        if global_tracing_state.is_tracing or not msc_config.eager_mode:
+            self._replace_own_weight(cur_buf, updated)
+            self._rebind_tracked_attr(slot_name, updated)
+            return
+        if isinstance(cur_buf, SupportsAssign):
+            cur_buf.assign(updated)
+        elif isinstance(cur_buf, Tensor):
+            cur_buf[...] = as_eager_tensor(updated).data
 
     def call(
         self,
@@ -458,15 +609,42 @@ class BatchNormalization(Layer):
         """
         _ = args, kwargs
         t = _as_eval_tensor(inputs)
-        if training:
-            rank = len(parse_shape(t.shape))
-            axis = self.axis if self.axis >= 0 else self.axis + rank
-            axes = tuple(i for i in range(rank) if i != axis)
+        t_shape = parse_shape(t.shape)
+        rank = len(t_shape)
+        norm_axis = (self.axis if self.axis >= 0 else self.axis + rank) if rank > 0 else 0
+        is_training = training is not None and bool(training) and self.trainable
+        is_sym = isinstance(t, KerasTensor) and t.is_keras_symbolic
+
+        if is_training:
+            axes = tuple(i for i in range(rank) if i != norm_axis)
             mean = ops.mean(t, axis=axes, keepdims=True)
             var = ops.var(t, axis=axes, keepdims=True)
-            return _wrap((t - mean) / ops.sqrt(var + self.epsilon))
+            out = ops.divide(ops.subtract(t, mean), ops.sqrt(ops.add(var, self.epsilon)))
+            if not is_sym and self.moving_mean is not None and self.moving_variance is not None:
+                mean_1d = ops.reshape(mean, (-1,))
+                var_1d = ops.reshape(var, (-1,))
+                new_mm = ops.add(
+                    ops.multiply(_to_tensor(self.moving_mean), self.momentum),
+                    ops.multiply(mean_1d, 1.0 - self.momentum),
+                )
+                new_mv = ops.add(
+                    ops.multiply(_to_tensor(self.moving_variance), self.momentum),
+                    ops.multiply(var_1d, 1.0 - self.momentum),
+                )
+                self._commit_moving_stat("moving_mean", self.moving_mean, new_mm)
+                self._commit_moving_stat("moving_variance", self.moving_variance, new_mv)
         else:
-            return _wrap(t / ops.sqrt(_to_tensor(1.0 + self.epsilon)))
+            mm = self._broadcast_channel_param(_to_tensor(self.moving_mean), rank, norm_axis)
+            mv = self._broadcast_channel_param(_to_tensor(self.moving_variance), rank, norm_axis)
+            out = ops.divide(ops.subtract(t, mm), ops.sqrt(ops.add(mv, self.epsilon)))
+
+        if self.scale and self.gamma is not None:
+            g_bcast = self._broadcast_channel_param(_to_tensor(self.gamma), rank, norm_axis)
+            out = ops.multiply(out, g_bcast)
+        if self.center and self.beta is not None:
+            b_bcast = self._broadcast_channel_param(_to_tensor(self.beta), rank, norm_axis)
+            out = ops.add(out, b_bcast)
+        return _wrap(out)
 
 
 class GroupNormalization(Layer):

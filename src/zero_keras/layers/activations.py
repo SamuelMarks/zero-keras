@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from ml_switcheroo_compiler.core.tensor import Tensor
 from zero_keras import ops
 from zero_keras.activations import ActivationCallable, _to_tensor, _wrap, linear
 from zero_keras.core_layers import (
@@ -200,7 +199,7 @@ class PReLU(Layer):
             else None
         )
         self._alpha_init_fn: (
-            Initializer | InitializerProtocol | Callable[[ShapeLike, DTypeLike], Tensor]
+            Initializer | InitializerProtocol | Callable[[ShapeLike, DTypeLike], TensorLike]
         ) = (
             got_init
             if isinstance(got_init, Initializer)

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
-
 from zero_keras import ops, random
 from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import TensorLike, parse_int_shape
@@ -33,7 +31,6 @@ def load_data(
         file_hash="f553887a1f8d56fa1e12b623d081491e",
     )
     archive = ops.load(resolved_path, allow_pickle=True)
-    assert isinstance(archive, AbstractContextManager)
     with archive as f:
         x = as_eager_tensor(f["x"])
         y = as_eager_tensor(f["y"])

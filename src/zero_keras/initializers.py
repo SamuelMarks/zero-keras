@@ -106,16 +106,23 @@ def _get_dtype(dtype: DTypeLike) -> DType:
 
 
 def _wrap(x: TensorLike) -> TensorLike:
-    """Unwrap eager tensor data or wrap symbolic node outputs into ``KerasTensor``.
+    """Unwrap eager tensor data while preserving compiler ``Tensor(ProxyTensor)`` values during tracing.
 
     Args:
         x: Tensor output from an initialization op.
 
     Returns:
-        TensorLike: Wrapped ``KerasTensor`` or underlying array data.
+        TensorLike: Traced compiler ``Tensor``, wrapped ``KerasTensor``, or underlying eager array data.
     """
+    from ml_switcheroo_compiler.core.tensor import Tensor
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+    from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
     from zero_keras.core_layers import KerasTensor
 
+    if isinstance(x, Tensor) and (
+        global_tracing_state.is_tracing or isinstance(x.data, ProxyTensor)
+    ):
+        return x
     if isinstance(x, _HasSymbolicDataProtocol):
         d_cand: TensorLike | _HasNodeIdProtocol = x.data
         if isinstance(d_cand, _HasNodeIdProtocol):

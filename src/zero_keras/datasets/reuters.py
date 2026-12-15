@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from contextlib import AbstractContextManager
 import json
 
 from zero_keras import ops, random
@@ -69,7 +68,6 @@ def load_data(
         file_hash="d6586e694ee56d7a4e65172e12b3e987c03096cb01eab99753921ef915959916",
     )
     archive = ops.load(resolved_path, allow_pickle=True)
-    assert isinstance(archive, AbstractContextManager)
     with archive as f:
         xs: list[list[int]] = [
             [int(tok) for tok in (seq if isinstance(seq, Iterable) else ())] for seq in f["x"]

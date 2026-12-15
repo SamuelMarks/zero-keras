@@ -33,13 +33,14 @@ from zero_keras.core_layers import (
     NestedShapeLike,
     NestedTensorLike,
     WeightEntry,
+    _dedup_weights,
     deserialize,
     version,
 )
 from zero_keras.dtype_policies import DTypePolicy
 from zero_keras.operations import Node
 from zero_keras.ops import reshape
-from zero_keras.ops.core import as_eager_tensor
+from zero_keras.ops.core import _SymbolicOpLayer, as_eager_tensor
 from zero_keras.saving.registry import get_object_class_name
 from zero_keras.tensors import Input, KerasTensor, Variable
 from zero_keras.types import (
@@ -356,7 +357,7 @@ class Model(Layer):
     stop_training: bool
 
     @overload
-    def __new__(cls: type[_ModelSelfT]) -> _ModelSelfT:  # noqa: D418
+    def __new__(cls: type[_ModelSelfT]) -> _ModelSelfT:
         """Allocate an unparameterized ``Model`` or subclass instance.
 
         Returns:
@@ -364,7 +365,7 @@ class Model(Layer):
         """
 
     @overload
-    def __new__(  # noqa: D418
+    def __new__(
         cls: type[_ModelSelfT],
         *args: NestedTensorLike | ConfigValue | Layer,
         **kwargs: NestedTensorLike | ConfigValue | DTypePolicy | Layer,
@@ -482,10 +483,105 @@ class Model(Layer):
             y_arg = _to_tensor_like(y)
             yp_arg = _to_tensor_like(y_pred)
             for m in self._compiled_metrics:
-                assert isinstance(m, MetricProtocol)
-                m.update_state(y_arg, yp_arg)
-                metrics_dict[m.name] = m.result()
+                if isinstance(m, MetricProtocol):
+                    m.update_state(y_arg, yp_arg)
+                    metrics_dict[m.name] = m.result()
         return metrics_dict
+
+    def _extra_sublayers(self) -> Sequence[Layer]:
+        """Return child ``Layer`` instances tracked in ``self._layers``.
+
+        Returns:
+            Sequence[Layer]: Sublayers registered on this model.
+        """
+        return [lyr for lyr in self._layers if isinstance(lyr, Layer)]
+
+    def _compute_ad_gradients(
+        self,
+        x_raw: NestedTensorLike,
+        y_raw: NestedTensorLike,
+        trainable_vars: Sequence[WeightEntry],
+    ) -> list[TensorLike] | None:
+        """Compute exact reverse-mode AD gradients wrt ``trainable_vars`` via ``value_and_grad``.
+
+        Args:
+            x_raw: Batch input tensor(s).
+            y_raw: Batch target tensor(s).
+            trainable_vars: Ordered trainable parameter variables/tensors.
+
+        Returns:
+            list[TensorLike] | None: Ordered gradient tensors matching ``trainable_vars``,
+                or ``None`` when non-differentiable custom callables require fallback.
+        """
+        from ml_switcheroo_compiler.contracts import TensorTree
+        from ml_switcheroo_compiler.grad import GradOptions, value_and_grad
+        from ml_switcheroo_ir.typeclasses import Ok
+        from zero_keras.contracts import _tensor_tree_to_nested_tensor, functionalize_keras_layer
+
+        fn_res = functionalize_keras_layer(self)
+        if not isinstance(fn_res, Ok):
+            return None
+        f_mod = fn_res.value
+        x_inputs: tuple[Tensor, ...]
+        if isinstance(x_raw, (list, tuple)):
+            x_inputs = tuple(as_eager_tensor(item) for item in x_raw)
+        elif isinstance(x_raw, Mapping):
+            return None
+        else:
+            x_inputs = (as_eager_tensor(x_raw),)
+
+        param_leaves = tuple(as_eager_tensor(v) for v in trainable_vars)
+
+        def _loss_wrt_params(*p_args: OpValue) -> OpValue:
+            """Evaluate functionalized training loss for candidate parameter leaves.
+
+            Args:
+                *p_args: Positional parameter ``Tensor`` leaves.
+
+            Returns:
+                OpValue: Scalar loss tensor.
+            """
+            p_map: dict[str, TensorTree] = {
+                f"param_{idx}": (arg if isinstance(arg, Tensor) else as_eager_tensor(arg))
+                for idx, arg in enumerate(p_args)
+            }
+            fwd_out = f_mod.pure_forward(p_map, f_mod.non_trainable_buffers, x_inputs)
+            if not isinstance(fwd_out, Ok):
+                return as_eager_tensor(0.0)
+            pred_nested = _tensor_tree_to_nested_tensor(fwd_out.value[0])
+            raw_loss = as_eager_tensor(self.compute_loss(x_raw, y_raw, pred_nested))
+            return as_eager_tensor(ops.mean(raw_loss)) if len(raw_loss.shape) > 0 else raw_loss
+
+        try:
+            arg_indices = tuple(range(len(param_leaves)))
+            vg_out = value_and_grad(
+                _loss_wrt_params,
+                GradOptions(argnums=arg_indices),
+            )(*param_leaves)
+            raw_grads: OpValue = (
+                vg_out[1] if isinstance(vg_out, tuple) and len(vg_out) == 2 else vg_out
+            )
+            cand_grads: list[Tensor] = (
+                [as_eager_tensor(g) for g in raw_grads]
+                if isinstance(raw_grads, (list, tuple))
+                else [as_eager_tensor(raw_grads)]
+            )
+            if len(cand_grads) != len(param_leaves):
+                return None
+            aligned_grads: list[TensorLike] = []
+            for g_cur, p_cur in zip(cand_grads, param_leaves):
+                g_red = g_cur
+                while len(g_red.shape) > len(p_cur.shape):
+                    g_red = as_eager_tensor(ops.sum(g_red, axis=0))
+                for ax_i, (gd, pd) in enumerate(zip(g_red.shape, p_cur.shape)):
+                    if pd == 1 and gd != 1:
+                        g_red = as_eager_tensor(ops.sum(g_red, axis=ax_i, keepdims=True))
+                if tuple(g_red.shape) != tuple(p_cur.shape):
+                    return None
+                aligned_grads.append(g_red)
+            return aligned_grads
+        except Exception:
+            return None
 
     def train_step(self, data: BatchItem) -> dict[str, TensorLike]:
         """Execute a single forward, backward, and optimizer update step on ``data``.
@@ -522,14 +618,19 @@ class Model(Layer):
 
         trainable_vars = self.trainable_weights
         if isinstance(self.optimizer, OptimizerProtocol) and trainable_vars:
+            ad_grads = self._compute_ad_gradients(x_raw, y_raw, trainable_vars)
             grads_and_vars: list[tuple[TensorLike, TensorLike]] = []
-            for v in trainable_vars:
-                key_str = str(v.id if isinstance(v, IdCarrierProtocol) else id(v))
-                raw_g = grads_dict.get(key_str)
-                grad_t: TensorLike = (
-                    as_eager_tensor(raw_g) if raw_g is not None else as_eager_tensor(0.0)
-                )
-                grads_and_vars.append((grad_t, v))
+            if ad_grads is not None:
+                for g_t, v in zip(ad_grads, trainable_vars):
+                    grads_and_vars.append((g_t, v))
+            else:
+                for v in trainable_vars:
+                    key_str = str(v.id if isinstance(v, IdCarrierProtocol) else id(v))
+                    raw_g = grads_dict.get(key_str)
+                    grad_t: TensorLike = (
+                        as_eager_tensor(raw_g) if raw_g is not None else as_eager_tensor(0.0)
+                    )
+                    grads_and_vars.append((grad_t, v))
             self.optimizer.apply_gradients(grads_and_vars)
 
         try:
@@ -803,8 +904,8 @@ class Model(Layer):
         """Reset the state of all compiled metrics."""
         if self._compiled_metrics:
             for m in self._compiled_metrics:
-                assert isinstance(m, MetricProtocol)
-                m.reset_state()
+                if isinstance(m, MetricProtocol):
+                    m.reset_state()
 
     def set_state_tree(self, state_tree: Mapping[str, Sequence[TensorLike]]) -> None:
         """Restore model variable values from ``state_tree``.
@@ -814,8 +915,10 @@ class Model(Layer):
         """
         if "variables" in state_tree:
             for v_self, v_tree in zip(self.variables, state_tree["variables"]):
-                assert isinstance(v_self, SupportsAssign)
-                v_self.assign(v_tree)
+                if isinstance(v_self, SupportsAssign):
+                    v_self.assign(v_tree)
+                elif isinstance(v_self, Tensor):
+                    v_self[...] = as_eager_tensor(v_tree).data
 
     def stateless_compute_loss(
         self,
@@ -1076,8 +1179,8 @@ class Model(Layer):
 
             for m in metrics_seq:
                 candidate = get_metric(m) if isinstance(m, str) else m
-                assert isinstance(candidate, (MetricProtocol, _BinaryLossFnProtocol))
-                resolved_metrics.append(candidate)
+                if isinstance(candidate, (MetricProtocol, _BinaryLossFnProtocol)):
+                    resolved_metrics.append(candidate)
         self.compiled_metrics = resolved_metrics
 
     def _is_iterator(self, data: TensorLike | Iterable[BatchItem]) -> bool:
@@ -1191,8 +1294,8 @@ class Model(Layer):
             callbacks.on_epoch_begin(epoch)
             if self._compiled_metrics:
                 for m in self._compiled_metrics:
-                    assert isinstance(m, MetricProtocol)
-                    m.reset_state()
+                    if isinstance(m, MetricProtocol):
+                        m.reset_state()
 
             epoch_loss_sum = 0.0
             batches_seen = 0
@@ -1349,8 +1452,7 @@ class Model(Layer):
                         for item in x:
                             flatten(item)
                     else:
-                        assert isinstance(x, (int, float, SupportsFloat))
-                        flat.append(float(x))
+                        flat.append(float(x) if isinstance(x, (int, float, SupportsFloat)) else 0.0)
 
                 flatten(data)
                 b = array.array("f", flat).tobytes()
@@ -1445,8 +1547,8 @@ class Model(Layer):
 
         if self._compiled_metrics:
             for m in self._compiled_metrics:
-                assert isinstance(m, MetricProtocol)
-                m.reset_state()
+                if isinstance(m, MetricProtocol):
+                    m.reset_state()
 
         from zero_keras.callbacks import callbacks as cb_module
 
@@ -1691,11 +1793,13 @@ class Model(Layer):
         if not self.weights:
             return
 
-        assert isinstance(weights, Mapping)
-        for i, w in enumerate(self.weights):
-            k = "weight_" + str(i)
-            if k in weights and isinstance(w, SupportsAssign):
-                w.assign(as_eager_tensor(weights[k]))
+        if isinstance(weights, Mapping):
+            for i, w in enumerate(self.weights):
+                k = "weight_" + str(i)
+                if k in weights and isinstance(w, SupportsAssign):
+                    w.assign(as_eager_tensor(weights[k]))
+                elif k in weights and isinstance(w, Tensor):
+                    w[...] = as_eager_tensor(weights[k]).data
 
 
 class Functional(Model):
@@ -1724,16 +1828,21 @@ class Functional(Model):
         layers: list[LayerEntry] = []
         for depth in sorted(self._nodes_by_depth.keys(), reverse=True):
             for node in self._nodes_by_depth[depth]:
-                if node.layer not in layers and node.layer is not self:
+                if (
+                    not isinstance(node.layer, _SymbolicOpLayer)
+                    and node.layer not in layers
+                    and node.layer is not self
+                ):
                     layers.append(node.layer)
         self.layers = layers
+        self.built = True
 
     def _map_graph_network(
         self,
         inputs: NestedTensorLike,
         outputs: NestedTensorLike,
     ) -> dict[int, list[Node]]:
-        """Map the DAG of symbolic ``Node`` instances between ``inputs`` and ``outputs``.
+        """Map the DAG of symbolic ``Node`` instances in exact topological execution order.
 
         Args:
             inputs: Symbolic input tensor(s).
@@ -1743,44 +1852,39 @@ class Functional(Model):
             dict[int, list[Node]]: Mapping from topological depth to graph nodes.
         """
         _ = inputs
-        nodes_by_depth: dict[int, list[Node]] = {}
         visited_node_ids: set[int] = set()
-        queue: list[tuple[NestedTensorLike | ConfigValue, int]] = []
+        topo_nodes: list[Node] = []
 
-        if isinstance(outputs, (list, tuple)):
-            for x in outputs:
-                queue.append((x, 0))
-        elif isinstance(outputs, Mapping):
-            for x in outputs.values():
-                queue.append((x, 0))
-        else:
-            queue.append((outputs, 0))
+        def _visit(entry: NestedTensorLike | ConfigValue) -> None:
+            """Visit upstream producer nodes in post-order DFS before appending ``node``.
 
-        while queue:
-            tensor, current_depth = queue.pop(0)
-            if not isinstance(tensor, KerasTensor):
-                continue
-            node = tensor._keras_history
+            Args:
+                entry: Candidate symbolic tensor or nested container of tensors.
+            """
+            if isinstance(entry, (list, tuple)):
+                for item in entry:
+                    _visit(item)
+                return
+            if isinstance(entry, Mapping):
+                for item in entry.values():
+                    _visit(item)
+                return
+            if not isinstance(entry, KerasTensor):
+                return
+            node = entry._keras_history
             if node is None:
-                continue
+                return
             node_id = id(node)
             if node_id in visited_node_ids:
-                continue
+                return
             visited_node_ids.add(node_id)
+            _visit(node.inputs)
+            _visit(node.extra_pos_args)
+            topo_nodes.append(node)
 
-            nodes_by_depth.setdefault(current_depth, []).append(node)
-
-            node_inputs = node.inputs
-            if isinstance(node_inputs, (list, tuple)):
-                for ni in node_inputs:
-                    queue.append((ni, current_depth + 1))
-            elif isinstance(node_inputs, Mapping):
-                for ni in node_inputs.values():
-                    queue.append((ni, current_depth + 1))
-            else:
-                queue.append((node_inputs, current_depth + 1))
-
-        return nodes_by_depth
+        _visit(outputs)
+        total = len(topo_nodes)
+        return {total - 1 - idx: [node] for idx, node in enumerate(topo_nodes)}
 
     def get_config(self) -> ConfigDict:
         """Return the serializable configuration dictionary for ``Functional``.
@@ -1983,9 +2087,16 @@ class Functional(Model):
                 else:
                     node_in = _get_input(node.inputs)
 
+                extra_in: tuple[TensorLike, ...] = tuple(_get_input(x) for x in node.extra_pos_args)
+                merged_kwargs: dict[str, ConfigValue | TensorLike] = {}
+                if isinstance(node.call_kwargs, Mapping):
+                    for k_kw, v_kw in node.call_kwargs.items():
+                        merged_kwargs[str(k_kw)] = v_kw
+                merged_kwargs.update(kwargs)
+
                 n_layer = node.layer
                 out: TensorLike = (
-                    n_layer(node_in, *args, **kwargs)
+                    n_layer(node_in, *extra_in, *args, **merged_kwargs)
                     if isinstance(n_layer, Layer)
                     else (
                         n_layer(_to_tensor_like(node_in))
@@ -2154,9 +2265,15 @@ class Sequential(Model):
                         inst.add(l_cls(**(sub_cfg if isinstance(sub_cfg, dict) else {})))
         return inst
 
+    def _materialize_symbolic_weights(self) -> None:
+        """Materialize eager weights across all child layers in ``self._layers``."""
+        for layer in self._layers:
+            if isinstance(layer, Layer):
+                layer._materialize_symbolic_weights()
+
     @property
     def weights(self) -> list[WeightEntry]:
-        """Return list of all weight variables across child layers.
+        """Return deduplicated list of all weight variables across child layers.
 
         Returns:
             list[WeightEntry]: All model weights.
@@ -2164,31 +2281,35 @@ class Sequential(Model):
         w: list[WeightEntry] = []
         for layer in self.layers:
             w.extend(layer.weights if isinstance(layer, Layer) else ())
-        return w
+        return _dedup_weights(w)
 
     @property
     def trainable_weights(self) -> list[WeightEntry]:
-        """Return list of all trainable weight variables across child layers.
+        """Return deduplicated list of all trainable weight variables across child layers.
 
         Returns:
             list[WeightEntry]: Trainable model weights.
         """
+        if not self.trainable:
+            return []
         w: list[WeightEntry] = []
         for layer in self.layers:
             w.extend(layer.trainable_weights if isinstance(layer, Layer) else ())
-        return w
+        return _dedup_weights(w)
 
     @property
     def non_trainable_weights(self) -> list[WeightEntry]:
-        """Return list of all non-trainable weight variables across child layers.
+        """Return deduplicated list of all non-trainable weight variables across child layers.
 
         Returns:
             list[WeightEntry]: Non-trainable model weights.
         """
+        if not self.trainable:
+            return self.weights
         w: list[WeightEntry] = []
         for layer in self.layers:
             w.extend(layer.non_trainable_weights if isinstance(layer, Layer) else ())
-        return w
+        return _dedup_weights(w)
 
     def get_weights(self) -> list[OpValue]:
         """Return the values of all layer weights as a flat list.
@@ -2251,8 +2372,11 @@ class Sequential(Model):
         Returns:
             TensorLike: Final output tensor.
         """
-        _ = training, mask, args
+        _ = mask, args
         out: NestedTensorLike = inputs
+        layer_kwargs: dict[str, ConfigValue | TensorLike] = dict(kwargs)
+        if training is not None:
+            layer_kwargs["training"] = training
         cfg_kwargs: ConfigDict = {
             str(k): v
             for k, v in kwargs.items()
@@ -2260,7 +2384,7 @@ class Sequential(Model):
         }
         for layer in self.layers:
             out = (
-                layer(out, **kwargs)
+                layer(out, **layer_kwargs)
                 if isinstance(layer, Layer)
                 else (layer(_to_tensor_like(out), **cfg_kwargs) if callable(layer) else out)
             )

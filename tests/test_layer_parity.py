@@ -134,9 +134,10 @@ def test_layer_Dropout() -> None:
     x = np.ones((10, 10), dtype=np.float32)
     zx = as_eager_tensor(x)
     zero_layer = layers.Dropout(rate=0.5)
-    zero_out = as_eager_tensor(zero_layer(zx))
-    zero_layer(zx, training=True)
-    zero_np = np.asarray(zero_out.numpy())
+    infer_out = as_eager_tensor(zero_layer(zx))
+    np.testing.assert_allclose(np.asarray(infer_out.numpy()), x)
+    train_out = as_eager_tensor(zero_layer(zx, training=True))
+    zero_np = np.asarray(train_out.numpy())
     assert zero_np.shape == x.shape
     assert 0.2 < float(np.mean(zero_np == 0.0)) < 0.8
 

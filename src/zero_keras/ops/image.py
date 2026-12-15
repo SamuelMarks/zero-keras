@@ -495,7 +495,7 @@ class _ImageOps:
         else:
             th, tw = 1, 1
 
-        if isinstance(images, KerasTensor):
+        if isinstance(images, KerasTensor) and images.is_keras_symbolic:
             s_kt = parse_shape(images.shape)
             new_s: ShapeTuple
             if len(s_kt) == 4:
@@ -508,7 +508,26 @@ class _ImageOps:
                 new_s = (s_kt[0], th, tw) if df == "channels_first" else (th, tw, s_kt[2])
             else:
                 new_s = (th, tw)
-            return KerasTensor(new_s, dtype=images.dtype)
+            sym_res = KerasTensor(new_s, dtype=images.dtype)
+            from zero_keras.ops.core import _attach_symbolic_unary_history
+
+            _attach_symbolic_unary_history(
+                "resize",
+                images,
+                sym_res,
+                lambda rt: resize(
+                    rt,
+                    size=(th, tw),
+                    interpolation=interpolation,
+                    antialias=antialias,
+                    crop_to_aspect_ratio=crop_to_aspect_ratio,
+                    pad_to_aspect_ratio=pad_to_aspect_ratio,
+                    fill_mode=fill_mode,
+                    fill_value=fill_value,
+                    data_format=df,
+                ),
+            )
+            return sym_res
 
         t = as_eager_tensor(images)
         s_e = parse_shape(t.shape)

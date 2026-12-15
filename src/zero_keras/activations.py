@@ -73,23 +73,23 @@ def _to_tensor(x: TensorLike | SupportsUnderlyingTensor | None) -> EvaluatedTens
 
 
 def _wrap(x: TensorLike) -> EvaluatedTensor:
-    """Wrap symbolic graph node outputs into a ``KerasTensor`` when tracing.
+    """Wrap legacy symbolic node carriers into ``KerasTensor`` while preserving compiler ``Tensor``s.
 
     Args:
         x: Output tensor from an operation.
 
     Returns:
-        EvaluatedTensor: Wrapped ``KerasTensor`` or eager ``Tensor``.
+        EvaluatedTensor: Preserved compiler ``Tensor`` (eager or traced ``ProxyTensor``) or ``KerasTensor``.
     """
     from zero_keras.ops.core import as_eager_tensor
     from zero_keras.tensors import KerasTensor
 
+    if isinstance(x, (Tensor, KerasTensor)):
+        return x
     if isinstance(x, _HasSymbolicDataProtocol):
         d_cand: TensorLike | _HasNodeIdProtocol = x.data
         if isinstance(d_cand, _HasNodeIdProtocol):
             return KerasTensor(x.shape, x.dtype, data=x)
-    if isinstance(x, (Tensor, KerasTensor)):
-        return x
     return as_eager_tensor(x)
 
 

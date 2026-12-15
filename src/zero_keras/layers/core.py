@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import math
+
+from ml_switcheroo_compiler.core.tensor import Tensor
+
 from zero_keras import ops
 from zero_keras.activations import ActivationCallable, _to_tensor, _wrap, linear
 from zero_keras.activations import get as get_activation
@@ -604,14 +608,21 @@ class Dropout(Layer):
         """
         _ = args, kwargs
         inputs_t = _as_eval_tensor(inputs)
-        if training or training is None:
+        if training is not None and bool(training) and self.rate > 0.0:
+            if isinstance(inputs_t, KerasTensor) and inputs_t.is_keras_symbolic:
+                return _wrap(inputs_t)
+            if self.rate >= 1.0:
+                return _wrap(ops.zeros_like(inputs_t))
             from ml_switcheroo_compiler import random
 
-            key = "42"
-            if isinstance(inputs_t, KerasTensor):
-                return _wrap(inputs_t)
+            key = str(self.seed if self.seed is not None else 42)
+            mask_shape = (
+                parse_int_shape(self.noise_shape)
+                if self.noise_shape is not None
+                else parse_int_shape(inputs_t.shape)
+            )
             mask_t = ops.cast(
-                random.bernoulli(key, 1.0 - self.rate, parse_int_shape(inputs_t.shape)),
+                random.bernoulli(key, 1.0 - self.rate, mask_shape),
                 dtype=inputs_t.dtype,
             ) / (1.0 - self.rate)
             return _wrap(ops.multiply(inputs_t, mask_t))
@@ -674,6 +685,20 @@ class Flatten(Layer):
         """
         _ = args, kwargs
         inputs_t = _as_eval_tensor(inputs)
+        from ml_switcheroo_compiler.tracing.state import global_tracing_state
+        from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
+
+        if (
+            global_tracing_state.is_tracing
+            and isinstance(inputs_t, Tensor)
+            and isinstance(inputs_t.data, ProxyTensor)
+            and len(inputs_t.shape) > 1
+        ):
+            raw_b = inputs_t.shape[0]
+            traced_b: int | str = raw_b if isinstance(raw_b, (int, str)) and raw_b != -1 else "B"
+            flat_d = math.prod(d for d in inputs_t.shape[1:] if isinstance(d, int) and d > 0)
+            return ops.reshape(inputs_t, (traced_b, flat_d))
+
         shape = parse_shape(inputs_t.shape)
         if len(shape) <= 1:
             return _wrap(inputs_t)

@@ -319,6 +319,7 @@ class _BaseConv(Layer):
             lhs_dilation=None,
             rhs_dilation=self.dilation_rate,
             dimension_numbers=dim_nums,
+            feature_group_count=self.groups,
         )
         out = _run_fixed_conv(conv_fn, x, _to_tensor(self.kernel), config_obj)
 

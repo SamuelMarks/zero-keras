@@ -202,8 +202,9 @@ class StochasticDepth(Layer):
             TensorLike: Output tensor with drop-path applied when ``training=True``.
         """
         _ = args, kwargs
-        assert not isinstance(inputs, Mapping) and inputs is not None
-        x: TensorLike = inputs
+        from zero_keras.activations import _to_tensor
+
+        x: TensorLike = _to_tensor(None if isinstance(inputs, Mapping) else inputs)
         if training:
             keep_prob = 1.0 - self.drop_path_rate
             x_shape = parse_int_shape(ops.shape(x))
@@ -291,8 +292,10 @@ class LayerScale(Layer):
             TensorLike: Scaled feature tensor.
         """
         _ = args, kwargs
-        assert not isinstance(inputs, Mapping) and inputs is not None
-        return ops.multiply(inputs, self.gamma)
+        from zero_keras.activations import _to_tensor
+
+        x_in = _to_tensor(None if isinstance(inputs, Mapping) else inputs)
+        return ops.multiply(x_in, self.gamma)
 
     def get_config(self) -> ConfigDict:
         """Return the serializable configuration of the LayerScale layer.

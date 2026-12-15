@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Sequence
+import math
 
+from ml_switcheroo_compiler.core.tensor import Tensor
 import ml_switcheroo_compiler.ops as msc_ops
 from ml_switcheroo_compiler.ops.binary.math import (
     Diff as _msc_math_Diff,
@@ -61,7 +63,7 @@ from zero_keras.types import (
     ConfigValue,
     TensorLike,
 )
-from zero_keras.ops.core import _dispatch_op, _dispatch_tensor_op, convert_to_tensor, shape
+from zero_keras.ops.core import _dispatch_op, _dispatch_tensor_op, shape
 from zero_keras.ops.linalg import slogdet as slogdet
 from zero_keras.ops.math import (
     abs as abs,
@@ -803,6 +805,12 @@ def clip(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+    if global_tracing_state.is_tracing and x_min is not None and x_max is not None:
+        from zero_keras.ops.math import maximum as _math_max, minimum as _math_min
+
+        return _math_min(_math_max(x, x_min), x_max)
     return _dispatch_tensor_op(
         "clip",
         msc_ops.clip,
@@ -873,12 +881,10 @@ def copy(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTe
     Returns:
         EvaluatedTensor: Copy of ``x``.
     """
-    from zero_keras.core_layers import KerasTensor
+    from zero_keras.ops.core import cast, dtype as _ops_dtype
 
     _ = args, kwargs
-    if isinstance(x, KerasTensor):
-        return KerasTensor(x.shape, dtype=x.dtype)
-    return convert_to_tensor(x)
+    return cast(x, _ops_dtype(x))
 
 
 def corrcoef(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
@@ -1171,6 +1177,132 @@ def dstack(
     return _dispatch_tensor_op("dstack", msc_ops.dstack, (xs, *args), kwargs)
 
 
+def _expand_einsum_term_tokens(term: str, rank: int) -> tuple[list[str], int] | None:
+    """Expand an einsum operand subscript term (with optional ``...``) into per-axis label tokens.
+
+    Args:
+        term: Single operand subscript string (e.g. ``'...X'`` or ``'bthd'``).
+        rank: Actual tensor rank of the operand.
+
+    Returns:
+        tuple[list[str], int] | None: ``(axis_tokens, ellipsis_rank)`` or ``None`` if incompatible.
+    """
+    if "..." in term:
+        pre, post = term.split("...", 1)
+        ell_len = rank - len(pre) - len(post)
+        return (
+            ([*list(pre), *[f"_e{idx}" for idx in builtins.range(ell_len)], *list(post)], ell_len)
+            if ell_len >= 0
+            else None
+        )
+    return (list(term), 0) if len(term) == rank else None
+
+
+def _trace_binary_einsum(
+    equation: str,
+    lhs: Tensor,
+    rhs: Tensor,
+) -> EvaluatedTensor | None:
+    """Lower a 2-operand explicit ``einsum`` into ONNX ``Transpose`` + ``Reshape`` + ``MatMul`` during tracing.
+
+    Args:
+        equation: Explicit ``lhs_a,lhs_b->rhs`` Einstein summation equation.
+        lhs: First traced compiler ``Tensor``.
+        rhs: Second traced compiler ``Tensor``.
+
+    Returns:
+        EvaluatedTensor | None: Traced result tensor, or ``None`` to fall back to ``msc_ops.einsum``.
+    """
+    clean_eq = equation.replace(" ", "")
+    if "->" not in clean_eq:
+        return None
+    lhs_spec, rhs_spec = clean_eq.split("->", 1)
+    terms = lhs_spec.split(",")
+    exp_a = _expand_einsum_term_tokens(terms[0], len(lhs.shape)) if len(terms) == 2 else None
+    exp_b = _expand_einsum_term_tokens(terms[1], len(rhs.shape)) if len(terms) == 2 else None
+    if exp_a is None or exp_b is None:
+        return None
+    tokens_a, ell_a = exp_a
+    tokens_b, ell_b = exp_b
+    if len(set(tokens_a)) != len(tokens_a) or len(set(tokens_b)) != len(tokens_b):
+        return None
+
+    ell_out = builtins.max(ell_a, ell_b)
+    if "..." in rhs_spec:
+        pre_r, post_r = rhs_spec.split("...", 1)
+        tokens_out = [*list(pre_r), *[f"_e{idx}" for idx in builtins.range(ell_out)], *list(post_r)]
+    else:
+        tokens_out = list(rhs_spec)
+
+    set_a, set_b, set_out = set(tokens_a), set(tokens_b), set(tokens_out)
+    batch_labels = [t for t in tokens_out if t in set_a and t in set_b]
+    free_a = [t for t in tokens_a if t in set_out and t not in set_b]
+    free_b = [t for t in tokens_b if t in set_out and t not in set_a]
+    contract = [t for t in tokens_a if t in set_b and t not in set_out]
+    valid_partition = (
+        bool(contract)
+        and (set(batch_labels) | set(free_a) | set(contract)) == set_a
+        and (set(batch_labels) | set(contract) | set(free_b)) == set_b
+        and (set(batch_labels) | set(free_a) | set(free_b)) == set_out
+    )
+    if not valid_partition:
+        return None
+
+    order_a = [*batch_labels, *free_a, *contract]
+    perm_a = [tokens_a.index(t) for t in order_a]
+    a_cur: EvaluatedTensor = (
+        transpose(lhs, perm_a) if perm_a != list(builtins.range(len(tokens_a))) else lhs
+    )
+
+    order_b = [*batch_labels, *contract, *free_b]
+    perm_b = [tokens_b.index(t) for t in order_b]
+    b_cur: EvaluatedTensor = (
+        transpose(rhs, perm_b) if perm_b != list(builtins.range(len(tokens_b))) else rhs
+    )
+
+    dim_a: dict[str, int | str] = {
+        tok: (d if isinstance(d, (int, str)) and not isinstance(d, bool) else str(d))
+        for tok, d in zip(tokens_a, lhs.shape)
+    }
+    dim_b: dict[str, int | str] = {
+        tok: (d if isinstance(d, (int, str)) and not isinstance(d, bool) else str(d))
+        for tok, d in zip(tokens_b, rhs.shape)
+    }
+    b_dims = [dim_a[t] for t in batch_labels]
+    fa_dims = [dim_a[t] for t in free_a]
+    c_dims = [dim_a[t] for t in contract]
+    fb_dims = [dim_b[t] for t in free_b]
+
+    cur_labels = [*batch_labels, *free_a, *free_b]
+    if not batch_labels and builtins.all(isinstance(d, int) for d in (*c_dims, *fb_dims)):
+        c_prod = math.prod(int(d) for d in c_dims if isinstance(d, int))
+        fb_prod = math.prod(int(d) for d in fb_dims if isinstance(d, int))
+        a_mat = reshape(a_cur, (*fa_dims, c_prod)) if len(c_dims) != 1 else a_cur
+        b_mat = (
+            reshape(b_cur, (c_prod, fb_prod)) if len(c_dims) != 1 or len(fb_dims) != 1 else b_cur
+        )
+        mm = matmul(a_mat, b_mat)
+        if len(fb_dims) != 1:
+            mm = reshape(mm, (*fa_dims, *fb_dims))
+    elif len(fa_dims) == 1 and len(c_dims) == 1 and len(fb_dims) == 1:
+        mm = matmul(a_cur, b_cur)
+    else:
+        if not builtins.all(isinstance(d, int) for d in (*fa_dims, *c_dims, *fb_dims)):
+            return None
+        fa_p = math.prod(int(d) for d in fa_dims if isinstance(d, int))
+        c_p = math.prod(int(d) for d in c_dims if isinstance(d, int))
+        fb_p = math.prod(int(d) for d in fb_dims if isinstance(d, int))
+        mm = reshape(
+            matmul(reshape(a_cur, (*b_dims, fa_p, c_p)), reshape(b_cur, (*b_dims, c_p, fb_p))),
+            (*b_dims, *fa_dims, *fb_dims),
+        )
+
+    if cur_labels != tokens_out:
+        out_perm = [cur_labels.index(t) for t in tokens_out]
+        mm = transpose(mm, out_perm)
+    return mm
+
+
 def einsum(
     subscripts: TensorLike,
     *operands: TensorLike,
@@ -1186,6 +1318,21 @@ def einsum(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+    from zero_keras.ops.core import _contains_keras_tensor, _unwrap_concrete_arg
+
+    if (
+        global_tracing_state.is_tracing
+        and isinstance(subscripts, str)
+        and len(operands) == 2
+        and not _contains_keras_tensor(operands)
+    ):
+        op0 = _unwrap_concrete_arg(operands[0])
+        op1 = _unwrap_concrete_arg(operands[1])
+        if isinstance(op0, Tensor) and isinstance(op1, Tensor):
+            lowered = _trace_binary_einsum(subscripts, op0, op1)
+            if lowered is not None:
+                return lowered
     return _dispatch_tensor_op("einsum", msc_ops.einsum, (subscripts, *operands), kwargs)
 
 
@@ -1418,6 +1565,15 @@ def full_like(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+    if global_tracing_state.is_tracing:
+        from zero_keras.ops.core import cast
+        from zero_keras.ops.math import add as _math_add, multiply as _math_mul
+
+        val_fill: TensorLike = 0.0 if fill_value is None else fill_value
+        filled = _math_add(_math_mul(x, 0.0), val_fill)
+        return cast(filled, dtype) if dtype is not None else filled
     return _dispatch_tensor_op(
         "full_like",
         msc_ops.full_like,
@@ -2757,6 +2913,10 @@ def ones_like(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+    if global_tracing_state.is_tracing:
+        return full_like(x, 1.0, dtype=dtype)
     return _dispatch_tensor_op(
         "ones_like", msc_ops.ones_like, (x, *args), kwargs, (("dtype", dtype, None, False),)
     )
@@ -2979,6 +3139,57 @@ def repeat(
     return _dispatch_tensor_op("repeat", _repeat_fn, pos, kw)
 
 
+def _trace_symbolic_reshape(
+    x_t: Tensor,
+    raw_target: Sequence[TensorLike],
+) -> Tensor:
+    """Emit a canonical ``ai.onnx::Reshape`` node preserving symbolic ``str`` dimensions.
+
+    Args:
+        x_t: Traced ``ProxyTensor``-backed compiler ``Tensor``.
+        raw_target: Sequence of target dimensions (``int`` or symbolic ``str``).
+
+    Returns:
+        Tensor: Reshaped ``ProxyTensor``-backed compiler ``Tensor``.
+    """
+    from ml_switcheroo_compiler.core.tensor import TensorConfig
+    from ml_switcheroo_compiler.tracing.builder import TracingNodeBuilder
+    from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
+
+    sym_in = [d for d in x_t.shape if isinstance(d, str)]
+    in_prod = math.prod(d for d in x_t.shape if isinstance(d, int) and d > 0)
+    out_prod = math.prod(d for d in raw_target if isinstance(d, int) and d > 0)
+    out_dims: list[int | str] = []
+    shape_const: list[int] = []
+    for idx_d, d_raw in enumerate(raw_target):
+        if isinstance(d_raw, str):
+            out_dims.append(d_raw)
+            shape_const.append(-1)
+        else:
+            d_int = int(d_raw) if isinstance(d_raw, int) and not isinstance(d_raw, bool) else -1
+            resolved_d: int | str = (
+                (
+                    sym_in[0]
+                    if len(sym_in) == 1 and in_prod == out_prod
+                    else (
+                        in_prod // out_prod if not sym_in and out_prod > 0 else f"reshape_{idx_d}"
+                    )
+                )
+                if d_int == -1
+                else d_int
+            )
+            out_dims.append(resolved_d)
+            shape_const.append(-1 if d_int == -1 else d_int)
+    out_tuple = builtins.tuple(out_dims)
+    x_id, _ = TracingNodeBuilder.extract_from_tensor(x_t)
+    sh_id = TracingNodeBuilder.create_constant_node(shape_const, (len(shape_const),))
+    nid = TracingNodeBuilder.create_tracing_logical_node("Reshape", [x_id, sh_id], {}, out_tuple)
+    return Tensor(
+        ProxyTensor(nid, out_tuple, x_t.dtype.value),
+        TensorConfig(out_tuple, x_t.dtype, x_t.device),
+    )
+
+
 def reshape(
     x: TensorLike,
     newshape: TensorLike | None = None,
@@ -2996,6 +3207,16 @@ def reshape(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+    from zero_keras.ops.core import _contains_keras_tensor, _unwrap_concrete_arg
+
+    if global_tracing_state.is_tracing and not _contains_keras_tensor(x):
+        x_u = _unwrap_concrete_arg(x)
+        if isinstance(x_u, Tensor) and isinstance(newshape, (list, builtins.tuple)):
+            if builtins.any(isinstance(d, str) for d in x_u.shape) or builtins.any(
+                isinstance(d, str) for d in newshape
+            ):
+                return _trace_symbolic_reshape(x_u, newshape)
     return _dispatch_tensor_op(
         "reshape", _msc_transform_reshape, (x, *args), kwargs, (("newshape", newshape, None, True),)
     )
@@ -3441,6 +3662,34 @@ def transpose(
     Returns:
         EvaluatedTensor: Transposed tensor.
     """
+    from ml_switcheroo_compiler.core.tensor import TensorConfig
+    from ml_switcheroo_compiler.tracing.builder import TracingNodeBuilder
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+    from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
+    from zero_keras.ops.core import _contains_keras_tensor, _unwrap_concrete_arg
+
+    if global_tracing_state.is_tracing and not _contains_keras_tensor(x):
+        x_u = _unwrap_concrete_arg(x)
+        if isinstance(x_u, Tensor) and isinstance(x_u.data, ProxyTensor):
+            rank = len(x_u.shape)
+            perm = (
+                [int(a) + rank if int(a) < 0 else int(a) for a in axes if isinstance(a, int)]
+                if isinstance(axes, (list, builtins.tuple))
+                else list(builtins.range(rank - 1, -1, -1))
+            )
+            out_dims = builtins.tuple(
+                x_u.shape[p] if isinstance(x_u.shape[p], (int, str)) else str(x_u.shape[p])
+                for p in perm
+            )
+            x_id, _ = TracingNodeBuilder.extract_from_tensor(x_u)
+            nid = TracingNodeBuilder.create_tracing_logical_node(
+                "Transpose", [x_id], {"perm": perm}, out_dims
+            )
+            return Tensor(
+                ProxyTensor(nid, out_dims, x_u.dtype.value),
+                TensorConfig(out_dims, x_u.dtype, x_u.device),
+            )
+
     kw: dict[str, ConfigValue] = dict(kwargs)
     if axes is not None:
         if isinstance(axes, (list, builtins.tuple)):
@@ -3765,6 +4014,14 @@ def zeros_like(
     Returns:
         EvaluatedTensor: Operation result.
     """
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+    if global_tracing_state.is_tracing:
+        from zero_keras.ops.core import cast
+        from zero_keras.ops.math import multiply as _math_mul
+
+        zeroed = _math_mul(x, 0.0)
+        return cast(zeroed, dtype) if dtype is not None else zeroed
     return _dispatch_tensor_op(
         "zeros_like", msc_ops.zeros_like, (x, *args), kwargs, (("dtype", dtype, None, False),)
     )

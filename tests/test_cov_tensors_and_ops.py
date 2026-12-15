@@ -227,7 +227,8 @@ def test_keras_tensor_operators_backed_and_unbacked() -> None:
 
     rpow_b = 2.0**kt_pos_b
     rpow_u = 2.0**kt_u
-    assert isinstance(rpow_b, KerasTensor) and rpow_b.shape == (2,)
+    assert_allclose_zero(rpow_b, [4.0, 8.0])
+    assert ops.shape(rpow_b) == (2,)
     assert isinstance(rpow_u, KerasTensor) and rpow_u.shape == (100,)
 
     mat_b = KerasTensor(

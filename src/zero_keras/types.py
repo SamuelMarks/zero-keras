@@ -669,7 +669,7 @@ ActivationSpec = Union[str, ActivationProtocol, Callable[[TensorLike], TensorLik
 class InitializerProtocol(Protocol):
     """Structural protocol for Keras weight initializers."""
 
-    def __call__(self, shape: ShapeLike, dtype: DTypeLike = None) -> Tensor:
+    def __call__(self, shape: ShapeLike, dtype: DTypeLike = None) -> TensorLike:
         """Generate an initialized weight tensor for the given shape and dtype.
 
         Args:
@@ -677,7 +677,7 @@ class InitializerProtocol(Protocol):
             dtype: Optional target data type.
 
         Returns:
-            Tensor: Initialized weight tensor.
+            TensorLike: Initialized weight tensor.
         """
 
     def get_config(self) -> ConfigDict:
@@ -691,7 +691,7 @@ class InitializerProtocol(Protocol):
 InitializerSpec = Union[
     str,
     InitializerProtocol,
-    Callable[[ShapeLike, DTypeLike], Tensor],
+    Callable[[ShapeLike, DTypeLike], TensorLike],
     None,
 ]
 

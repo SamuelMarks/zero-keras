@@ -6,6 +6,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TypedDict, TypeVar, Union
 
 from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.tracing.state import global_tracing_state
 
 from zero_keras import ops
 from zero_keras.activations import _to_tensor
@@ -61,7 +63,7 @@ def _var_dtype(var: TensorLike) -> DType:
 
 
 def _assign_if_mutable(var: TensorLike, value: TensorLike) -> None:
-    """Assign ``value`` to ``var`` in-place when ``var`` implements ``SupportsAssign``.
+    """Assign ``value`` to ``var`` in-place when ``var`` is a mutable variable or eager ``Tensor``.
 
     Args:
         var: Target variable or tensor.
@@ -69,6 +71,8 @@ def _assign_if_mutable(var: TensorLike, value: TensorLike) -> None:
     """
     if isinstance(var, SupportsAssign):
         var.assign(value)
+    elif isinstance(var, Tensor) and not global_tracing_state.is_tracing:
+        var[...] = as_eager_tensor(value).data
 
 
 def _opt_float(val: _OptKwarg) -> float | None:

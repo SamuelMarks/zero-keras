@@ -141,6 +141,8 @@ class Layer:
     _metrics: list[TensorLike | ConfigValue | dict[str, TensorLike | ConfigValue]]
     _losses: list[TensorLike]
     _weights: list[WeightEntry]
+    _trainable_weights: list[WeightEntry]
+    _non_trainable_weights: list[WeightEntry]
     _inbound_nodes: list[Node]
     _outbound_nodes: list[Node]
     _compute_dtype: str | None
@@ -610,6 +612,8 @@ class Layer:
         self._metrics = []
         self._losses = []
         self._weights = []
+        self._trainable_weights = []
+        self._non_trainable_weights = []
         self._inbound_nodes = []
         self._outbound_nodes = []
         self._compute_dtype = None
@@ -642,13 +646,72 @@ class Layer:
         """
         super().__setattr__(name, value)
         if name != "_tracked_attrs" and not name.startswith("_"):
-            if isinstance(
+            if not isinstance(value, (str, bytes)) and isinstance(
                 value,
-                (Layer, KerasTensor, Variable, Tensor, LossesCarrierProtocol, list, tuple, dict),
+                (
+                    Layer,
+                    KerasTensor,
+                    Variable,
+                    Tensor,
+                    LossesCarrierProtocol,
+                    Sequence,
+                    Mapping,
+                ),
             ):
                 self._tracked_attrs[name] = value
             elif value is None and name in self._tracked_attrs:
                 self._tracked_attrs[name] = None
+
+    def _rebind_tracked_attr(self, name: str, value: _TrackedEntry) -> None:
+        """Rebind tracked attribute ``name`` to ``value`` without invoking ``setattr`` reflection.
+
+        Args:
+            name: Public attribute name on this layer.
+            value: Replacement tracked tensor, variable, sublayer, or container.
+        """
+        super().__setattr__(name, value)
+        self._tracked_attrs[name] = value
+
+    def _extra_sublayers(self) -> Sequence[Layer]:
+        """Return container-specific child layers not stored in ``_tracked_attrs``.
+
+        Returns:
+            Sequence[Layer]: Additional child layers (overridden by ``Model``/``Sequential``).
+        """
+        return ()
+
+    def _iter_sublayers(self) -> list[Layer]:
+        """Return deduplicated direct child ``Layer`` instances across attributes and mappings.
+
+        Returns:
+            list[Layer]: Ordered list of unique child ``Layer`` instances.
+        """
+        found: list[Layer] = []
+        seen: set[int] = set()
+
+        def _collect(entry: _TrackedEntry | Layer | TensorLike | ConfigValue) -> None:
+            """Recursively collect ``Layer`` objects from ``entry``.
+
+            Args:
+                entry: Tracked attribute value or nested container element.
+            """
+            if isinstance(entry, Layer):
+                lid = id(entry)
+                if lid not in seen and entry is not self:
+                    seen.add(lid)
+                    found.append(entry)
+            elif isinstance(entry, Mapping):
+                for item in entry.values():
+                    _collect(item)
+            elif isinstance(entry, (list, tuple)):
+                for item in entry:
+                    _collect(item)
+
+        for val in self._tracked_attrs.values():
+            _collect(val)
+        for extra in self._extra_sublayers():
+            _collect(extra)
+        return found
 
     @property
     def name(self) -> str:
@@ -773,7 +836,8 @@ class Layer:
         Returns:
             EvaluatedTensor: Created and registered weight tensor.
         """
-        _ = trainable, name, regularizer, constraint, kwargs
+        _ = name, regularizer, constraint, kwargs
+        is_trainable = bool(trainable)
         norm_s: ShapeTuple = (
             (int(shape),)
             if isinstance(shape, int) and not isinstance(shape, bool)
@@ -783,6 +847,10 @@ class Layer:
             sym_weight = KerasTensor(shape=None, dtype=self.dtype or "float32")
             sym_weight.shape = norm_s
             self._weights.append(sym_weight)
+            if is_trainable:
+                self._trainable_weights.append(sym_weight)
+            else:
+                self._non_trainable_weights.append(sym_weight)
             return sym_weight
 
         if isinstance(initializer, str) or initializer is None:
@@ -799,7 +867,30 @@ class Layer:
         else:
             eager_w = as_eager_tensor(initializer)
         self._weights.append(eager_w)
+        if is_trainable:
+            self._trainable_weights.append(eager_w)
+        else:
+            self._non_trainable_weights.append(eager_w)
         return eager_w
+
+    def _replace_own_weight(self, old_w: WeightEntry, new_w: WeightEntry) -> None:
+        """Replace ``old_w`` with ``new_w`` by object identity in own weight lists and tracked attributes.
+
+        Args:
+            old_w: Existing weight tensor or variable on this layer.
+            new_w: Replacement weight tensor or variable.
+        """
+        target_id = id(old_w)
+        self._weights = [new_w if id(w) == target_id else w for w in self._weights]
+        self._trainable_weights = [
+            new_w if id(w) == target_id else w for w in self._trainable_weights
+        ]
+        self._non_trainable_weights = [
+            new_w if id(w) == target_id else w for w in self._non_trainable_weights
+        ]
+        for attr_k, attr_v in list(self._tracked_attrs.items()):
+            if id(attr_v) == target_id:
+                self._rebind_tracked_attr(attr_k, new_w)
 
     def _materialize_symbolic_weights(self) -> None:
         """Materialize eager weight tensors for this layer and its sublayers if symbolically built."""
@@ -810,15 +901,26 @@ class Layer:
                     super().__setattr__(k, None)
                     self._tracked_attrs[k] = None
             self._weights.clear()
+            self._trainable_weights.clear()
+            self._non_trainable_weights.clear()
             self._symbolic_built = False
             self.build(self._symbolic_input_shape)
-        for v in self._tracked_attrs.values():
-            if isinstance(v, Layer):
-                v._materialize_symbolic_weights()
-            elif isinstance(v, (list, tuple)):
-                for item in v:
-                    if isinstance(item, Layer):
-                        item._materialize_symbolic_weights()
+        for sub in self._iter_sublayers():
+            sub._materialize_symbolic_weights()
+
+    def _own_all_weights(self) -> list[WeightEntry]:
+        """Return own registered weights plus directly tracked ``Variable`` attributes.
+
+        Returns:
+            list[WeightEntry]: Own weights in registration order.
+        """
+        own: list[WeightEntry] = list(self._weights)
+        known_ids: set[int] = {id(w) for w in own}
+        for val in self._tracked_attrs.values():
+            if isinstance(val, Variable) and id(val) not in known_ids:
+                known_ids.add(id(val))
+                own.append(val)
+        return own
 
     @property
     def weights(self) -> list[WeightEntry]:
@@ -827,40 +929,48 @@ class Layer:
         Returns:
             list[WeightEntry]: List of weight variables in topological registration order.
         """
-        w: list[WeightEntry] = list(self._weights)
-        for v in self._tracked_attrs.values():
-            if isinstance(v, Layer):
-                w.extend(v.weights)
-            elif isinstance(v, (list, tuple)):
-                for item in v:
-                    if isinstance(item, Layer):
-                        w.extend(item.weights)
-        seen: set[int] = set()
-        res: list[WeightEntry] = []
-        for x in w:
-            idx = id(x)
-            if idx not in seen:
-                seen.add(idx)
-                res.append(x)
-        return res
+        w: list[WeightEntry] = self._own_all_weights()
+        for sub in self._iter_sublayers():
+            w.extend(sub.weights)
+        return _dedup_weights(w)
 
     @property
     def trainable_weights(self) -> list[WeightEntry]:
-        """Return the list of trainable weight variables in this layer and its sublayers.
+        """Return the deduplicated list of trainable weights in this layer and its sublayers.
 
         Returns:
             list[WeightEntry]: List of trainable weight variables.
         """
-        return self.weights
+        if not self.trainable:
+            return []
+        non_tr_ids: set[int] = {id(nw) for nw in self._non_trainable_weights}
+        w: list[WeightEntry] = [
+            ow
+            for ow in self._own_all_weights()
+            if id(ow) not in non_tr_ids and (not isinstance(ow, Variable) or ow.trainable)
+        ]
+        for sub in self._iter_sublayers():
+            w.extend(sub.trainable_weights)
+        return _dedup_weights(w)
 
     @property
     def non_trainable_weights(self) -> list[WeightEntry]:
-        """Return the list of non-trainable weight variables in this layer and its sublayers.
+        """Return the deduplicated list of non-trainable buffers in this layer and its sublayers.
 
         Returns:
             list[WeightEntry]: List of non-trainable weight variables.
         """
-        return []
+        if not self.trainable:
+            return self.weights
+        non_tr_ids: set[int] = {id(nw) for nw in self._non_trainable_weights}
+        w: list[WeightEntry] = [
+            ow
+            for ow in self._own_all_weights()
+            if id(ow) in non_tr_ids or (isinstance(ow, Variable) and not ow.trainable)
+        ]
+        for sub in self._iter_sublayers():
+            w.extend(sub.non_trainable_weights)
+        return _dedup_weights(w)
 
     def get_weights(self) -> list[OpValue]:
         """Return a list of NumPy arrays representing all layer weight values.
@@ -963,6 +1073,25 @@ class Layer:
             return list(inputs)
         return as_eager_tensor(0.0)
 
+    def _resolve_build_shape(
+        self,
+        inputs: NestedTensorLike,
+        args: tuple[TensorLike, ...],
+        kwargs: Mapping[str, ConfigValue | TensorLike],
+    ) -> NestedShapeLike:
+        """Resolve the shape specification passed to ``self.build(...)`` during ``__call__``.
+
+        Args:
+            inputs: Primary input tensor or nested structure of tensors.
+            args: Additional positional tensor arguments passed to ``__call__``.
+            kwargs: Keyword arguments passed to ``__call__``.
+
+        Returns:
+            NestedShapeLike: Shape tuple or nested shape structure for ``self.build``.
+        """
+        _ = args, kwargs
+        return parse_shape(inputs.shape) if isinstance(inputs, ShapeCarrierProtocol) else None
+
     def __call__(
         self,
         inputs: NestedTensorLike,
@@ -981,7 +1110,7 @@ class Layer:
         """
         is_tracing = False
 
-        def check_tracing(x: NestedTensorLike) -> None:
+        def check_tracing(x: NestedTensorLike | ConfigValue) -> None:
             """Check recursively whether ``x`` contains any symbolic ``KerasTensor``.
 
             Args:
@@ -990,7 +1119,7 @@ class Layer:
             nonlocal is_tracing
             if is_tracing:
                 return
-            if isinstance(x, KerasTensor):
+            if isinstance(x, KerasTensor) and x.is_keras_symbolic:
                 is_tracing = True
             elif isinstance(x, (list, tuple)):
                 for item in x:
@@ -1000,11 +1129,13 @@ class Layer:
                     check_tracing(item)
 
         check_tracing(inputs)
+        for pos_arg in args:
+            check_tracing(pos_arg)
+        for kw_val in kwargs.values():
+            check_tracing(kw_val)
 
         if not self.built:
-            in_shape: NestedShapeLike = (
-                parse_shape(inputs.shape) if isinstance(inputs, ShapeCarrierProtocol) else None
-            )
+            in_shape = self._resolve_build_shape(inputs, args, kwargs)
             self._symbolic_input_shape = in_shape
             self._tracing_build = is_tracing
             try:
@@ -1046,7 +1177,12 @@ class Layer:
                 for k, v in kwargs.items()
                 if isinstance(v, (int, float, bool, str, list, tuple, dict)) or v is None
             }
-            node = Node(operation=self, call_args=node_call_args, call_kwargs=node_kwargs)
+            node = Node(
+                operation=self,
+                call_args=node_call_args,
+                call_kwargs=node_kwargs,
+                extra_pos_args=args,
+            )
 
             def wrap_output(x: TensorLike) -> TensorLike:
                 """Wrap eager or symbolic output ``x`` in a ``KerasTensor`` linked to ``node``.
@@ -1058,11 +1194,11 @@ class Layer:
                     TensorLike: Symbolic ``KerasTensor`` with ``_keras_history`` attached.
                 """
                 if isinstance(x, KerasTensor):
-                    res = KerasTensor(x.shape, x.dtype, data=x.data)
+                    res = KerasTensor(x.shape, x.dtype, data=None)
                     res._keras_history = node
                     return res
                 if isinstance(x, (Tensor, SupportsShapeAndDType)):
-                    res = KerasTensor(parse_shape(x.shape), parse_dtype_str(x.dtype), data=x)
+                    res = KerasTensor(parse_shape(x.shape), parse_dtype_str(x.dtype))
                     res._keras_history = node
                     return res
                 return x
@@ -1343,7 +1479,26 @@ class Wrapper(Layer):
         self.layer: Layer = layer
 
 
-from zero_keras.models import (  # noqa: E402
+def _dedup_weights(entries: Sequence[WeightEntry]) -> list[WeightEntry]:
+    """Deduplicate ``WeightEntry`` items by object identity preserving first-seen order.
+
+    Args:
+        entries: Candidate sequence of weight variables or tensors.
+
+    Returns:
+        list[WeightEntry]: Deduplicated list of weights.
+    """
+    seen: set[int] = set()
+    res: list[WeightEntry] = []
+    for item in entries:
+        wid = id(item)
+        if wid not in seen:
+            seen.add(wid)
+            res.append(item)
+    return res
+
+
+from zero_keras.models import (
     Functional as Functional,
     Model as Model,
     Sequential as Sequential,

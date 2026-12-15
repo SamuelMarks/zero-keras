@@ -32,6 +32,7 @@ class Node:
         call_args: TensorLike | ConfigValue = None,
         call_kwargs: ConfigDict | TensorLike | None = None,
         outputs: TensorLike | ConfigValue = None,
+        extra_pos_args: tuple[TensorLike, ...] = (),
     ) -> None:
         """Initialize a symbolic graph node.
 
@@ -40,18 +41,20 @@ class Node:
             call_args: Positional arguments or input tensors passed to the operation.
             call_kwargs: Keyword arguments passed to the operation.
             outputs: Output tensor(s) produced by the operation.
+            extra_pos_args: Additional positional tensor arguments beyond the primary input.
         """
         self.operation: InboundNodesCarrierProtocol | TensorLike | ConfigValue = operation
         self.layer: InboundNodesCarrierProtocol | TensorLike | ConfigValue = operation
         self.call_args: TensorLike | ConfigValue = call_args
         self.inputs: TensorLike | ConfigValue = call_args
+        self.extra_pos_args: tuple[TensorLike, ...] = extra_pos_args
         self.call_kwargs: ConfigDict | TensorLike | None = call_kwargs
         self.outputs: TensorLike | ConfigValue = outputs
         self.input_tensors: TensorLike | ConfigValue = call_args if call_args is not None else []
         self.output_tensors: TensorLike | ConfigValue = outputs if outputs is not None else []
         if isinstance(operation, InboundNodesCarrierProtocol):
             operation._inbound_nodes.append(self)
-        if isinstance(outputs, list):
+        if isinstance(outputs, (list, tuple)):
             for t in outputs:
                 if isinstance(t, KerasHistoryProtocol):
                     t._keras_history = self

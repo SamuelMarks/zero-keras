@@ -529,8 +529,8 @@ def test_layer_properties() -> None:
     layer_obj._weights.append(layer_obj._weights[0])
 
     assert len(layer_obj.weights) == 4
-    assert len(layer_obj.trainable_weights) == 4
-    assert len(layer_obj.non_trainable_weights) == 0
+    assert len(layer_obj.trainable_weights) == 2
+    assert len(layer_obj.non_trainable_weights) == 2
 
     # Hit missing get_weights branch where weight lacks numpy / data.numpy
     class DummyWeightNoNumpy(KerasTensor):

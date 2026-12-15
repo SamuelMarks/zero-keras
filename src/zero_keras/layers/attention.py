@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import math
 import string
 
@@ -25,6 +25,7 @@ from zero_keras.types import (
     EvaluatedTensor,
     InitializerSpec,
     RegularizerSpec,
+    ShapeCarrierProtocol,
     ShapeTuple,
     SupportsShapeAndDType,
     SupportsUnderlyingTensor,
@@ -646,6 +647,37 @@ class MultiHeadAttention(Layer):
         self._value_dense: EinsumDense | None = None
         self._output_dense: EinsumDense | None = None
 
+    def _resolve_build_shape(
+        self,
+        inputs: NestedTensorLike,
+        args: tuple[TensorLike, ...],
+        kwargs: Mapping[str, ConfigValue | TensorLike],
+    ) -> NestedShapeLike:
+        """Resolve ``(query_shape, value_shape, key_shape)`` when ``value`` or ``key`` is supplied.
+
+        Args:
+            inputs: Primary ``query`` tensor.
+            args: Optional positional ``(value,)`` or ``(value, key)`` tensors.
+            kwargs: Optional keyword ``value`` / ``key`` arguments.
+
+        Returns:
+            NestedShapeLike: Single query shape tuple or ``(query_shape, value_shape, key_shape)``.
+        """
+        q_s: ShapeTuple = (
+            parse_shape(inputs.shape) if isinstance(inputs, ShapeCarrierProtocol) else ()
+        )
+        v_arg: ConfigValue | TensorLike = args[0] if len(args) >= 1 else kwargs.get("value")
+        k_arg: ConfigValue | TensorLike = args[1] if len(args) >= 2 else kwargs.get("key")
+        if v_arg is None and k_arg is None:
+            return q_s if q_s else None
+        v_s: ShapeTuple = (
+            parse_shape(v_arg.shape) if isinstance(v_arg, ShapeCarrierProtocol) else q_s
+        )
+        k_s: ShapeTuple = (
+            parse_shape(k_arg.shape) if isinstance(k_arg, ShapeCarrierProtocol) else v_s
+        )
+        return (q_s, v_s, k_s)
+
     def build(self, input_shape: NestedShapeLike) -> None:
         """Build the query, key, value, and output ``EinsumDense`` projection layers.
 
@@ -783,14 +815,14 @@ class MultiHeadAttention(Layer):
         )
 
         if bool(use_causal_mask):
-            q_dims = parse_int_shape(q_proj.shape)
-            k_dims = parse_int_shape(k_proj.shape)
-            seq_len_q = q_dims[-3] if len(q_dims) >= 3 else 1
-            seq_len_k = k_dims[-3] if len(k_dims) >= 3 else 1
-            causal_mask = ops.tril(ops.ones((seq_len_q, seq_len_k)))
-            causal_mask = ops.cast(causal_mask, attention_scores.dtype)
+            ones_scores = ops.ones_like(attention_scores)
+            idx_row = ops.cumsum(ones_scores, axis=-2)
+            idx_col = ops.cumsum(ones_scores, axis=-1)
+            causal_cond = ops.greater_equal(idx_row, idx_col)
             attention_scores = ops.where(
-                ops.greater(causal_mask, 0.5), attention_scores, _to_tensor(-1e9)
+                causal_cond,
+                attention_scores,
+                ops.full_like(attention_scores, -1e9),
             )
 
         if attention_mask is not None:
@@ -970,13 +1002,8 @@ class GroupQueryAttention(MultiHeadAttention):
             name="attention_output",
         )
         query_dense.build(q_shape)
-        if (
-            isinstance(input_shape, (tuple, list))
-            and len(input_shape) > 1
-            and isinstance(input_shape[1], (tuple, list))
-        ):
-            key_dense.build(k_shape)
-            value_dense.build(v_shape)
+        key_dense.build(k_shape)
+        value_dense.build(v_shape)
 
         out_shape_input: ShapeTuple = tuple(q_shape[:-1]) + (self.num_heads, self.value_dim)
         output_dense.build(out_shape_input)
@@ -1035,8 +1062,24 @@ class GroupQueryAttention(MultiHeadAttention):
 
         num_repeats = self.num_heads // self.num_key_value_heads
         if num_repeats > 1:
-            k_proj = ops.repeat(k_proj, num_repeats, axis=-2)
-            v_proj = ops.repeat(v_proj, num_repeats, axis=-2)
+            from ml_switcheroo_compiler.tracing.state import global_tracing_state
+
+            if global_tracing_state.is_tracing:
+                k_heads = [
+                    k_proj[..., kv_i : kv_i + 1, :]
+                    for kv_i in range(self.num_key_value_heads)
+                    for _ in range(num_repeats)
+                ]
+                v_heads = [
+                    v_proj[..., kv_i : kv_i + 1, :]
+                    for kv_i in range(self.num_key_value_heads)
+                    for _ in range(num_repeats)
+                ]
+                k_proj = ops.concatenate(k_heads, axis=-2)
+                v_proj = ops.concatenate(v_heads, axis=-2)
+            else:
+                k_proj = ops.repeat(k_proj, num_repeats, axis=-2)
+                v_proj = ops.repeat(v_proj, num_repeats, axis=-2)
 
         scale = 1.0 / math.sqrt(float(self.key_dim))
 
@@ -1061,14 +1104,14 @@ class GroupQueryAttention(MultiHeadAttention):
             )
 
         if bool(use_causal_mask):
-            q_int_dims = parse_int_shape(q_proj.shape)
-            seq_len = q_int_dims[-3] if len(q_int_dims) >= 3 else 1
-            idx = ops.arange(seq_len)
-            mask = ops.greater_equal(ops.expand_dims(idx, 1), ops.expand_dims(idx, 0))
-            mask = ops.cast(mask, "float32")
-            attention_scores = ops.subtract(
+            ones_scores = ops.ones_like(attention_scores)
+            idx_row = ops.cumsum(ones_scores, axis=-2)
+            idx_col = ops.cumsum(ones_scores, axis=-1)
+            causal_cond = ops.greater_equal(idx_row, idx_col)
+            attention_scores = ops.where(
+                causal_cond,
                 attention_scores,
-                ops.multiply(1e9, ops.subtract(1.0, mask)),
+                ops.full_like(attention_scores, -1e9),
             )
 
         attention_scores = ops.softmax(attention_scores, axis=-1)
@@ -1086,5 +1129,5 @@ class GroupQueryAttention(MultiHeadAttention):
         )
 
         if bool(return_attention_scores):
-            return attention_output, attention_scores
-        return attention_output
+            return _wrap(attention_output), _wrap(attention_scores)
+        return _wrap(attention_output)

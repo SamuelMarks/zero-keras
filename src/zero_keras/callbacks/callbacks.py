@@ -9,6 +9,8 @@ import os
 import shutil
 from typing import TYPE_CHECKING, Protocol, SupportsFloat, TextIO, Union, runtime_checkable
 
+
+from zero_keras.errors import LayerStateFault, fault_to_exception
 from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
     ConfigValue,
@@ -426,8 +428,7 @@ class EarlyStopping(Callback):
         if improved:
             self.best = current_f
             self.wait = 0
-            if self.restore_best_weights:
-                assert isinstance(self.model, _HasWeightsProtocol)
+            if self.restore_best_weights and isinstance(self.model, _HasWeightsProtocol):
                 self.best_weights = [
                     w.data if isinstance(w, _MutableDataProtocol) else w for w in self.model.weights
                 ]
@@ -435,13 +436,16 @@ class EarlyStopping(Callback):
             self.wait += 1
             if self.wait >= self.patience and epoch >= self.start_from_epoch:
                 self.stopped_epoch = epoch
-                assert isinstance(self.model, _HasStopTrainingProtocol)
-                self.model.stop_training = True
-                if self.restore_best_weights and self.best_weights is not None:
-                    assert isinstance(self.model, _HasWeightsProtocol)
+                if isinstance(self.model, _HasStopTrainingProtocol):
+                    self.model.stop_training = True
+                if (
+                    self.restore_best_weights
+                    and self.best_weights is not None
+                    and isinstance(self.model, _HasWeightsProtocol)
+                ):
                     for w, val in zip(self.model.weights, self.best_weights):
-                        assert isinstance(w, _MutableDataProtocol)
-                        w.data = val
+                        if isinstance(w, _MutableDataProtocol):
+                            w.data = val
 
 
 class ModelCheckpoint(Callback):
@@ -518,8 +522,7 @@ class ModelCheckpoint(Callback):
             os.makedirs(os.path.dirname(os.path.abspath(filepath)) or ".", exist_ok=True)
             if self.save_weights_only and isinstance(self.model, _HasSaveWeightsProtocol):
                 self.model.save_weights(filepath)
-            else:
-                assert isinstance(self.model, _HasSaveProtocol)
+            elif isinstance(self.model, _HasSaveProtocol):
                 self.model.save(filepath)
 
 
@@ -696,8 +699,11 @@ class TerminateOnNaN(Callback):
         _ = batch
         resolved_logs = logs or {}
         loss = resolved_logs.get("loss")
-        if loss is not None and (math.isnan(_to_float(loss)) or math.isinf(_to_float(loss))):
-            assert isinstance(self.model, _HasStopTrainingProtocol)
+        if (
+            loss is not None
+            and (math.isnan(_to_float(loss)) or math.isinf(_to_float(loss)))
+            and isinstance(self.model, _HasStopTrainingProtocol)
+        ):
             self.model.stop_training = True
 
 
@@ -756,7 +762,15 @@ class CSVLogger(Callback):
             logs: Dictionary of epoch metric results.
         """
         resolved_logs = logs or {}
-        assert self.csv_file is not None
+        if self.csv_file is None:
+            raise fault_to_exception(
+                LayerStateFault(
+                    "CSVLogger",
+                    "csv_file_open",
+                    "CSVLogger.on_epoch_end called before on_train_begin.",
+                )
+            )
+        csv_handle: TextIO = self.csv_file
 
         def handle_value(k: TensorLike | str) -> TensorLike | str:
             """Format a metric value ``k`` for CSV serialization.
@@ -784,20 +798,20 @@ class CSVLogger(Callback):
                 delimiter = self.separator
 
             self.writer = csv.DictWriter(
-                self.csv_file,
+                csv_handle,
                 fieldnames=["epoch"] + self.keys,
                 dialect=CustomDialect,
             )
             if self.append_header:
                 self.writer.writeheader()
 
-        assert self.writer is not None
         row_dict: dict[str, TensorLike | str] = {"epoch": epoch}
         row_dict.update(
             (key, handle_value(resolved_logs[key])) for key in self.keys if key in resolved_logs
         )
-        self.writer.writerow(row_dict)
-        self.csv_file.flush()
+        if self.writer is not None:
+            self.writer.writerow(row_dict)
+        csv_handle.flush()
 
     def on_train_end(self, logs: dict[str, TensorLike | str] | None = None) -> None:
         """Close the CSV file handle at the end of training.
