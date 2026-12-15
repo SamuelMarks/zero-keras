@@ -1,6 +1,9 @@
 -r requirements.txt
 -r requirements-test.txt
 build
+editables
+hatch-requirements-txt
+hatchling
 interrogate
 mypy
 ruff
