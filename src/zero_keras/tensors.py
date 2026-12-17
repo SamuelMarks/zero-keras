@@ -295,6 +295,30 @@ class KerasTensor(TensorComparisonMixin):
             return float(as_eager_tensor(self.data).item())
         return 0.0
 
+    def assign(self, value: TensorLike) -> EvaluatedTensor:
+        """Assign ``value`` into this ``KerasTensor`` in-place and return the updated tensor.
+
+        Args:
+            value: Replacement tensor, scalar, or symbolic ``KerasTensor`` payload.
+
+        Returns:
+            EvaluatedTensor: This ``KerasTensor`` updated with ``value``.
+        """
+        if isinstance(value, KerasTensor) and value.is_keras_symbolic:
+            self.data = None
+            self.shape = value.shape
+            self.batch_shape = value.shape
+            self.dtype = value.dtype
+            return self
+        from zero_keras.ops.core import as_eager_tensor
+
+        eager_val = as_eager_tensor(value)
+        self.data = eager_val
+        self.shape = parse_shape(eager_val.shape)
+        self.batch_shape = self.shape
+        self.dtype = parse_dtype_str(eager_val.dtype)
+        return self
+
     def __add__(self, other: TensorLike) -> EvaluatedTensor:
         """Add ``other`` to this tensor.
 

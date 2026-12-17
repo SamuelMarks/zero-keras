@@ -638,12 +638,63 @@ class Layer:
         self._symbolic_input_shape = None
 
     def __setattr__(self, name: str, value: _AttrValueT) -> None:
-        """Set attribute ``name`` to ``value`` and register trackable sublayers/tensors.
+        """Set attribute ``name`` to ``value`` and synchronize tracked sublayers and weights.
 
         Args:
             name: Attribute name.
             value: Attribute value.
         """
+        if name != "_tracked_attrs" and not name.startswith("_") and name in self._tracked_attrs:
+            prev_val = self._tracked_attrs[name]
+            if isinstance(prev_val, (Tensor, KerasTensor, Variable)) and any(
+                id(w) == id(prev_val) for w in self._weights
+            ):
+                if id(value) == id(prev_val):
+                    super().__setattr__(name, value)
+                    return
+                if (
+                    value is not None
+                    and not isinstance(value, (str, bytes, Layer))
+                    and isinstance(
+                        value,
+                        (
+                            Tensor,
+                            KerasTensor,
+                            Variable,
+                            SupportsShapeAndDType,
+                            int,
+                            float,
+                            bool,
+                            complex,
+                            Sequence,
+                        ),
+                    )
+                ):
+                    new_w: WeightEntry
+                    if isinstance(value, Variable):
+                        new_w = value
+                    elif isinstance(value, KerasTensor) and value.is_keras_symbolic:
+                        new_w = value
+                    elif isinstance(prev_val, Variable):
+                        eager_t = (
+                            as_eager_tensor(value, dtype=prev_val.dtype)
+                            if prev_val.dtype is not None
+                            else as_eager_tensor(value)
+                        )
+                        rebound_v = Variable(
+                            eager_t,
+                            shape=parse_shape(eager_t.shape),
+                            dtype=parse_dtype_str(eager_t.dtype),
+                            trainable=prev_val.trainable,
+                            name=prev_val.name,
+                        )
+                        rebound_v.value = eager_t
+                        new_w = rebound_v
+                    else:
+                        new_w = as_eager_tensor(value)
+                    self._replace_own_weight(prev_val, new_w)
+                    return
+
         super().__setattr__(name, value)
         if name != "_tracked_attrs" and not name.startswith("_"):
             if not isinstance(value, (str, bytes)) and isinstance(
@@ -1026,8 +1077,6 @@ class Layer:
                     w.assign(as_eager_tensor(new_w))
             elif isinstance(w, Tensor):
                 w[...] = asarray(new_w)
-            elif isinstance(w, KerasTensor):
-                w.data = as_eager_tensor(new_w)
             elif isinstance(w, DataCarrierProtocol) and isinstance(
                 w, _SupportsEllipsisAssignProtocol
             ):

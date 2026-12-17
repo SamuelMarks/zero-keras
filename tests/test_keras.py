@@ -553,13 +553,17 @@ def test_layer_properties() -> None:
             """
             return float(self._vals[0])
 
-        def assign(self, value: TensorLike) -> None:
+        def assign(self, value: TensorLike) -> KerasTensor:
             """Update the stored value on ``DummyWeightNoNumpy`` in-place.
 
             Args:
                 value: Input tensor or scalar value to assign.
+
+            Returns:
+                KerasTensor: Updated ``DummyWeightNoNumpy`` instance.
             """
             self.data = value
+            return self
 
     layer_obj._weights.append(DummyWeightNoNumpy([1.0]))
     w_list = layer_obj.get_weights()
@@ -614,13 +618,17 @@ def test_layer_properties() -> None:
             """
             return float(self._vals[0])
 
-        def assign(self, value: TensorLike) -> None:
+        def assign(self, value: TensorLike) -> KerasTensor:
             """Update the stored value on ``DummyWeightNoNumpyAndIterable`` in-place.
 
             Args:
                 value: Input tensor or scalar value to assign.
+
+            Returns:
+                KerasTensor: Updated ``DummyWeightNoNumpyAndIterable`` instance.
             """
             self.data = value
+            return self
 
     layer_obj._weights.append(DummyWeightNoNumpyAndIterable([1.0]))
     w_list = layer_obj.get_weights()

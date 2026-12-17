@@ -18,10 +18,12 @@ from zero_keras.core_layers import (
     NestedShapeLike,
     NestedTensorLike,
     Variable,
+    WeightEntry,
     Wrapper,
 )
 from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
+    ConfigDict,
     ConfigValue,
     ConstraintSpec,
     EvaluatedTensor,
@@ -493,10 +495,10 @@ class BatchNormalization(Layer):
         self.beta_constraint: ConstraintSpec = beta_constraint
         self.gamma_constraint: ConstraintSpec = gamma_constraint
         self.synchronized: bool = bool(synchronized)
-        self.gamma: EvaluatedTensor | Variable | None = None
-        self.beta: EvaluatedTensor | Variable | None = None
-        self.moving_mean: EvaluatedTensor | Variable | None = None
-        self.moving_variance: EvaluatedTensor | Variable | None = None
+        self.gamma: TensorLike | None = None
+        self.beta: TensorLike | None = None
+        self.moving_mean: TensorLike | None = None
+        self.moving_variance: TensorLike | None = None
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``gamma``, ``beta``, ``moving_mean``, and ``moving_variance`` weights.
@@ -570,7 +572,7 @@ class BatchNormalization(Layer):
     def _commit_moving_stat(
         self,
         slot_name: str,
-        cur_buf: EvaluatedTensor | Variable,
+        cur_buf: TensorLike,
         updated: EvaluatedTensor,
     ) -> None:
         """Update a moving-statistic buffer in-place in eager mode or functionally during tracing.
@@ -581,13 +583,18 @@ class BatchNormalization(Layer):
             updated: Newly computed moving average tensor.
         """
         if global_tracing_state.is_tracing or not msc_config.eager_mode:
-            self._replace_own_weight(cur_buf, updated)
+            cur_w: WeightEntry = (
+                cur_buf
+                if isinstance(cur_buf, (Tensor, KerasTensor, Variable))
+                else as_eager_tensor(cur_buf)
+            )
+            self._replace_own_weight(cur_w, updated)
             self._rebind_tracked_attr(slot_name, updated)
             return
         if isinstance(cur_buf, SupportsAssign):
             cur_buf.assign(updated)
-        elif isinstance(cur_buf, Tensor):
-            cur_buf[...] = as_eager_tensor(updated).data
+        else:
+            as_eager_tensor(cur_buf)[...] = as_eager_tensor(updated).data
 
     def call(
         self,
@@ -830,6 +837,30 @@ class GroupNormalization(Layer):
         return _wrap(out)
 
 
+def _traced_last_axis_mean(sq: EvaluatedTensor, last_dim: int) -> EvaluatedTensor:
+    """Compute ``mean(sq, axis=-1, keepdims=True)`` via balanced ``Slice`` + ``Add`` halving for WASM-SIMD multi-norm safety.
+
+    Args:
+        sq: Squared activation tensor whose trailing dimension has concrete size ``last_dim >= 1``.
+        last_dim: Positive concrete integer size of the trailing dimension.
+
+    Returns:
+        EvaluatedTensor: Mean-square tensor with trailing dimension reduced to ``1``.
+    """
+    cur: EvaluatedTensor = sq
+    width: int = last_dim
+    acc_odd: EvaluatedTensor | None = None
+    while width > 1:
+        half_w = width // 2
+        if width % 2 == 1:
+            tail = cur[..., width - 1 : width]
+            acc_odd = tail if acc_odd is None else ops.add(acc_odd, tail)
+        cur = ops.add(cur[..., :half_w], cur[..., half_w : 2 * half_w])
+        width = half_w
+    total = cur if acc_odd is None else ops.add(cur, acc_odd)
+    return ops.multiply(total, _to_tensor(1.0 / float(last_dim)))
+
+
 class RMSNormalization(Layer):
     """Root Mean Square (RMS) Normalization layer.
 
@@ -875,6 +906,7 @@ class RMSNormalization(Layer):
         epsilon: float = 1e-6,
         center: bool = False,
         scale: bool = True,
+        zero_centered: bool = False,
         **kwargs: ConfigValue | TensorLike | DTypePolicy,
     ) -> None:
         """Initialize the RMSNormalization layer.
@@ -884,6 +916,7 @@ class RMSNormalization(Layer):
             epsilon: Small float added to mean square for numerical stability.
             center: Whether to add a learnable ``beta`` offset.
             scale: Whether to multiply by a learnable ``gamma`` scale.
+            zero_centered: Whether to scale by ``(1.0 + gamma)`` (Gemma style) instead of ``gamma``.
             **kwargs: Base layer keyword arguments.
         """
         super().__init__(**kwargs)
@@ -891,8 +924,27 @@ class RMSNormalization(Layer):
         self.epsilon = float(epsilon)
         self.center = bool(center)
         self.scale = bool(scale)
+        self.zero_centered: bool = bool(zero_centered)
         self.gamma: TensorLike | None = None
         self.beta: TensorLike | None = None
+
+    def get_config(self) -> ConfigDict:
+        """Return the serializable configuration dictionary for ``RMSNormalization``.
+
+        Returns:
+            ConfigDict: Layer configuration dictionary.
+        """
+        config = super().get_config()
+        config.update(
+            {
+                "axis": self.axis,
+                "epsilon": self.epsilon,
+                "center": self.center,
+                "scale": self.scale,
+                "zero_centered": self.zero_centered,
+            }
+        )
+        return config
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Create optional ``gamma`` and ``beta`` weights for RMS normalization.
@@ -905,7 +957,8 @@ class RMSNormalization(Layer):
         parsed_shape = _parse_nested_shape(input_shape)
         dim = parsed_shape[self.axis]
         if self.scale:
-            self.gamma = self.add_weight(shape=(dim,), initializer="ones", name="gamma")
+            gamma_init = "zeros" if self.zero_centered else "ones"
+            self.gamma = self.add_weight(shape=(dim,), initializer=gamma_init, name="gamma")
         else:
             self.gamma = None
         if self.center:
@@ -932,16 +985,53 @@ class RMSNormalization(Layer):
         """
         _ = args, kwargs
         t = _as_eval_tensor(inputs)
-        variance = ops.mean(ops.square(t), axis=self.axis, keepdims=True)
+        sq = ops.multiply(t, t)
+        t_raw_shape = t.shape or ()
+        rank = len(t_raw_shape)
+        norm_ax = (
+            (self.axis if self.axis >= 0 else self.axis + rank)
+            if isinstance(self.axis, int)
+            else -1
+        )
+        last_d = t_raw_shape[-1] if rank > 0 else None
+        if (
+            global_tracing_state.is_tracing
+            and rank > 0
+            and norm_ax == rank - 1
+            and isinstance(last_d, int)
+            and not isinstance(last_d, bool)
+            and last_d > 0
+        ):
+            variance = _traced_last_axis_mean(sq, last_d)
+        else:
+            variance = ops.mean(sq, axis=self.axis, keepdims=True)
         out = ops.multiply(
             t,
             ops.divide(_to_tensor(1.0), ops.sqrt(ops.add(variance, _to_tensor(self.epsilon)))),
         )
 
+        is_sym_rms = isinstance(t, KerasTensor) and t.is_keras_symbolic
+        ax_d = t_raw_shape[norm_ax] if 0 <= norm_ax < rank else None
+        bcast_shape: tuple[int, ...] | None = (
+            tuple(ax_d if i == norm_ax else 1 for i in range(rank))
+            if not is_sym_rms
+            and rank > 1
+            and isinstance(ax_d, int)
+            and not isinstance(ax_d, bool)
+            and ax_d > 0
+            else None
+        )
         if self.scale:
-            out = ops.multiply(out, _to_tensor(self.gamma))
+            gamma_t = _to_tensor(self.gamma)
+            eff_scale = ops.add(_to_tensor(1.0), gamma_t) if self.zero_centered else gamma_t
+            if bcast_shape is not None:
+                eff_scale = ops.reshape(eff_scale, bcast_shape)
+            out = ops.multiply(out, eff_scale)
         if self.center:
-            out = ops.add(out, _to_tensor(self.beta))
+            beta_t = _to_tensor(self.beta)
+            if bcast_shape is not None:
+                beta_t = ops.reshape(beta_t, bcast_shape)
+            out = ops.add(out, beta_t)
 
         return _wrap(out)
 
@@ -1061,7 +1151,7 @@ class SpectralNormalization(Wrapper):
         """
         super().__init__(layer=layer, **kwargs)
         self.power_iterations = int(power_iterations)
-        self.u: EvaluatedTensor | None = None
+        self.u: TensorLike | None = None
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Build the wrapped layer and allocate the ``vector_u`` singular vector weight.

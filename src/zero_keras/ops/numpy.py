@@ -1277,12 +1277,17 @@ def _trace_binary_einsum(
     if not batch_labels and builtins.all(isinstance(d, int) for d in (*c_dims, *fb_dims)):
         c_prod = math.prod(int(d) for d in c_dims if isinstance(d, int))
         fb_prod = math.prod(int(d) for d in fb_dims if isinstance(d, int))
-        a_mat = reshape(a_cur, (*fa_dims, c_prod)) if len(c_dims) != 1 else a_cur
+        concrete_fa = builtins.all(isinstance(d, int) for d in fa_dims)
+        if concrete_fa and len(fa_dims) != 1:
+            fa_prod = math.prod(int(d) for d in fa_dims if isinstance(d, int))
+            a_mat: EvaluatedTensor = reshape(a_cur, (fa_prod, c_prod))
+        else:
+            a_mat = reshape(a_cur, (*fa_dims, c_prod)) if len(c_dims) != 1 else a_cur
         b_mat = (
             reshape(b_cur, (c_prod, fb_prod)) if len(c_dims) != 1 or len(fb_dims) != 1 else b_cur
         )
         mm = matmul(a_mat, b_mat)
-        if len(fb_dims) != 1:
+        if (concrete_fa and len(fa_dims) != 1) or len(fb_dims) != 1:
             mm = reshape(mm, (*fa_dims, *fb_dims))
     elif len(fa_dims) == 1 and len(c_dims) == 1 and len(fb_dims) == 1:
         mm = matmul(a_cur, b_cur)
@@ -3182,8 +3187,9 @@ def _trace_symbolic_reshape(
             shape_const.append(-1 if d_int == -1 else d_int)
     out_tuple = builtins.tuple(out_dims)
     x_id, _ = TracingNodeBuilder.extract_from_tensor(x_t)
-    sh_id = TracingNodeBuilder.create_constant_node(shape_const, (len(shape_const),))
-    nid = TracingNodeBuilder.create_tracing_logical_node("Reshape", [x_id, sh_id], {}, out_tuple)
+    nid = TracingNodeBuilder.create_tracing_logical_node(
+        "Reshape", [x_id], {"shape": shape_const}, out_tuple
+    )
     return Tensor(
         ProxyTensor(nid, out_tuple, x_t.dtype.value),
         TensorConfig(out_tuple, x_t.dtype, x_t.device),

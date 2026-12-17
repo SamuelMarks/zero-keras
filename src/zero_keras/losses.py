@@ -528,10 +528,10 @@ def categorical_crossentropy(
         e = ops.exp(y_pred - m)
         s = ops.sum(e, axis=-1, keepdims=True)
         log_softmax = y_pred - m - ops.log(s)
-        return -ops.sum(y_true * log_softmax, axis=-1)
+        return ops.squeeze(-ops.sum(y_true * log_softmax, axis=-1, keepdims=True), axis=-1)
 
     y_pred = ops.clip(y_pred, 1e-7, 1.0 - 1e-7)
-    return -ops.sum(y_true * ops.log(y_pred), axis=-1)
+    return ops.squeeze(-ops.sum(y_true * ops.log(y_pred), axis=-1, keepdims=True), axis=-1)
 
 
 def sparse_categorical_crossentropy(

@@ -186,6 +186,7 @@ class EinsumDense(Layer):
     """
 
     kernel: TensorLike | None = None
+    bias: TensorLike | None = None
 
     def __init__(
         self,

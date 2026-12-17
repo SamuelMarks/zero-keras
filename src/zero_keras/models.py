@@ -65,7 +65,6 @@ from zero_keras.types import (
     OptimizerSpec,
     ShapeCarrierProtocol,
     ShapeTuple,
-    SupportsAssign,
     SupportsGetConfig,
     SupportsNumpy,
     SupportsShapeAndDType,
@@ -570,15 +569,9 @@ class Model(Layer):
                 return None
             aligned_grads: list[TensorLike] = []
             for g_cur, p_cur in zip(cand_grads, param_leaves):
-                g_red = g_cur
-                while len(g_red.shape) > len(p_cur.shape):
-                    g_red = as_eager_tensor(ops.sum(g_red, axis=0))
-                for ax_i, (gd, pd) in enumerate(zip(g_red.shape, p_cur.shape)):
-                    if pd == 1 and gd != 1:
-                        g_red = as_eager_tensor(ops.sum(g_red, axis=ax_i, keepdims=True))
-                if tuple(g_red.shape) != tuple(p_cur.shape):
+                if tuple(g_cur.shape) != tuple(p_cur.shape):
                     return None
-                aligned_grads.append(g_red)
+                aligned_grads.append(g_cur)
             return aligned_grads
         except Exception:
             return None
@@ -915,9 +908,9 @@ class Model(Layer):
         """
         if "variables" in state_tree:
             for v_self, v_tree in zip(self.variables, state_tree["variables"]):
-                if isinstance(v_self, SupportsAssign):
+                if isinstance(v_self, (Variable, KerasTensor)):
                     v_self.assign(v_tree)
-                elif isinstance(v_self, Tensor):
+                else:
                     v_self[...] = as_eager_tensor(v_tree).data
 
     def stateless_compute_loss(
@@ -1796,10 +1789,11 @@ class Model(Layer):
         if isinstance(weights, Mapping):
             for i, w in enumerate(self.weights):
                 k = "weight_" + str(i)
-                if k in weights and isinstance(w, SupportsAssign):
-                    w.assign(as_eager_tensor(weights[k]))
-                elif k in weights and isinstance(w, Tensor):
-                    w[...] = as_eager_tensor(weights[k]).data
+                if k in weights:
+                    if isinstance(w, (Variable, KerasTensor)):
+                        w.assign(as_eager_tensor(weights[k]))
+                    else:
+                        w[...] = as_eager_tensor(weights[k]).data
 
 
 class Functional(Model):

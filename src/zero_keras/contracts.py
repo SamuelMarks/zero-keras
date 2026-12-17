@@ -10,9 +10,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import copy
 import inspect
+import math
+from typing import TypeVar
 
+from ml_switcheroo_compiler import FrozenTensorArchive
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
+    ConvKernelLayout,
     DialectEqualityWitnesses,
     DialectLawSamples,
     FrontendDialectContract,
@@ -21,8 +25,10 @@ from ml_switcheroo_compiler.contracts import (
     SpatialLayout,
     StateParadigm,
     TensorTree,
+    permute_4d_conv_kernel,
     verify_frontend_dialect_laws,
 )
+from ml_switcheroo_compiler.contracts.verification import materialize_archive_tensors
 from ml_switcheroo_compiler.core.config import EagerMode
 from ml_switcheroo_compiler.core.device import Device, DeviceType
 from ml_switcheroo_compiler.core.dtype import DType
@@ -31,7 +37,8 @@ from ml_switcheroo_compiler.core.errors import (
     FrontendLiftFault,
     InvariantViolationFault,
 )
-from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
+from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 from ml_switcheroo_ir import AttributeValue, LogicalGraph, LogicalNode, resolve_canonical_op_domain
 from ml_switcheroo_ir.typeclasses import (
     Eq,
@@ -120,6 +127,66 @@ KERAS_TENSOR_ISO: CheckedIso[KerasTensor, Tensor] = CheckedIso(
     to_target=_keras_tensor_to_compiler,
     from_target=_compiler_tensor_to_keras,
 )
+
+_LayerT = TypeVar("_LayerT", bound=Layer)
+
+
+def concretize_symbolic_keras_input(
+    tensor: KerasTensor,
+    *,
+    default_batch_dim: int = 1,
+) -> Result[CompilerDomainError, Tensor]:
+    """Materialize a concrete or dynamic-batch symbolic ``KerasTensor`` into a zeroed compiler ``Tensor``.
+
+    Preserves strict ``KERAS_TENSOR_ISO`` round-trip laws on concrete tensors while providing
+    an explicit batch-concretizing helper that replaces dynamic ``None`` dimensions with
+    ``default_batch_dim``.
+
+    Args:
+        tensor: Concrete or symbolic ``KerasTensor`` to lift into a compiler ``Tensor``.
+        default_batch_dim: Positive integer size substituted for dynamic ``None`` dimensions.
+
+    Returns:
+        Result[CompilerDomainError, Tensor]: ``Ok(Tensor)`` on valid shape/dtype, or ``Err`` when
+            ``default_batch_dim <= 0``, ``tensor.shape is None``, or dimensions are negative.
+    """
+    if default_batch_dim <= 0:
+        return Err(
+            InvariantViolationFault(
+                subsystem="keras.tensor",
+                invariant="positive_default_batch_dim",
+                context=f"default_batch_dim must be >= 1, got {default_batch_dim}.",
+            )
+        )
+    direct = _keras_tensor_to_compiler(tensor)
+    if isinstance(direct, Ok):
+        return direct
+    raw_shape = tensor.shape
+    if raw_shape is None:
+        return Err(
+            FrontendLiftFault(
+                source_span=None,
+                node_type="KerasTensor",
+                reason="Cannot concretize unranked symbolic KerasTensor with shape=None.",
+            )
+        )
+    concrete_dims: list[int] = []
+    for d in raw_shape:
+        if d is None:
+            concrete_dims.append(int(default_batch_dim))
+        elif not isinstance(d, int) or isinstance(d, bool) or d < 0:
+            return Err(
+                FrontendLiftFault(
+                    source_span=None,
+                    node_type="KerasTensor",
+                    reason=f"Invalid dimension {d!r} in KerasTensor shape {raw_shape!r}.",
+                )
+            )
+        else:
+            concrete_dims.append(int(d))
+    target_dt = standardize_dtype(tensor.dtype)
+    with EagerMode():
+        return Ok(as_eager_tensor(ops.zeros(tuple(concrete_dims), dtype=target_dt)))
 
 
 def _seed_generators_equal(lhs: SeedGenerator, rhs: SeedGenerator) -> bool:
@@ -577,11 +644,140 @@ _TRACED_OP_ALIASES: dict[str, str] = {
 }
 
 
-def _canonicalize_traced_keras_graph(graph: LogicalGraph) -> None:
+_DTYPE_PRESERVING_FIRST_INPUT_OPS: frozenset[str] = frozenset(
+    {
+        "Abs",
+        "Add",
+        "AveragePool",
+        "Concat",
+        "Conv",
+        "Cos",
+        "Div",
+        "Exp",
+        "Gather",
+        "Gelu",
+        "Log",
+        "MatMul",
+        "Max",
+        "MaxPool",
+        "Min",
+        "Mul",
+        "Neg",
+        "Pow",
+        "ReduceMean",
+        "ReduceSum",
+        "Relu",
+        "Reshape",
+        "Sigmoid",
+        "Silu",
+        "Sin",
+        "Slice",
+        "Softmax",
+        "Sqrt",
+        "Sub",
+        "Tanh",
+        "Transpose",
+    }
+)
+
+
+def _infer_graph_value_elem_type(
+    val_id: str,
+    graph: LogicalGraph,
+    memo: dict[str, int | None],
+) -> int | None:
+    """Infer the ONNX TensorProto element type integer code for SSA value ``val_id`` in ``graph``.
+
+    Args:
+        val_id: SSA value or node identifier to inspect.
+        graph: Enclosing ``LogicalGraph``.
+        memo: Memoization table mapping visited value IDs to inferred element codes.
+
+    Returns:
+        int | None: ONNX element type integer code (e.g. ``1`` for ``float32``), or ``None`` if unknown.
+    """
+    if val_id in memo:
+        return memo[val_id]
+    memo[val_id] = None
+    if val_id in graph.input_specs:
+        code = _ONNX_ELEM_TYPE_CODES.get(graph.input_specs[val_id].dtype.value.lower())
+        memo[val_id] = code
+        return code
+    prod = graph.nodes.get(val_id)
+    if prod is None:
+        return None
+    if prod.op_type == "Cast":
+        raw_to = prod.attributes.get("to")
+        code = int(raw_to) if isinstance(raw_to, int) and not isinstance(raw_to, bool) else None
+        memo[val_id] = code
+        return code
+    if prod.op_type == "Constant":
+        val = prod.attributes.get("value")
+        code = (
+            9
+            if isinstance(val, bool)
+            else (6 if isinstance(val, int) else (1 if isinstance(val, float) else None))
+        )
+        memo[val_id] = code
+        return code
+    if prod.op_type in _DTYPE_PRESERVING_FIRST_INPUT_OPS and len(prod.inputs) >= 1:
+        code = _infer_graph_value_elem_type(prod.inputs[0], graph, memo)
+        memo[val_id] = code
+        return code
+    return None
+
+
+def _infer_graph_value_rank(val_id: str, graph: LogicalGraph) -> int | None:
+    """Resolve the tensor rank of SSA value ``val_id`` from ``graph.input_specs`` or ``shape_metadata``.
+
+    Args:
+        val_id: SSA input or node identifier.
+        graph: Enclosing ``LogicalGraph``.
+
+    Returns:
+        int | None: Non-negative tensor rank when known, else ``None``.
+    """
+    base_id = val_id.split(":", 1)[0]
+    spec = graph.input_specs.get(base_id)
+    if spec is not None:
+        return len(spec.shape)
+    producer = graph.nodes.get(base_id)
+    if producer is not None and producer.shape_metadata:
+        return len(producer.shape_metadata)
+    return None
+
+
+def _remap_tensor_tree_proxies(tree: TensorTree, remap: Mapping[str, str]) -> TensorTree:
+    """Rewrite ``ProxyTensor`` SSA node IDs in ``tree`` when trailing identity ``Cast`` nodes were elided.
+
+    Args:
+        tree: Output ``TensorTree`` returned by a traced forward pass.
+        remap: Mapping from elided ``Cast`` node IDs to their upstream source SSA IDs.
+
+    Returns:
+        TensorTree: Updated ``TensorTree`` referencing live SSA IDs.
+    """
+    if isinstance(tree, Tensor):
+        if isinstance(tree.data, ProxyTensor) and tree.data.id in remap:
+            new_id = remap[tree.data.id]
+            return Tensor(
+                ProxyTensor(new_id, tree.data.shape, tree.data.dtype, tree.data.sparsity),
+                TensorConfig(tree.shape, tree.dtype, tree.device),
+            )
+        return tree
+    if isinstance(tree, Mapping):
+        return {k: _remap_tensor_tree_proxies(v, remap) for k, v in tree.items()}
+    return tuple(_remap_tensor_tree_proxies(item, remap) for item in tree)
+
+
+def _canonicalize_traced_keras_graph(graph: LogicalGraph) -> dict[str, str]:
     """Normalize traced Keras operator aliases and attributes in ``graph`` to grounded ONNX/custom schemas.
 
     Args:
         graph: Active ``LogicalGraph`` populated during AoT ``TracerSession`` execution.
+
+    Returns:
+        dict[str, str]: Mapping from elided identity ``Cast`` node IDs to their upstream source SSA IDs.
     """
     extra_nodes: dict[str, LogicalNode] = {}
     candidate_str_consts: set[str] = set()
@@ -594,6 +790,14 @@ def _canonicalize_traced_keras_graph(graph: LogicalGraph) -> None:
         if node.op_type == "ConstantOfShape":
             node.domain = "ai.onnx"
             node.attributes = {k: v for k, v in node.attributes.items() if k != "dtype"}
+            continue
+
+        if node.op_type == "Square" and len(node.inputs) >= 1:
+            x_in = node.inputs[0]
+            node.domain = "ai.onnx"
+            node.op_type = "Mul"
+            node.inputs = [x_in, x_in]
+            node.attributes = {}
             continue
 
         if node.op_type == "ReduceWindow":
@@ -628,6 +832,7 @@ def _canonicalize_traced_keras_graph(graph: LogicalGraph) -> None:
         ):
             raw_ax = node.attributes.get("axis", node.attributes.get("axes"))
             keep_flag = 1 if bool(node.attributes.get("keepdims", False)) else 0
+            in_rk = _infer_graph_value_rank(node.inputs[0], graph) if node.inputs else None
             ax_seq: list[int] | None = (
                 [raw_ax]
                 if isinstance(raw_ax, int) and not isinstance(raw_ax, bool)
@@ -637,6 +842,8 @@ def _canonicalize_traced_keras_graph(graph: LogicalGraph) -> None:
                     else None
                 )
             )
+            if ax_seq is not None and in_rk is not None and in_rk > 0:
+                ax_seq = [a + in_rk if a < 0 else a for a in ax_seq]
             red_attrs: dict[str, AttributeValue] = {"keepdims": keep_flag}
             if ax_seq is not None:
                 red_attrs["axes"] = ax_seq
@@ -669,32 +876,26 @@ def _canonicalize_traced_keras_graph(graph: LogicalGraph) -> None:
             ns_list = (
                 [int(d) if isinstance(d, int) and not isinstance(d, bool) else -1 for d in raw_ns]
                 if isinstance(raw_ns, (list, tuple))
-                else [-1]
-            )
-            sh_cid = f"{node.id}_shape"
-            extra_nodes[sh_cid] = LogicalNode(
-                id=sh_cid,
-                op_type="Constant",
-                domain="ai.onnx",
-                inputs=[],
-                outputs=[sh_cid],
-                attributes={"value": ns_list},
-                shape_metadata=(len(ns_list),),
+                else (
+                    [int(raw_ns)]
+                    if isinstance(raw_ns, int) and not isinstance(raw_ns, bool)
+                    else [-1]
+                )
             )
             node.domain = "ai.onnx"
-            node.inputs = [node.inputs[0], sh_cid]
-            node.attributes = {}
+            node.attributes = {"shape": ns_list}
             continue
 
-        if node.op_type == "Cast" and (len(node.inputs) > 1 or "to" not in node.attributes):
-            dt_str = str(node.attributes.get("dtype", "float32"))
-            if len(node.inputs) >= 2 and node.inputs[1] in graph.nodes:
-                c_val = graph.nodes[node.inputs[1]].attributes.get("value")
-                if isinstance(c_val, str):
-                    dt_str = c_val
+        if node.op_type == "Cast":
+            if len(node.inputs) > 1 or "to" not in node.attributes:
+                dt_str = str(node.attributes.get("dtype", "float32"))
+                if len(node.inputs) >= 2 and node.inputs[1] in graph.nodes:
+                    c_val = graph.nodes[node.inputs[1]].attributes.get("value")
+                    if isinstance(c_val, str):
+                        dt_str = c_val
+                node.inputs = [node.inputs[0]]
+                node.attributes = {"to": _ONNX_ELEM_TYPE_CODES.get(dt_str.lower(), 1)}
             node.domain = "ai.onnx"
-            node.inputs = [node.inputs[0]]
-            node.attributes = {"to": _ONNX_ELEM_TYPE_CODES.get(dt_str.lower(), 1)}
             continue
 
         canon_name = _TRACED_OP_ALIASES.get(node.op_type, node.op_type)
@@ -702,14 +903,49 @@ def _canonicalize_traced_keras_graph(graph: LogicalGraph) -> None:
         if isinstance(resolved, Ok):
             node.domain = str(resolved.value[0])
             node.op_type = str(resolved.value[1])
+        if node.op_type in ("Softmax", "Concat") and "axis" in node.attributes and node.inputs:
+            raw_axis = node.attributes.get("axis")
+            in_rk_axis = _infer_graph_value_rank(node.inputs[0], graph)
+            if (
+                isinstance(raw_axis, int)
+                and not isinstance(raw_axis, bool)
+                and raw_axis < 0
+                and in_rk_axis is not None
+                and in_rk_axis > 0
+            ):
+                node.attributes = {**node.attributes, "axis": raw_axis + in_rk_axis}
 
     graph.nodes.update(extra_nodes)
+
+    elem_memo: dict[str, int | None] = {}
+    cast_remap: dict[str, str] = {}
+    for nid, c_node in list(graph.nodes.items()):
+        if c_node.op_type == "Cast" and len(c_node.inputs) == 1:
+            src_id = cast_remap.get(c_node.inputs[0], c_node.inputs[0])
+            raw_to = c_node.attributes.get("to")
+            target_code = (
+                int(raw_to) if isinstance(raw_to, int) and not isinstance(raw_to, bool) else None
+            )
+            src_code = _infer_graph_value_elem_type(src_id, graph, elem_memo)
+            if target_code is not None and src_code == target_code:
+                cast_remap[nid] = src_id
+                for out_name in c_node.outputs:
+                    cast_remap[out_name] = src_id
+                del graph.nodes[nid]
+
+    if cast_remap:
+        for rem_node in graph.nodes.values():
+            rem_node.inputs = [cast_remap.get(inp, inp) for inp in rem_node.inputs]
+        graph.outputs = [cast_remap.get(out_id, out_id) for out_id in graph.outputs]
+
     referenced_ids: set[str] = set(graph.outputs)
     for n_chk in graph.nodes.values():
         referenced_ids.update(n_chk.inputs)
     for str_cid in candidate_str_consts:
         if str_cid not in referenced_ids and str_cid in graph.nodes:
             del graph.nodes[str_cid]
+
+    return cast_remap
 
 
 def _invoke_isolated_layer(isolated: Layer, inputs: tuple[Tensor, ...]) -> NestedTensorLike:
@@ -734,15 +970,15 @@ def _invoke_isolated_layer(isolated: Layer, inputs: tuple[Tensor, ...]) -> Neste
 
 
 def functionalize_keras_layer(
-    layer: Layer,
-) -> Result[CompilerDomainError, FunctionalizedModule[Layer]]:
+    layer: _LayerT,
+) -> Result[CompilerDomainError, FunctionalizedModule[_LayerT]]:
     """Decompose a built stateful OOP ``Layer`` into a pure ``FunctionalizedModule``.
 
     Args:
         layer: Built ``zero_keras.layers.Layer`` (or ``Model``) instance.
 
     Returns:
-        Result[CompilerDomainError, FunctionalizedModule[Layer]]: Functionalized module bundle,
+        Result[CompilerDomainError, FunctionalizedModule[_LayerT]]: Functionalized module bundle,
             or ``Err(InvariantViolationFault)`` if ``layer`` has not been built.
     """
     if not layer.built:
@@ -768,7 +1004,7 @@ def functionalize_keras_layer(
     def _reconstruct(
         params: TensorTree,
         buffers: TensorTree,
-    ) -> Result[CompilerDomainError, Layer]:
+    ) -> Result[CompilerDomainError, _LayerT]:
         """Reconstruct a fresh parameterized ``Layer`` clone without mutating ``layer`` or calling ``__setitem__``.
 
         Args:
@@ -776,7 +1012,7 @@ def functionalize_keras_layer(
             buffers: Non-trainable buffer ``TensorTree`` mapping (flat or nested).
 
         Returns:
-            Result[CompilerDomainError, Layer]: Reconstructed ``Layer`` clone or ``Err``.
+            Result[CompilerDomainError, _LayerT]: Reconstructed ``Layer`` clone or ``Err``.
         """
         if not isinstance(params, Mapping) or not isinstance(buffers, Mapping):
             return Err(
@@ -786,7 +1022,7 @@ def functionalize_keras_layer(
                     context="Expected Mapping TensorTrees for trainable_params and non_trainable_buffers.",
                 )
             )
-        cloned = copy.deepcopy(layer)
+        cloned: _LayerT = copy.deepcopy(layer)
         expected_params = len(cloned.trainable_variables)
         expected_buffers = len(cloned.non_trainable_weights)
 
@@ -837,6 +1073,7 @@ def functionalize_keras_layer(
         out_tree_res = _output_to_tensor_tree(raw_out)
         if isinstance(out_tree_res, Err):
             return out_tree_res
+        out_tree = out_tree_res.value
         from ml_switcheroo_compiler.tracing.state import global_tracing_state
 
         active_g = global_tracing_state.active_graph
@@ -845,12 +1082,14 @@ def functionalize_keras_layer(
             and active_g is not None
             and not str(active_g.name or "").startswith(("vjp_", "jvp_", "grad_"))
         ):
-            _canonicalize_traced_keras_graph(active_g)
+            elided_remap = _canonicalize_traced_keras_graph(active_g)
+            if elided_remap:
+                out_tree = _remap_tensor_tree_proxies(out_tree, elided_remap)
         updated_buffers: dict[str, TensorTree] = {
             f"buffer_{idx}": _extract_var_tensor(v)
             for idx, v in enumerate(isolated.non_trainable_weights)
         }
-        return Ok((out_tree_res.value, updated_buffers))
+        return Ok((out_tree, updated_buffers))
 
     return Ok(
         FunctionalizedModule(
@@ -860,6 +1099,197 @@ def functionalize_keras_layer(
             reconstruct=_reconstruct,
         )
     )
+
+
+def _index_layer_weight_paths(
+    root: Layer,
+) -> dict[str, tuple[bool, str, Tensor]]:
+    """Index trainable weight and non-trainable buffer slots on ``root`` by flat and dotted paths.
+
+    Args:
+        root: Built ``Layer`` or ``Model`` hierarchy.
+
+    Returns:
+        dict[str, tuple[bool, str, Tensor]]: Mapping from slot identifier (``param_i``, ``buffer_j``,
+            or dotted attribute path such as ``fc1.kernel``) to ``(is_trainable, flat_key, tensor)``.
+    """
+    id_to_slot: dict[int, tuple[bool, str, Tensor]] = {}
+    path_to_slot: dict[str, tuple[bool, str, Tensor]] = {}
+
+    for idx, var in enumerate(root.trainable_variables):
+        flat_k = f"param_{idx}"
+        entry = (True, flat_k, _extract_var_tensor(var))
+        id_to_slot[id(var)] = entry
+        path_to_slot[flat_k] = entry
+
+    for idx, buf in enumerate(root.non_trainable_weights):
+        flat_k = f"buffer_{idx}"
+        entry = (False, flat_k, _extract_var_tensor(buf))
+        id_to_slot[id(buf)] = entry
+        path_to_slot[flat_k] = entry
+
+    visited: set[tuple[int, str]] = set()
+
+    def _walk_entry(
+        item: _TrackedEntry | Layer | TensorLike | ConfigValue,
+        cur_path: str,
+    ) -> None:
+        """Register weight leaves or recurse into sublayers and tracked containers at ``cur_path``.
+
+        Args:
+            item: Tracked attribute value, sublayer, or container element.
+            cur_path: Dotted hierarchical path leading to ``item``.
+        """
+        if id(item) in id_to_slot:
+            path_to_slot[cur_path] = id_to_slot[id(item)]
+            return
+        if isinstance(item, Layer):
+            _walk_layer(item, cur_path)
+            return
+        if isinstance(item, Mapping):
+            for mk, mv in item.items():
+                _walk_entry(mv, f"{cur_path}.{mk}")
+            return
+        if isinstance(item, (list, tuple)):
+            for mi, mv in enumerate(item):
+                _walk_entry(mv, f"{cur_path}.{mi}")
+
+    def _walk_layer(cur: Layer, prefix: str) -> None:
+        """Traverse ``cur._tracked_attrs`` and ``cur._extra_sublayers()`` without reflection.
+
+        Args:
+            cur: Current ``Layer`` node.
+            prefix: Dotted path prefix for ``cur`` (empty string at ``root``).
+        """
+        visit_key = (id(cur), prefix)
+        if visit_key in visited:
+            return
+        visited.add(visit_key)
+        for attr_name, attr_val in cur._tracked_attrs.items():
+            child_path = f"{prefix}.{attr_name}" if prefix else attr_name
+            _walk_entry(attr_val, child_path)
+        for extra_idx, extra_sub in enumerate(cur._extra_sublayers()):
+            idx_path = f"{prefix}.{extra_idx}" if prefix else str(extra_idx)
+            layers_path = f"{prefix}.layers.{extra_idx}" if prefix else f"layers.{extra_idx}"
+            name_path = f"{prefix}.{extra_sub.name}" if prefix else extra_sub.name
+            _walk_layer(extra_sub, idx_path)
+            _walk_layer(extra_sub, layers_path)
+            _walk_layer(extra_sub, name_path)
+
+    _walk_layer(root, "")
+    return path_to_slot
+
+
+def hydrate_keras_layer_from_archive(
+    layer: _LayerT,
+    archive: FrozenTensorArchive,
+    mapping: Mapping[str, str],
+    *,
+    transpose_linear: Sequence[str] = (),
+    permute_conv_oihw_to_hwio: Sequence[str] = (),
+) -> Result[CompilerDomainError, _LayerT]:
+    """Hydrate a built ``Layer`` or ``Model`` from a canonical ``FrozenTensorArchive``.
+
+    Resolves both functionalized keys (``param_0``, ``buffer_0``) and dotted sublayer attribute
+    paths (``fc1.kernel``, ``bn.moving_mean``, ``0.kernel``), applies optional 2-D linear transpose
+    or ``OIHW -> HWIO`` 4-D convolution kernel permutation, and returns a pure reconstructed clone
+    via ``functionalize_keras_layer(layer).reconstruct(...)``.
+
+    Args:
+        layer: Built ``zero_keras`` ``Layer`` or ``Model`` template.
+        archive: Immutable ``FrozenTensorArchive`` containing flat ``float`` payloads.
+        mapping: Mapping from target layer weight/buffer slot path to archive entry key.
+        transpose_linear: Optional slot paths or archive keys whose 2-D matrices require ``(1, 0)`` transpose.
+        permute_conv_oihw_to_hwio: Optional slot paths or archive keys whose 4-D conv kernels are stored in ``OIHW``.
+
+    Returns:
+        Result[CompilerDomainError, _LayerT]: ``Ok(hydrated_layer)`` or ``Err(CompilerDomainError)``.
+    """
+    fn_res = functionalize_keras_layer(layer)
+    if isinstance(fn_res, Err):
+        return fn_res
+    fm = fn_res.value
+
+    with EagerMode():
+        slot_index = _index_layer_weight_paths(layer)
+        raw_archive = archive.to_dict()
+        transpose_set = set(transpose_linear)
+        permute_conv_set = set(permute_conv_oihw_to_hwio)
+
+        new_params: dict[str, TensorTree] = (
+            dict(fm.trainable_params) if isinstance(fm.trainable_params, Mapping) else {}
+        )
+        new_buffers: dict[str, TensorTree] = (
+            dict(fm.non_trainable_buffers) if isinstance(fm.non_trainable_buffers, Mapping) else {}
+        )
+
+        for slot_path, archive_key in mapping.items():
+            if slot_path not in slot_index:
+                return Err(
+                    InvariantViolationFault(
+                        subsystem="keras.hydrate",
+                        invariant="known_weight_slot",
+                        context=f"Unknown weight or buffer slot {slot_path!r} on layer {layer.name!r}.",
+                    )
+                )
+            if archive_key not in raw_archive:
+                return Err(
+                    InvariantViolationFault(
+                        subsystem="keras.hydrate",
+                        invariant="archive_key_present",
+                        context=(
+                            f"Archive key {archive_key!r} for slot {slot_path!r} "
+                            "not found in FrozenTensorArchive."
+                        ),
+                    )
+                )
+            is_trainable, flat_key, cur_tensor = slot_index[slot_path]
+            slot_shape = tuple(
+                int(d) for d in cur_tensor.shape if isinstance(d, int) and not isinstance(d, bool)
+            )
+            expected_numel = math.prod(slot_shape) if slot_shape else 1
+            flat_vals = raw_archive[archive_key]
+            if len(flat_vals) != expected_numel:
+                return Err(
+                    InvariantViolationFault(
+                        subsystem="keras.hydrate",
+                        invariant="archive_shape_numel_match",
+                        context=(
+                            f"Archive key {archive_key!r} has {len(flat_vals)} elements, "
+                            f"expected {expected_numel} for slot {slot_path!r} of shape {slot_shape!r}."
+                        ),
+                    )
+                )
+            dt_str = standardize_dtype(cur_tensor.dtype)
+            if (slot_path in transpose_set or archive_key in transpose_set) and len(
+                slot_shape
+            ) == 2:
+                src_2d = (slot_shape[1], slot_shape[0])
+                mat_2d = materialize_archive_tensors(archive, {archive_key: src_2d}, dtype=dt_str)[
+                    archive_key
+                ]
+                hydrated_t = as_eager_tensor(ops.transpose(mat_2d, (1, 0)))
+            elif (slot_path in permute_conv_set or archive_key in permute_conv_set) and len(
+                slot_shape
+            ) == 4:
+                src_oihw = (slot_shape[3], slot_shape[2], slot_shape[0], slot_shape[1])
+                mat_4d = materialize_archive_tensors(
+                    archive, {archive_key: src_oihw}, dtype=dt_str
+                )[archive_key]
+                hydrated_t = permute_4d_conv_kernel(
+                    mat_4d, ConvKernelLayout.OIHW, ConvKernelLayout.HWIO
+                )
+            else:
+                hydrated_t = materialize_archive_tensors(
+                    archive, {archive_key: slot_shape}, dtype=dt_str
+                )[archive_key]
+
+            if is_trainable:
+                new_params[flat_key] = hydrated_t
+            else:
+                new_buffers[flat_key] = hydrated_t
+
+        return fm.reconstruct(new_params, new_buffers)
 
 
 KERAS_FRONTEND_CONTRACT: FrontendDialectContract[
@@ -950,6 +1380,8 @@ __all__ = [
     "KERAS_TENSOR_ISO",
     "SEED_GENERATOR_EQ",
     "build_keras_dialect_law_samples",
+    "concretize_symbolic_keras_input",
     "functionalize_keras_layer",
+    "hydrate_keras_layer_from_archive",
     "verify_keras_frontend_contract",
 ]

@@ -16,7 +16,6 @@ from zero_keras.core_layers import (
     Layer,
     NestedShapeLike,
     NestedTensorLike,
-    Variable,
 )
 from zero_keras.ops.core import as_eager_tensor
 from zero_keras.types import (
@@ -179,7 +178,8 @@ class _BaseConv(Layer):
 
     convolution_op: TensorLike | None = None
     enable_lora: TensorLike | None = None
-    kernel: EvaluatedTensor | Variable | None = None
+    kernel: TensorLike | None = None
+    bias: TensorLike | None = None
 
     def __init__(
         self,
@@ -242,8 +242,8 @@ class _BaseConv(Layer):
         self.activity_regularizer = activity_regularizer
         self.kernel_constraint = kernel_constraint
         self.bias_constraint = bias_constraint
-        self.kernel: EvaluatedTensor | Variable | None = None
-        self.bias: EvaluatedTensor | Variable | None = None
+        self.kernel: TensorLike | None = None
+        self.bias: TensorLike | None = None
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel`` and optional ``bias`` weight variables.
@@ -399,8 +399,8 @@ class _BaseConvTranspose(Layer):
         self.activity_regularizer = activity_regularizer
         self.kernel_constraint = kernel_constraint
         self.bias_constraint = bias_constraint
-        self.kernel: EvaluatedTensor | Variable | None = None
-        self.bias: EvaluatedTensor | Variable | None = None
+        self.kernel: TensorLike | None = None
+        self.bias: TensorLike | None = None
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``kernel`` and optional ``bias`` weight variables.
@@ -535,8 +535,8 @@ class _BaseDepthwiseConv(Layer):
         self.use_bias = use_bias
         self.depthwise_initializer = depthwise_initializer
         self.bias_initializer = bias_initializer
-        self.depthwise_kernel: EvaluatedTensor | Variable | None = None
-        self.bias: EvaluatedTensor | Variable | None = None
+        self.depthwise_kernel: TensorLike | None = None
+        self.bias: TensorLike | None = None
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``depthwise_kernel`` and optional ``bias`` weight variables.
@@ -680,9 +680,9 @@ class _BaseSeparableConv(Layer):
         self.depthwise_initializer = depthwise_initializer
         self.pointwise_initializer = pointwise_initializer
         self.bias_initializer = bias_initializer
-        self.depthwise_kernel: EvaluatedTensor | Variable | None = None
-        self.pointwise_kernel: EvaluatedTensor | Variable | None = None
-        self.bias: EvaluatedTensor | Variable | None = None
+        self.depthwise_kernel: TensorLike | None = None
+        self.pointwise_kernel: TensorLike | None = None
+        self.bias: TensorLike | None = None
 
     def build(self, input_shape: NestedShapeLike) -> None:
         """Create ``depthwise_kernel``, ``pointwise_kernel``, and optional ``bias`` variables.

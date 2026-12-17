@@ -85,6 +85,7 @@ from zero_keras.core_layers import (
     version,
 )
 from zero_keras.initializers import Initializer
+from zero_keras.layers.attention import GroupedQueryAttention
 from zero_keras.losses import Loss
 from zero_keras.metrics import Metric
 from zero_keras.models import Sequential
@@ -95,6 +96,7 @@ __all__ = [
     "DTypePolicy",
     "FloatDTypePolicy",
     "Function",
+    "GroupedQueryAttention",
     "Initializer",
     "Input",
     "InputSpec",

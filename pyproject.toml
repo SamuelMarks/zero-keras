@@ -62,6 +62,7 @@ quiet = false
 color = true
 
 [tool.pytest.ini_options]
+pythonpath = ["src"]
 addopts = "--basetemp=.pytest_tmp --cov=src/zero_keras --cov=scripts --cov-branch --cov-report=term-missing -v"
 testpaths = ["tests"]
 
