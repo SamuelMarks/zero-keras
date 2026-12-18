@@ -11,7 +11,7 @@ import pytest
 from zero_keras import callbacks, layers, losses, metrics, models, ops, optimizers
 from zero_keras.core_layers import Variable
 from zero_keras.ops.core import as_eager_tensor
-from zero_keras.types import ConfigValue, TensorLike
+from zero_keras.types import ConfigValue, TensorIndex, TensorLike
 
 
 def test_losses_remaining_coverage() -> None:
@@ -55,6 +55,18 @@ def test_losses_remaining_coverage() -> None:
     assert losses.sparse_categorical_crossentropy(yt_s, yp_s, ignore_class=2).shape == (2,)
     base_loss = losses.Loss()
     assert base_loss(ops.ones((2,)), ops.ones((2,))) is not None
+    prebound_loss_cfg = {"class_name": "CustomLoss", "config": {}}
+    assert isinstance(
+        losses.deserialize(
+            prebound_loss_cfg,
+            custom_objects={"CustomLoss": losses.MeanAbsoluteError},
+        ),
+        losses.MeanAbsoluteError,
+    )
+    ell_index: TensorIndex = Ellipsis
+    tuple_ell_index: TensorIndex = (Ellipsis, slice(None))
+    assert ops.ones((2, 3))[ell_index].shape == (2, 3)
+    assert ops.ones((2, 3))[tuple_ell_index].shape == (2, 3)
 
 
 def test_metrics_remaining_coverage() -> None:
@@ -95,6 +107,14 @@ def test_metrics_remaining_coverage() -> None:
     assert isinstance(
         metrics.deserialize(
             {"class_name": "CustomMetric", "config": {}},
+            custom_objects={"CustomMetric": metrics.MeanSquaredError},
+        ),
+        metrics.MeanSquaredError,
+    )
+    prebound_metric_cfg = {"class_name": "CustomMetric", "config": {}}
+    assert isinstance(
+        metrics.deserialize(
+            prebound_metric_cfg,
             custom_objects={"CustomMetric": metrics.MeanSquaredError},
         ),
         metrics.MeanSquaredError,

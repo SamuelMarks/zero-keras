@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TypeVar, Union
+from typing import TypeVar, Union, overload
 
 from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.core.tensor import Tensor
@@ -2985,6 +2985,40 @@ def serialize(loss: LossIdentifier) -> ConfigDict | str | None:
     }
 
 
+@overload
+def deserialize(
+    config: LossIdentifier,
+    custom_objects: Mapping[str, CustomLossEntry] | ConfigValue | TensorLike | None = None,
+) -> LossIdentifier:
+    """Deserialize a known loss identifier or configuration dictionary.
+
+    Args:
+        config: Serialized loss configuration dictionary, loss instance, or string name.
+        custom_objects: Optional mapping of custom loss classes or callables.
+
+    Returns:
+        LossIdentifier: Reconstructed loss instance or original configuration.
+    """
+    ...
+
+
+@overload
+def deserialize(
+    config: _LossIdT,
+    custom_objects: Mapping[str, CustomLossEntry] | ConfigValue | TensorLike | None = None,
+) -> LossIdentifier | _LossIdT:
+    """Deserialize an arbitrary pass-through loss configuration object.
+
+    Args:
+        config: Arbitrary pass-through configuration value.
+        custom_objects: Optional mapping of custom loss classes or callables.
+
+    Returns:
+        LossIdentifier | _LossIdT: Reconstructed loss instance or unmodified ``config``.
+    """
+    ...
+
+
 def deserialize(
     config: LossIdentifier | _LossIdT,
     custom_objects: Mapping[str, CustomLossEntry] | ConfigValue | TensorLike | None = None,
@@ -3017,6 +3051,32 @@ def deserialize(
             if cls is not None:
                 return cls(**conf)
     return config
+
+
+@overload
+def get(identifier: LossIdentifier) -> LossIdentifier:
+    """Retrieve a Keras loss object from a standard loss identifier.
+
+    Args:
+        identifier: Loss instance, callable, configuration, or string identifier.
+
+    Returns:
+        LossIdentifier: Resolved loss instance, callable, or ``None``.
+    """
+    ...
+
+
+@overload
+def get(identifier: _LossIdT) -> LossIdentifier | _LossIdT:
+    """Retrieve a Keras loss object or pass through an unrecognized identifier.
+
+    Args:
+        identifier: Arbitrary pass-through identifier value.
+
+    Returns:
+        LossIdentifier | _LossIdT: Resolved loss instance or unmodified ``identifier``.
+    """
+    ...
 
 
 def get(identifier: LossIdentifier | _LossIdT) -> LossIdentifier | _LossIdT:

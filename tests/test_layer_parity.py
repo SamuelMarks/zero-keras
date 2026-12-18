@@ -346,7 +346,7 @@ def test_unsupported_layers_instantiate(tmp_path: Path) -> None:
         Returns:
             OpValue: Scaled array buffer.
         """
-        return np.asarray(t) * 2.0
+        return np.asarray(np.asarray(t, dtype=np.float32) * 2.0, dtype=np.float32)
 
     def _jax_fn(params: ConfigDict | None, t: OpValue) -> OpValue:
         """Add 1.0 to ``t`` to simulate a stateless JAX forward function.
@@ -359,7 +359,7 @@ def test_unsupported_layers_instantiate(tmp_path: Path) -> None:
             OpValue: Shifted array buffer.
         """
         _ = params
-        return np.asarray(t) + 1.0
+        return np.asarray(np.asarray(t, dtype=np.float32) + 1.0, dtype=np.float32)
 
     def _torch_fn(t: OpValue) -> OpValue:
         """Subtract 1.0 from ``t`` to simulate a PyTorch module forward call.
@@ -370,7 +370,7 @@ def test_unsupported_layers_instantiate(tmp_path: Path) -> None:
         Returns:
             OpValue: Shifted array buffer.
         """
-        return np.asarray(t) - 1.0
+        return np.asarray(np.asarray(t, dtype=np.float32) - 1.0, dtype=np.float32)
 
     # Foreign framework wrappers with real callables
     flax_l = layers.FlaxLayer(module=_flax_fn, variables=None)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import math
-from typing import TypeVar, Union
+from typing import TypeVar, Union, overload
 
 from ml_switcheroo_compiler.core.dtype import DType
 
@@ -4639,6 +4639,40 @@ def serialize(metric: MetricIdentifier) -> ConfigDict | str | None:
     }
 
 
+@overload
+def deserialize(
+    config: MetricIdentifier,
+    custom_objects: Mapping[str, CustomMetricEntry] | ConfigValue | TensorLike | None = None,
+) -> MetricIdentifier:
+    """Deserialize a known metric identifier or configuration dictionary.
+
+    Args:
+        config: Serialized metric configuration dictionary, metric instance, or string name.
+        custom_objects: Optional mapping of custom metric classes or callables.
+
+    Returns:
+        MetricIdentifier: Reconstructed metric instance or original configuration.
+    """
+    ...
+
+
+@overload
+def deserialize(
+    config: _MetricIdT,
+    custom_objects: Mapping[str, CustomMetricEntry] | ConfigValue | TensorLike | None = None,
+) -> MetricIdentifier | _MetricIdT:
+    """Deserialize an arbitrary pass-through metric configuration object.
+
+    Args:
+        config: Arbitrary pass-through configuration value.
+        custom_objects: Optional mapping of custom metric classes or callables.
+
+    Returns:
+        MetricIdentifier | _MetricIdT: Reconstructed metric instance or unmodified ``config``.
+    """
+    ...
+
+
 def deserialize(
     config: MetricIdentifier | _MetricIdT,
     custom_objects: Mapping[str, CustomMetricEntry] | ConfigValue | TensorLike | None = None,
@@ -4671,6 +4705,32 @@ def deserialize(
             if cls is not None:
                 return cls(**conf)
     return config
+
+
+@overload
+def get(identifier: MetricIdentifier) -> MetricIdentifier:
+    """Retrieve a Keras metric object from a standard metric identifier.
+
+    Args:
+        identifier: Metric instance, callable, configuration, or string name.
+
+    Returns:
+        MetricIdentifier: Resolved metric instance, string, or ``None``.
+    """
+    ...
+
+
+@overload
+def get(identifier: _MetricIdT) -> MetricIdentifier | _MetricIdT:
+    """Retrieve a Keras metric object or pass through an unrecognized identifier.
+
+    Args:
+        identifier: Arbitrary pass-through identifier value.
+
+    Returns:
+        MetricIdentifier | _MetricIdT: Resolved metric instance or unmodified ``identifier``.
+    """
+    ...
 
 
 def get(identifier: MetricIdentifier | _MetricIdT) -> MetricIdentifier | _MetricIdT:

@@ -7,7 +7,7 @@ all modules in zero_keras without relying on ``typing.Any`` or ``object``.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-import builtins
+from types import EllipsisType
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, Union, runtime_checkable
 
 from ml_switcheroo_compiler.core.dtype import DType
@@ -565,10 +565,10 @@ TensorLike = Union[
 TensorIndex = Union[
     int,
     slice,
-    "builtins.ellipsis",
+    EllipsisType,
     None,
     TensorLike,
-    tuple[Union[int, slice, "builtins.ellipsis", None, TensorLike], ...],
+    tuple[Union[int, slice, EllipsisType, None, TensorLike], ...],
 ]
 
 NestedTensor = Union[
