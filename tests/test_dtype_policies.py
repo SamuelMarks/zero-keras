@@ -167,3 +167,15 @@ def test_dtype_policies_methods() -> None:
     qf = QuantizedFloat8DTypePolicy()
     assert qf.amax_history_length is None
     assert qf.default_amax_history_length is None
+
+    # Verify Tier-0 DType / parse_dtype_result & decode_opt_str integration
+    from ml_switcheroo_types import DType as Tier0DType, Ok, parse_dtype_result as tier0_parse
+
+    assert dtype_policies.DType is Tier0DType
+    assert dtype_policies.parse_dtype_result is tier0_parse
+    assert dtype_policies.parse_dtype_result("complex64") == Ok(Tier0DType.complex64)
+    p_c64 = dtype_policies.DTypePolicy("complex64")
+    assert p_c64.compute_dtype == "complex64"
+    assert p_c64.variable_dtype == "complex64"
+    p_bad_name_cfg = dtype_policies.DTypePolicy.from_config({"name": 123})
+    assert p_bad_name_cfg.name is None

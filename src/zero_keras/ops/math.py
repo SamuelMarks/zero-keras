@@ -1651,6 +1651,157 @@ def trunc(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedT
     return _dispatch_tensor_op("trunc", msc_ops.trunc, (x, *args), kwargs)
 
 
+_LANCZOS_G: float = 7.0
+_LANCZOS_COEFFS: tuple[float, ...] = (
+    0.99999999999980993,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.32342877765313,
+    -176.61502916214059,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.9843695780195716e-6,
+    1.5056327351493116e-7,
+)
+_HALF_LOG_2PI: float = 0.5 * math.log(2.0 * math.pi)
+_LOG_PI: float = math.log(math.pi)
+
+
+def _lanczos_lgamma_pos(z: EvaluatedTensor) -> EvaluatedTensor:
+    """Evaluate ``log(Gamma(z))`` for ``z >= 0.5`` via the 9-term Lanczos series.
+
+    Args:
+        z: Floating-point tensor with all elements ``>= 0.5``.
+
+    Returns:
+        EvaluatedTensor: Element-wise ``log(Gamma(z))`` approximation accurate to ``~1e-14``.
+    """
+    from zero_keras.ops.numpy import full_like
+
+    u = subtract(z, 1.0)
+    acc: EvaluatedTensor = full_like(u, _LANCZOS_COEFFS[0])
+    for idx in builtins.range(1, len(_LANCZOS_COEFFS)):
+        acc = add(acc, divide(_LANCZOS_COEFFS[idx], add(u, float(idx))))
+    t = add(u, _LANCZOS_G + 0.5)
+    return add(
+        subtract(add(_HALF_LOG_2PI, multiply(add(u, 0.5), log(t))), t),
+        log(acc),
+    )
+
+
+def lgamma(x: TensorLike) -> EvaluatedTensor:
+    """Compute the natural logarithm of the absolute value of the Gamma function ``log(|Gamma(x)|)``.
+
+    Uses the 9-term Lanczos approximation on ``x >= 0.5`` combined with Euler's
+    reflection identity ``Gamma(x) * Gamma(1 - x) = pi / sin(pi * x)`` on ``x < 0.5``.
+
+    Args:
+        x: Input tensor or scalar.
+
+    Returns:
+        EvaluatedTensor: Tensor with the same shape as ``x`` and a floating-point dtype.
+    """
+    from zero_keras.ops.core import _contains_keras_tensor, cast, dtype as _ops_dtype
+    from zero_keras.ops.numpy import less, where, zeros_like
+
+    orig_dt = _ops_dtype(x)
+    work_dt = "float64" if orig_dt == "float64" else "float32"
+    out_dt = orig_dt if orig_dt in ("float16", "bfloat16", "float32", "float64") else "float32"
+    z = cast(x, work_dt)
+    if _contains_keras_tensor(z):
+        return cast(multiply(zeros_like(z), 1.0), out_dt)
+    need_reflect = less(z, 0.5)
+    z_pos = where(need_reflect, subtract(1.0, z), z)
+    lg_pos = _lanczos_lgamma_pos(z_pos)
+    sin_term = abs(sin(multiply(math.pi, z)))
+    lg_reflected = subtract(subtract(_LOG_PI, log(sin_term)), lg_pos)
+    res = where(need_reflect, lg_reflected, lg_pos)
+    return cast(res, out_dt) if out_dt != work_dt else res
+
+
+def gammainc(x1: TensorLike, x2: TensorLike) -> EvaluatedTensor:
+    """Compute the regularized lower incomplete gamma function ``P(x1, x2)``.
+
+    Evaluates ``P(a, x) = (1 / Gamma(a)) * integral_0^x t^(a - 1) * exp(-t) dt``
+    using the power-series expansion for ``x < a + 1`` and Legendre's continued
+    fraction via Modified Lentz iteration for ``x >= a + 1``.
+
+    Args:
+        x1: Tensor containing the positive shape parameter ``a``.
+        x2: Tensor containing the non-negative upper integration limit ``x`` (broadcast-compatible with ``x1``).
+
+    Returns:
+        EvaluatedTensor: Regularized lower incomplete gamma values in ``[0, 1]`` (or ``NaN`` outside domain).
+    """
+    from zero_keras.ops.core import _contains_keras_tensor, cast, dtype as _ops_dtype
+    from zero_keras.ops.numpy import (
+        clip,
+        equal,
+        full_like,
+        less,
+        less_equal,
+        logical_or,
+        ones_like,
+        where,
+        zeros_like,
+    )
+
+    dt1, dt2 = _ops_dtype(x1), _ops_dtype(x2)
+    work_dt = "float64" if "float64" in (dt1, dt2) else "float32"
+    out_dt = (
+        work_dt
+        if work_dt == "float64"
+        else (dt1 if dt1 in ("float16", "bfloat16") and dt1 == dt2 else "float32")
+    )
+    a_raw = cast(x1, work_dt)
+    x_raw = cast(x2, work_dt)
+    bcast_zero = zeros_like(add(a_raw, x_raw))
+    if _contains_keras_tensor((a_raw, x_raw)):
+        return cast(bcast_zero, out_dt)
+
+    a = add(a_raw, bcast_zero)
+    x = add(x_raw, bcast_zero)
+    invalid = logical_or(less_equal(a, 0.0), less(x, 0.0))
+    is_zero = equal(x, 0.0)
+    safe_a = where(invalid, ones_like(a), a)
+    safe_x = where(logical_or(invalid, is_zero), ones_like(x), x)
+
+    log_pref = subtract(subtract(multiply(safe_a, log(safe_x)), safe_x), lgamma(safe_a))
+    pref = exp(log_pref)
+
+    ap: EvaluatedTensor = safe_a
+    term: EvaluatedTensor = divide(ones_like(safe_a), safe_a)
+    series_sum: EvaluatedTensor = term
+    for _ in builtins.range(60):
+        ap = add(ap, 1.0)
+        term = divide(multiply(term, safe_x), ap)
+        series_sum = add(series_sum, term)
+    p_series = multiply(pref, series_sum)
+
+    tiny = 1e-30
+    tiny_t = full_like(safe_a, tiny)
+    b_cf: EvaluatedTensor = subtract(add(safe_x, 1.0), safe_a)
+    c_cf: EvaluatedTensor = full_like(safe_a, 1.0 / tiny)
+    d_cf: EvaluatedTensor = divide(1.0, where(less(abs(b_cf), tiny), tiny_t, b_cf))
+    h_cf: EvaluatedTensor = d_cf
+    for step in builtins.range(1, 61):
+        f_step = float(step)
+        an = multiply(-f_step, subtract(f_step, safe_a))
+        b_cf = add(b_cf, 2.0)
+        d_cf = add(multiply(an, d_cf), b_cf)
+        d_cf = where(less(abs(d_cf), tiny), tiny_t, d_cf)
+        c_cf = add(b_cf, divide(an, c_cf))
+        c_cf = where(less(abs(c_cf), tiny), tiny_t, c_cf)
+        d_cf = divide(1.0, d_cf)
+        h_cf = multiply(h_cf, multiply(d_cf, c_cf))
+    p_cf = subtract(1.0, multiply(pref, h_cf))
+
+    res = clip(where(less(safe_x, add(safe_a, 1.0)), p_series, p_cf), 0.0, 1.0)
+    res = where(is_zero, zeros_like(res), res)
+    res = where(invalid, full_like(res, float("nan")), res)
+    return cast(res, out_dt) if out_dt != work_dt else res
+
+
 def var(
     x: TensorLike,
     axis: TensorLike | None = None,
@@ -1721,12 +1872,14 @@ __all__ = [
     "fmax",
     "fmin",
     "fmod",
+    "gammainc",
     "gcd",
     "heaviside",
     "hypot",
     "i0",
     "lcm",
     "ldexp",
+    "lgamma",
     "log",
     "log10",
     "log1p",

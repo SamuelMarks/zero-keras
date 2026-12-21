@@ -554,7 +554,7 @@ def test_rotary_embedding_rmsnorm_zero_centered_and_gqa_configs() -> None:
 
 def test_rmsnorm_rotary_gqa_zero_forbidden_ops_and_all_23_backends_codegen() -> None:
     """Verify ``RMSNormalization + RotaryEmbedding + GroupedQueryAttention`` IR invariants and all 23 backends."""
-    assert keras.__version__ == "3.15.1"
+    assert keras.__version__ == "3.16.0"
     block = _DecoderAttentionBlock(d_model=8, max_seq_len=8)
     x = generate_seeded_tensor((2, 4, 8), seed=42, scale=0.25)
     _ = block(x)

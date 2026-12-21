@@ -20,6 +20,7 @@ ALLOWED_3RD_PARTY: frozenset[str] = frozenset(
     {
         "ml_switcheroo_compiler",
         "ml_switcheroo_ir",
+        "ml_switcheroo_types",
         "pydantic",
         "zero_keras",
     }

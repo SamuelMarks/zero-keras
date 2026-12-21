@@ -12,7 +12,7 @@
 
 ## System Architecture & Purpose
 
-**zero-keras** is a 1:1 API-compatible shell for the Keras framework. It exists to provide the exact same user-facing frontend API, abstractions, and syntactic sugar as native Keras, but it routes all underlying mathematical operations, automatic differentiation, and graph execution down to the unified [`ml-switcheroo-compiler`](https://github.com/SamuelMarks/ml-switcheroo-compiler) backend. This repository is nearing **100% Keras API, math, and semantics conformance**, with a few minor gaps (e.g., specific metric configurations) currently raising `NotImplementedError`.
+**zero-keras** (`v3.16.0`) is a 1:1 API-compatible shell for the Keras 3.16.0 framework. It exists to provide the exact same user-facing frontend API, abstractions, and syntactic sugar as native Keras, but it routes all underlying mathematical operations, automatic differentiation, and graph execution down to the unified [`ml-switcheroo-compiler`](https://github.com/SamuelMarks/ml-switcheroo-compiler) backend. This repository maintains **100% Keras 3.16.0 snapshot API conformance** (`689/689` tracked endpoints in `ml-ecosystem-snapshots`).
 
 This architectural split allows developers to write standard Keras code while taking advantage of our compiler's multiple internal execution backends (`numpy`, `jax`, `mlx`, `cupy`, `dusk`, `torch`). 
 

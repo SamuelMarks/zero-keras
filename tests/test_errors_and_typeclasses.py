@@ -4,13 +4,38 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ml_switcheroo_compiler.core.device import Device, DeviceType
-from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.device import Device
 from ml_switcheroo_compiler.core.errors import InvariantViolationFault
-from ml_switcheroo_ir.typeclasses import (
+from ml_switcheroo_types import (
+    DEVICE_EQ,
+    DEVICE_HASH,
+    DEVICE_ORD,
+    DEVICE_STR_CODEC,
+    DTYPE_EQ,
+    DTYPE_HASH,
+    DTYPE_ORD,
+    DTYPE_STR_CODEC,
+    ConvKernelLayout,
+    DType,
+    Device as Tier0Device,
+    DeviceType,
+    SpatialLayout,
+    StateParadigm,
+    parse_canonical_axis,
+    parse_dtype_result,
+    parse_non_negative_float,
+    parse_seed_u32,
+    parse_unit_interval_float,
+    tuple_eq,
+    tuple_ord,
+    validate_concrete_shape,
+)
+import ml_switcheroo_types.typeclasses.codec as mst_codec
+from ml_switcheroo_types import (
     CodecError,
     Err,
     Invalid,
+    JsonValue,
     NonEmpty,
     Ok,
     Ordering,
@@ -39,6 +64,7 @@ from zero_keras.errors import (
     ZeroKerasValueError,
     fault_to_exception,
     format_zero_keras_domain_error,
+    identifier_error_to_fault,
     raise_on_fault,
     raise_on_invalid,
 )
@@ -46,6 +72,8 @@ from zero_keras.ops.core import as_eager_tensor
 from zero_keras.tensors import KerasTensor, TensorShape, Variable
 from zero_keras.typeclasses import (
     COMPILER_TENSOR_EQ,
+    INT_EQ,
+    INT_ORD,
     KERAS_DEVICE_CODEC,
     KERAS_DEVICE_WIRE_CODEC,
     KERAS_DTYPE_CODEC,
@@ -61,6 +89,7 @@ from zero_keras.typeclasses import (
     TENSOR_SHAPE_MONOID,
     TENSOR_SHAPE_ORD,
     VARIABLE_EQ,
+    decode_numeric_list,
     decode_opt_bool,
     decode_opt_float,
     decode_opt_int,
@@ -68,11 +97,11 @@ from zero_keras.typeclasses import (
     decode_opt_str,
     decode_req_float,
     decode_req_int,
+    decode_req_str,
     parse_keras_device_wire,
     parse_keras_dtype_wire,
 )
 from zero_keras.types import (
-    ConfigDict,
     parse_axes,
     parse_dtype_str,
     parse_int_shape,
@@ -264,14 +293,48 @@ def test_dtype_device_and_config_codecs() -> None:
     assert KERAS_DEVICE_CODEC.encode("") == Device(DeviceType.CPU, 0)
     assert KERAS_DEVICE_CODEC.decode(Device(DeviceType.GPU, 1)) == Ok("gpu:1")
 
-    assert KERAS_DEVICE_WIRE_CODEC.encode(Device(DeviceType.WEBGPU, 0)) == "webgpu:0"
-    assert parse_keras_device_wire("cpu") == Ok(Device(DeviceType.CPU, 0))
-    assert parse_keras_device_wire("gpu:1") == Ok(Device(DeviceType.GPU, 1))
-    assert parse_keras_device_wire("cuda:0") == Ok(Device(DeviceType.GPU, 0))
-    assert parse_keras_device_wire("webgpu:3") == Ok(Device(DeviceType.WEBGPU, 3))
+    assert KERAS_DEVICE_WIRE_CODEC is DEVICE_STR_CODEC
+    assert KERAS_DTYPE_WIRE_CODEC is DTYPE_STR_CODEC
+    assert (
+        KERAS_DEVICE_WIRE_CODEC.encode(Tier0Device(device_type=DeviceType.WEBGPU, index=0))
+        == "webgpu:0"
+    )
+    assert parse_keras_device_wire("cpu") == Ok(Tier0Device(device_type=DeviceType.CPU, index=0))
+    assert parse_keras_device_wire("gpu:1") == Ok(Tier0Device(device_type=DeviceType.GPU, index=1))
+    assert parse_keras_device_wire("cuda:0") == Ok(
+        Tier0Device(device_type=DeviceType.CUDA, index=0)
+    )
+    assert parse_keras_device_wire("tpu:0") == Ok(Tier0Device(device_type=DeviceType.TPU, index=0))
+    assert parse_keras_device_wire("webgpu:3") == Ok(
+        Tier0Device(device_type=DeviceType.WEBGPU, index=3)
+    )
+    assert KERAS_DEVICE_CODEC.encode("cuda:0") == Device(DeviceType.GPU, 0)
     assert isinstance(parse_keras_device_wire("   "), Err)
     assert isinstance(parse_keras_device_wire("gpu:notanint"), Err)
-    assert isinstance(parse_keras_device_wire("tpu:0"), Err)
+    assert isinstance(parse_keras_device_wire("unknown_backend_xyz:0"), Err)
+
+    # Verify Tier-0 witness identity & laws for DTYPE_*, DEVICE_*, tuple_eq, tuple_ord
+    assert DTYPE_EQ.eq(DType.float32, DType.float32)
+    assert DTYPE_ORD.compare(DType.bool, DType.int64) in (Ordering.LT, Ordering.GT)
+    assert isinstance(DTYPE_HASH.hash_value(DType.float32), int)
+    d_cpu = Tier0Device(device_type=DeviceType.CPU, index=0)
+    d_gpu = Tier0Device(device_type=DeviceType.GPU, index=1)
+    assert DEVICE_EQ.eq(d_cpu, d_cpu)
+    assert DEVICE_ORD.compare(d_cpu, d_gpu) is Ordering.LT
+    assert isinstance(DEVICE_HASH.hash_value(d_cpu), int)
+    assert tuple_eq(INT_EQ).eq((1, 2), (1, 2))
+    assert tuple_ord(INT_ORD).compare((1, 2), (1, 3)) is Ordering.LT
+
+    # Verify identity re-exports of Tier-0 config decoders
+    assert decode_req_int is mst_codec.decode_req_int
+    assert decode_opt_int is mst_codec.decode_opt_int
+    assert decode_req_float is mst_codec.decode_req_float
+    assert decode_opt_float is mst_codec.decode_opt_float
+    assert decode_req_str is mst_codec.decode_req_str
+    assert decode_opt_str is mst_codec.decode_opt_str
+    assert decode_opt_bool is mst_codec.decode_opt_bool
+    assert decode_opt_shape is mst_codec.decode_opt_shape
+    assert decode_numeric_list is mst_codec.decode_numeric_list
 
     # Metric logs and loss tuple monoids
     m_empty = METRIC_LOGS_MONOID.empty()
@@ -287,7 +350,7 @@ def test_dtype_device_and_config_codecs() -> None:
     assert LOSS_TUPLE_MONOID.semigroup.combine(LOSS_TUPLE_MONOID.empty(), (t_loss,)) == (t_loss,)
 
     # ConfigDict decoders (all Ok and Err branches)
-    cfg: ConfigDict = {
+    cfg: dict[str, JsonValue] = {
         "units": 16,
         "flag": True,
         "rate": 0.25,
@@ -296,6 +359,8 @@ def test_dtype_device_and_config_codecs() -> None:
         "none_val": None,
         "shape": [None, 8],
         "bad_shape_elem": [4, True],
+        "weights_list": [0.1, 2, 0.5],
+        "bad_weights_list": [0.1, "bad"],
     }
     assert decode_req_int(cfg, "units") == Ok(16)
     assert isinstance(decode_req_int(cfg, "missing"), Err)
@@ -320,6 +385,10 @@ def test_dtype_device_and_config_codecs() -> None:
     assert decode_opt_bool(cfg, "missing", default=True) == Ok(True)
     assert isinstance(decode_opt_bool(cfg, "units"), Err)
 
+    assert decode_req_str(cfg, "label") == Ok("dense_0")
+    assert isinstance(decode_req_str(cfg, "missing"), Err)
+    assert isinstance(decode_req_str(cfg, "units"), Err)
+
     assert decode_opt_str(cfg, "label") == Ok("dense_0")
     assert decode_opt_str(cfg, "missing", default="fallback") == Ok("fallback")
     assert isinstance(decode_opt_str(cfg, "units"), Err)
@@ -328,6 +397,9 @@ def test_dtype_device_and_config_codecs() -> None:
     assert decode_opt_shape(cfg, "missing") == Ok(None)
     assert isinstance(decode_opt_shape(cfg, "bad_shape_elem"), Err)
     assert isinstance(decode_opt_shape(cfg, "units"), Err)
+
+    assert decode_numeric_list(cfg, "weights_list") == Ok((0.1, 2.0, 0.5))
+    assert isinstance(decode_numeric_list(cfg, "bad_weights_list"), Err)
 
 
 def test_boundary_parsers_in_types() -> None:
@@ -345,6 +417,7 @@ def test_boundary_parsers_in_types() -> None:
     assert parse_axes(True) == (1,)
     assert parse_axes(-1, rank=3) == (2,)
     assert parse_axes((-2, 0), rank=4) == (2, 0)
+    assert parse_axes((-9, 9), rank=2) == (-7, 9)
     assert parse_axes(1, rank=None) == (1,)
 
     @dataclass(frozen=True)
@@ -360,3 +433,22 @@ def test_boundary_parsers_in_types() -> None:
     assert parse_dtype_str(_PolicyStub("float16", "float16", "float16")) == "float16"
     assert parse_dtype_str("  FLOAT32 ") == "float32"
     assert parse_dtype_str("   ", default="int32") == "int32"
+    with pytest.raises(ValueError):
+        parse_dtype_str("not_a_real_dtype_xyz")
+
+    # Tier-0 refinement smart constructors & identifier fault lifting
+    assert isinstance(validate_concrete_shape((2, 4)), Valid)
+    assert parse_canonical_axis(-1, 4) == Ok(3)
+    assert parse_non_negative_float(0.0) == Ok(0.0)
+    assert parse_unit_interval_float(0.5) == Ok(0.5)
+    assert parse_seed_u32(123) == Ok(123)
+    assert parse_dtype_result("bfloat16") == Ok(DType.bfloat16)
+    assert SpatialLayout.NHWC.value == "NHWC"
+    assert ConvKernelLayout.HWIO.value == "HWIO"
+    assert StateParadigm.STATEFUL_OOP.value == "stateful_oop"
+
+    bad_unit = parse_unit_interval_float(1.5)
+    assert isinstance(bad_unit, Err)
+    lifted_fault = identifier_error_to_fault(bad_unit.error, "Dropout", "rate")
+    assert isinstance(lifted_fault, ConfigurationFault)
+    assert "Dropout" in format_zero_keras_domain_error(lifted_fault)

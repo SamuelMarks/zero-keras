@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections.abc import ItemsView, Iterator, KeysView, Mapping, ValuesView
 from typing import TypeVar, Union
 
+from ml_switcheroo_types import DType, JsonValue, Ok, parse_dtype_result
+from ml_switcheroo_types.typeclasses.codec import decode_opt_str
+
 from zero_keras import ops
 from zero_keras.types import ConfigDict, ConfigValue, DTypeLike, TensorLike, parse_dtype_str
 
@@ -12,6 +15,25 @@ _PolicySelfT = TypeVar("_PolicySelfT", bound="DTypePolicy")
 _FloatPolicySelfT = TypeVar("_FloatPolicySelfT", bound="FloatDTypePolicy")
 _PolicyMapSelfT = TypeVar("_PolicyMapSelfT", bound="DTypePolicyMap")
 _QuantPolicySelfT = TypeVar("_QuantPolicySelfT", bound="QuantizedDTypePolicy")
+
+
+def _decode_policy_name_field(
+    config: Mapping[str, PolicyValue | ConfigValue],
+) -> str | None:
+    """Decode optional ``"name"`` string field from a policy configuration mapping via ``decode_opt_str``.
+
+    Args:
+        config: Policy configuration dictionary.
+
+    Returns:
+        str | None: Decoded policy name string, or ``None`` if absent or non-string.
+    """
+    raw = config.get("name")
+    json_entry: dict[str, JsonValue] = {
+        "name": raw if isinstance(raw, (str, int, float, bool)) else None
+    }
+    decoded = decode_opt_str(json_entry, "name")
+    return decoded.value if isinstance(decoded, Ok) else None
 
 
 def _parse_policy_dtypes(name: str | None) -> tuple[str | None, str | None, str | None]:
@@ -31,14 +53,16 @@ def _parse_policy_dtypes(name: str | None) -> tuple[str | None, str | None, str 
         return "float16", "float32", None
     if norm == "mixed_bfloat16":
         return "bfloat16", "float32", None
-    if norm in ("float16", "float32", "float64", "bfloat16", "int32", "int64", "uint8", "bool"):
-        return norm, norm, None
     if "_from_" in norm:
         q_mode, source_policy = norm.split("_from_", 1)
         src_comp, src_var, _ = _parse_policy_dtypes(source_policy)
         return src_comp or "float32", src_var or "float32", q_mode
     if norm in ("int8", "int4", "float8", "gptq", "awq"):
         return "float32", "float32", norm
+    parsed_dt = parse_dtype_result(norm)
+    if isinstance(parsed_dt, Ok):
+        dt_val = str(parsed_dt.value.value)
+        return dt_val, dt_val, None
     return None, None, None
 
 
@@ -149,9 +173,7 @@ class DTypePolicy:
         Returns:
             _PolicySelfT: Reconstructed policy instance.
         """
-        name_val = config.get("name")
-        name = str(name_val) if isinstance(name_val, str) else None
-        return cls(name=name)
+        return cls(name=_decode_policy_name_field(config))
 
 
 class FloatDTypePolicy(DTypePolicy):
@@ -197,9 +219,7 @@ class FloatDTypePolicy(DTypePolicy):
         Returns:
             _FloatPolicySelfT: Reconstructed policy instance.
         """
-        name_val = config.get("name")
-        name = str(name_val) if isinstance(name_val, str) else None
-        return cls(name=name)
+        return cls(name=_decode_policy_name_field(config))
 
 
 PolicyValue = Union[DTypePolicy, str, ConfigDict, None]
@@ -313,9 +333,7 @@ class DTypePolicyMap:
         default_policy: PolicyValue = (
             raw_dp if isinstance(raw_dp, (DTypePolicy, str, dict)) else None
         )
-        name_val = config.get("name")
-        name = str(name_val) if isinstance(name_val, str) else None
-        return cls(default_policy=default_policy, name=name)
+        return cls(default_policy=default_policy, name=_decode_policy_name_field(config))
 
     def get(self, key: str, default: PolicyValue = None) -> PolicyValue:
         """Look up ``key`` in the policy map with fallback.
@@ -497,9 +515,7 @@ class QuantizedDTypePolicy(DTypePolicy):
         Returns:
             _QuantPolicySelfT: Reconstructed policy.
         """
-        name_val = config.get("name")
-        name = str(name_val) if isinstance(name_val, str) else None
-        return cls(name=name)
+        return cls(name=_decode_policy_name_field(config))
 
     def get_config(self) -> ConfigDict:
         """Return serializable configuration dictionary.
@@ -636,6 +652,7 @@ def serialize(policy: PolicyValue | DTypePolicyMap) -> PolicyValue | DTypePolicy
 
 
 __all__ = [
+    "DType",
     "DTypePolicy",
     "DTypePolicyMap",
     "FloatDTypePolicy",
@@ -643,5 +660,6 @@ __all__ = [
     "QuantizedFloat8DTypePolicy",
     "deserialize",
     "get",
+    "parse_dtype_result",
     "serialize",
 ]

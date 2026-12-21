@@ -15,10 +15,11 @@ from ml_switcheroo_compiler.core.errors import (
     CompilerDomainError,
     format_compiler_domain_error,
 )
-from ml_switcheroo_ir.typeclasses import (
+from ml_switcheroo_types import (
     CodecError,
     Eq,
     Err,
+    IdentifierParseError,
     Invalid,
     NonEmpty,
     Pretty,
@@ -254,6 +255,24 @@ def raise_on_invalid(val: Validation[NonEmpty[ZeroKerasDomainError], _T]) -> _T:
     return val.value
 
 
+def identifier_error_to_fault(
+    err: IdentifierParseError,
+    component: str,
+    parameter: str,
+) -> ConfigurationFault:
+    """Lift a Tier-0 ``IdentifierParseError`` into a ``ConfigurationFault`` variant.
+
+    Args:
+        err: Tier-0 ``IdentifierParseError`` returned by a refinement parser.
+        component: Keras component or class name rejecting the input.
+        parameter: Parameter name that failed validation.
+
+    Returns:
+        ConfigurationFault: Structured ``ZeroKerasDomainError`` configuration fault.
+    """
+    return ConfigurationFault(component=component, parameter=parameter, reason=err.reason)
+
+
 __all__ = [
     "AxisBoundsFault",
     "CompilerUpstreamFault",
@@ -275,6 +294,7 @@ __all__ = [
     "ZeroKerasValueError",
     "fault_to_exception",
     "format_zero_keras_domain_error",
+    "identifier_error_to_fault",
     "raise_on_fault",
     "raise_on_invalid",
 ]

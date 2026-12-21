@@ -11,6 +11,7 @@ from ml_switcheroo_compiler.core.tensor import Tensor
 from ml_switcheroo_compiler.ops import text as msc_text
 from ml_switcheroo_compiler.ops.vision import color as msc_color
 from ml_switcheroo_compiler.ops.vision import mixing as msc_mixing
+from ml_switcheroo_types import Err, parse_unit_interval_float
 
 from zero_keras import ops
 from zero_keras import random as rnd
@@ -4822,3 +4823,317 @@ class RandomWidth(Layer):
         w = int(in_dims[-2] or 1)
         new_w = max(1, int(round(w * scale)))
         return Resizing(h, new_w, interpolation=self.interpolation)(t)
+
+
+class Mosaic(_ImageAugmentationLayer):
+    """Mosaic 2x2 grid image, label, and bounding-box data augmentation layer.
+
+    For every image in a batch, ``Mosaic`` samples 3 partner images from the batch,
+    arranges the 4 images in a 2x2 mosaic split at a randomly sampled center
+    fraction ``(cx, cy)`` within ``offset``, mixes classification labels
+    proportionally to quadrant areas, and clips/merges ``xyxy`` bounding boxes
+    when present.
+    """
+
+    def __init__(
+        self,
+        offset: float | Sequence[float] = (0.25, 0.75),
+        seed: int | ConfigValue | TensorLike | None = None,
+        bounding_box_format: str | None = None,
+        data_format: str | None = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
+        """Initialize the ``Mosaic`` augmentation layer.
+
+        Args:
+            offset: Float in ``[0, 1]`` or ``(lower, upper)`` pair controlling mosaic center placement.
+            seed: Optional integer random seed or SeedGenerator instance.
+            bounding_box_format: Bounding box coordinate format (e.g. ``"xyxy"``); required when boxes are passed.
+            data_format: Image channel layout ``"channels_last"`` or ``"channels_first"``.
+            **kwargs: Base ``Layer`` keyword arguments.
+
+        Raises:
+            ValueError: If ``offset`` or ``data_format`` is out of range or invalid.
+        """
+        from zero_keras import config as zk_config
+
+        if isinstance(offset, Sequence) and not isinstance(offset, (str, bytes)):
+            if len(offset) != 2:
+                raise ValueError(f"`offset` sequence must have length 2, got {offset!r}.")
+            low_res = parse_unit_interval_float(offset[0])
+            high_res = parse_unit_interval_float(offset[1])
+            if (
+                isinstance(low_res, Err)
+                or isinstance(high_res, Err)
+                or float(low_res.value) > float(high_res.value)
+            ):
+                raise ValueError(
+                    f"`offset` bounds must satisfy 0.0 <= lower <= upper <= 1.0, got {offset!r}."
+                )
+            resolved_offset: tuple[float, float] = (float(low_res.value), float(high_res.value))
+        else:
+            scalar_val = offset if isinstance(offset, (int, float)) else -1.0
+            hi_res = parse_unit_interval_float(scalar_val)
+            if isinstance(hi_res, Err):
+                raise ValueError(f"`offset` float must lie in [0.0, 1.0], got {offset!r}.")
+            resolved_offset = (0.0, float(hi_res.value))
+
+        resolved_fmt = (
+            (zk_config.image_data_format() if data_format is None else data_format).lower().strip()
+        )
+        if resolved_fmt not in ("channels_last", "channels_first"):
+            raise ValueError(f"Invalid `data_format`: {data_format!r}.")
+
+        super().__init__(**kwargs)
+        self.offset: tuple[float, float] = resolved_offset
+        self.seed: int | None = _to_opt_int(seed)
+        self.bounding_box_format: str | None = bounding_box_format
+        self.data_format: str = resolved_fmt
+        self._rng: py_random.Random = py_random.Random(self.seed if self.seed is not None else 42)
+
+    def _assemble_mosaic_batch(
+        self,
+        images: EvaluatedTensor,
+    ) -> tuple[EvaluatedTensor, list[tuple[int, int, int, int, int, int, int, int]]]:
+        """Assemble 2x2 mosaic images across a 4-D batch tensor.
+
+        Args:
+            images: Concrete 4-D batch image tensor in ``self.data_format``.
+
+        Returns:
+            tuple[EvaluatedTensor, list[tuple[int, int, int, int, int, int, int, int]]]:
+                ``(mosaic_images, recipes)`` where each recipe stores ``(b0, b1, b2, b3, cy, cx, H, W)``.
+        """
+        is_cf = self.data_format == "channels_first"
+        img_cl = ops.transpose(images, (0, 2, 3, 1)) if is_cf else images
+        shape_cl = parse_int_shape(img_cl.shape)
+        batch_n, h_dim, w_dim, c_dim = shape_cl[0], shape_cl[1], shape_cl[2], shape_cl[3]
+
+        low, high = self.offset
+        mosaic_samples: list[EvaluatedTensor] = []
+        recipes: list[tuple[int, int, int, int, int, int, int, int]] = []
+
+        for b0 in range(batch_n):
+            b1 = self._rng.randrange(batch_n)
+            b2 = self._rng.randrange(batch_n)
+            b3 = self._rng.randrange(batch_n)
+            cx_f = self._rng.uniform(low, high)
+            cy_f = self._rng.uniform(low, high)
+            cy = min(max(int(round(cy_f * h_dim)), 0), h_dim)
+            cx = min(max(int(round(cx_f * w_dim)), 0), w_dim)
+            recipes.append((b0, b1, b2, b3, cy, cx, h_dim, w_dim))
+
+            top_row = ops.concatenate(
+                [
+                    img_cl[b0 : b0 + 1, 0:cy, 0:cx, 0:c_dim],
+                    img_cl[b1 : b1 + 1, 0:cy, cx:w_dim, 0:c_dim],
+                ],
+                axis=2,
+            )
+            bot_row = ops.concatenate(
+                [
+                    img_cl[b2 : b2 + 1, cy:h_dim, 0:cx, 0:c_dim],
+                    img_cl[b3 : b3 + 1, cy:h_dim, cx:w_dim, 0:c_dim],
+                ],
+                axis=2,
+            )
+            mosaic_samples.append(ops.concatenate([top_row, bot_row], axis=1))
+
+        out_cl = (
+            mosaic_samples[0]
+            if len(mosaic_samples) == 1
+            else ops.concatenate(mosaic_samples, axis=0)
+        )
+        out_final = ops.transpose(out_cl, (0, 3, 1, 2)) if is_cf else out_cl
+        return out_final, recipes
+
+    def _mix_mosaic_labels(
+        self,
+        labels: EvaluatedTensor,
+        recipes: list[tuple[int, int, int, int, int, int, int, int]],
+    ) -> EvaluatedTensor:
+        """Mix classification labels proportionally to the 4 mosaic quadrant areas.
+
+        Args:
+            labels: Ground-truth batch label tensor of shape ``(B, ...)``.
+            recipes: Per-sample ``(b0, b1, b2, b3, cy, cx, H, W)`` mosaic recipes.
+
+        Returns:
+            EvaluatedTensor: Area-weighted mixed label tensor.
+        """
+        lbl_f = ops.cast(labels, "float32")
+        mixed_rows: list[EvaluatedTensor] = []
+        for b0, b1, b2, b3, cy, cx, h_dim, w_dim in recipes:
+            area = float(max(h_dim * w_dim, 1))
+            w0 = float(cy * cx) / area
+            w1 = float(cy * (w_dim - cx)) / area
+            w2 = float((h_dim - cy) * cx) / area
+            w3 = float((h_dim - cy) * (w_dim - cx)) / area
+            l0 = ops.take(lbl_f, [b0], axis=0)
+            l1 = ops.take(lbl_f, [b1], axis=0)
+            l2 = ops.take(lbl_f, [b2], axis=0)
+            l3 = ops.take(lbl_f, [b3], axis=0)
+            row = ops.add(
+                ops.add(ops.multiply(l0, w0), ops.multiply(l1, w1)),
+                ops.add(ops.multiply(l2, w2), ops.multiply(l3, w3)),
+            )
+            mixed_rows.append(row)
+        return mixed_rows[0] if len(mixed_rows) == 1 else ops.concatenate(mixed_rows, axis=0)
+
+    def _mix_bounding_boxes(
+        self,
+        bboxes: Mapping[str, TensorLike],
+        recipes: list[tuple[int, int, int, int, int, int, int, int]],
+    ) -> dict[str, TensorLike]:
+        """Clip and merge ``xyxy`` bounding boxes across the 4 mosaic quadrants.
+
+        Args:
+            bboxes: Bounding box dictionary containing ``"boxes"`` and ``"classes"``.
+            recipes: Per-sample ``(b0, b1, b2, b3, cy, cx, H, W)`` mosaic recipes.
+
+        Returns:
+            dict[str, TensorLike]: Merged bounding box dictionary.
+        """
+        boxes_t = ops.cast(_as_eval_tensor(bboxes["boxes"]), "float32")
+        classes_t = _as_eval_tensor(bboxes["classes"])
+        merged_boxes: list[EvaluatedTensor] = []
+        merged_classes: list[EvaluatedTensor] = []
+
+        for b0, b1, b2, b3, cy, cx, h_dim, w_dim in recipes:
+            quads = (
+                (b0, 0.0, 0.0, float(cx), float(cy)),
+                (b1, float(cx), 0.0, float(w_dim), float(cy)),
+                (b2, 0.0, float(cy), float(cx), float(h_dim)),
+                (b3, float(cx), float(cy), float(w_dim), float(h_dim)),
+            )
+            sample_boxes: list[EvaluatedTensor] = []
+            sample_classes: list[EvaluatedTensor] = []
+            for idx_b, x_min, y_min, x_max, y_max in quads:
+                qb = ops.take(boxes_t, [idx_b], axis=0)
+                qc = ops.take(classes_t, [idx_b], axis=0)
+                x1 = ops.clip(qb[..., 0:1], x_min, x_max)
+                y1 = ops.clip(qb[..., 1:2], y_min, y_max)
+                x2 = ops.clip(qb[..., 2:3], x_min, x_max)
+                y2 = ops.clip(qb[..., 3:4], y_min, y_max)
+                sample_boxes.append(ops.concatenate([x1, y1, x2, y2], axis=-1))
+                sample_classes.append(qc)
+            merged_boxes.append(ops.concatenate(sample_boxes, axis=1))
+            merged_classes.append(ops.concatenate(sample_classes, axis=1))
+
+        out_bb: dict[str, TensorLike] = dict(bboxes)
+        out_bb["boxes"] = _wrap(
+            merged_boxes[0] if len(merged_boxes) == 1 else ops.concatenate(merged_boxes, axis=0)
+        )
+        out_bb["classes"] = _wrap(
+            merged_classes[0]
+            if len(merged_classes) == 1
+            else ops.concatenate(merged_classes, axis=0)
+        )
+        return out_bb
+
+    def compute_output_shape(self, input_shape: NestedShapeLike) -> ShapeTuple:
+        """Return the unchanged spatial output shape for ``Mosaic``.
+
+        Args:
+            input_shape: Input tensor shape specification.
+
+        Returns:
+            ShapeTuple: Output shape tuple matching ``input_shape``.
+        """
+        if isinstance(input_shape, (tuple, list)):
+            dims: list[int | None] = [
+                d if isinstance(d, int) and not isinstance(d, bool) else None for d in input_shape
+            ]
+            return tuple(dims)
+        return ()
+
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        training: bool | ConfigValue | TensorLike | None = True,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
+        """Apply 2x2 Mosaic augmentation to ``inputs``.
+
+        Args:
+            inputs: Image tensor, ``(images, labels)`` tuple, or ``{"images": ..., "labels": ..., "bounding_boxes": ...}`` mapping.
+            training: Whether the layer runs in training augmentation mode.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
+
+        Returns:
+            TensorLike: Augmented images, ``(images, labels)`` pair, or batch dictionary.
+
+        Raises:
+            ValueError: If ``"bounding_boxes"`` are passed without ``bounding_box_format``.
+        """
+        _ = args, kwargs
+        is_train = bool(training)
+
+        if isinstance(inputs, Mapping) and "images" in inputs:
+            if "bounding_boxes" in inputs and self.bounding_box_format is None:
+                raise ValueError(
+                    "`bounding_box_format` must be specified when `bounding_boxes` are passed to `Mosaic`."
+                )
+            images = _as_eval_tensor(inputs["images"])
+            out_dict = _BatchDict(dict(inputs))
+            if (
+                not is_train
+                or (isinstance(images, KerasTensor) and images.is_keras_symbolic)
+                or len(parse_shape(images.shape)) != 4
+            ):
+                out_dict["images"] = _wrap(images)
+                return out_dict
+            mixed_img, recipes = self._assemble_mosaic_batch(images)
+            out_dict["images"] = _wrap(mixed_img)
+            if "labels" in inputs:
+                labels = _as_eval_tensor(inputs["labels"])
+                out_dict["labels"] = _wrap(self._mix_mosaic_labels(labels, recipes))
+            raw_bb = inputs.get("bounding_boxes")
+            if isinstance(raw_bb, _BatchDict):
+                out_dict["bounding_boxes"] = _BatchDict(self._mix_bounding_boxes(raw_bb, recipes))
+            return out_dict
+
+        if isinstance(inputs, tuple) and len(inputs) == 2:
+            images = _as_eval_tensor(inputs[0])
+            labels = _as_eval_tensor(inputs[1])
+            if (
+                not is_train
+                or (isinstance(images, KerasTensor) and images.is_keras_symbolic)
+                or len(parse_shape(images.shape)) != 4
+            ):
+                return (_wrap(images), _wrap(labels))
+            mixed_img, recipes = self._assemble_mosaic_batch(images)
+            return (_wrap(mixed_img), _wrap(self._mix_mosaic_labels(labels, recipes)))
+
+        images_only = _as_eval_tensor(inputs)
+        img_shape = parse_shape(images_only.shape)
+        if (
+            not is_train
+            or (isinstance(images_only, KerasTensor) and images_only.is_keras_symbolic)
+            or len(img_shape) not in (3, 4)
+        ):
+            return _wrap(images_only)
+        unbatched = len(img_shape) == 3
+        batched = ops.expand_dims(images_only, axis=0) if unbatched else images_only
+        mixed_only, _ = self._assemble_mosaic_batch(batched)
+        final_img = ops.squeeze(mixed_only, axis=0) if unbatched else mixed_only
+        return _wrap(final_img)
+
+    def get_config(self) -> ConfigDict:
+        """Return the serializable configuration dictionary for ``Mosaic``.
+
+        Returns:
+            ConfigDict: Layer configuration dictionary.
+        """
+        config = super().get_config()
+        config.update(
+            {
+                "offset": self.offset,
+                "seed": self.seed,
+                "bounding_box_format": self.bounding_box_format,
+                "data_format": self.data_format,
+            }
+        )
+        return config

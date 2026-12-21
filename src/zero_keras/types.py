@@ -10,9 +10,29 @@ from collections.abc import Callable, Mapping, Sequence
 from types import EllipsisType
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, Union, runtime_checkable
 
-from ml_switcheroo_compiler.core.dtype import DType
 from ml_switcheroo_compiler.core.shape import OpValue, SymNode
 from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_types import (
+    CanonicalAxisIndex,
+    ConvKernelLayout,
+    DType,
+    IdentifierParseError,
+    JsonValue,
+    NonNegativeFloat,
+    Ok,
+    SeedU32,
+    SpatialLayout,
+    StateParadigm,
+    UnitIntervalFloat,
+    Valid,
+    ValidatedShape,
+    parse_canonical_axis,
+    parse_dtype_result,
+    parse_non_negative_float,
+    parse_seed_u32,
+    parse_unit_interval_float,
+    validate_concrete_shape,
+)
 
 if TYPE_CHECKING:
     from zero_keras.operations import Node
@@ -979,10 +999,14 @@ def parse_int_shape(
         dynamic_fallback: Positive fallback integer substituted for ``None`` dimensions.
 
     Returns:
-        tuple[int, ...]: Concrete integer shape tuple.
+        tuple[int, ...]: Concrete integer shape tuple validated via ``validate_concrete_shape`` when non-negative.
     """
     parsed = parse_shape(raw)
-    return tuple(d if d is not None else dynamic_fallback for d in parsed)
+    concrete = tuple(d if d is not None else dynamic_fallback for d in parsed)
+    validated = validate_concrete_shape(concrete)
+    if isinstance(validated, Valid):
+        return tuple(int(d) for d in validated.value)
+    return concrete
 
 
 def parse_axes(
@@ -993,7 +1017,7 @@ def parse_axes(
 
     Args:
         axis: Single integer axis, sequence of axes, or ``None``.
-        rank: Optional tensor rank used to normalize negative axis indices.
+        rank: Optional tensor rank used to normalize signed axis indices via ``parse_canonical_axis``.
 
     Returns:
         tuple[int, ...] | None: Normalized axis tuple, or ``None`` when ``axis is None``.
@@ -1008,7 +1032,11 @@ def parse_axes(
         raw_axes = tuple(int(a) for a in axis)
     if rank is None:
         return raw_axes
-    return tuple((a + rank if a < 0 else a) for a in raw_axes)
+    resolved: list[int] = []
+    for a in raw_axes:
+        canon = parse_canonical_axis(a, rank)
+        resolved.append(int(canon.value) if isinstance(canon, Ok) else (a + rank if a < 0 else a))
+    return tuple(resolved)
 
 
 def parse_dtype_str(
@@ -1018,7 +1046,7 @@ def parse_dtype_str(
     """Parse a permissive ``DTypeLike`` specification into a canonical lowercase dtype string.
 
     Args:
-        dtype: Dtype string, compiler ``DType``, ``DTypePolicyProtocol``, or ``None``.
+        dtype: Dtype string, Tier-0 ``DType``, ``DTypePolicyProtocol``, or ``None``.
         default: Fallback dtype string when ``dtype is None``.
 
     Returns:
@@ -1033,6 +1061,9 @@ def parse_dtype_str(
     clean = str(dtype).strip()
     if not clean:
         return default
+    parsed = parse_dtype_result(clean)
+    if isinstance(parsed, Ok):
+        return str(parsed.value.value)
     return str(DType.from_str(clean).value)
 
 
@@ -1045,6 +1076,7 @@ __all__ = [
     "BuildableLayerProtocol",
     "CallMethodProtocol",
     "CallbackProtocol",
+    "CanonicalAxisIndex",
     "ComputeOutputShapeProtocol",
     "ConfigDict",
     "ConfigSerializableProtocol",
@@ -1052,7 +1084,9 @@ __all__ = [
     "ConstraintProtocol",
     "ConstraintSpec",
     "ConvConfigProtocol",
+    "ConvKernelLayout",
     "CustomObjectsDict",
+    "DType",
     "DTypeCarrierProtocol",
     "DTypeLike",
     "DTypePolicyProtocol",
@@ -1066,9 +1100,11 @@ __all__ = [
     "EvaluatedTensor",
     "FromConfigProtocol",
     "IdCarrierProtocol",
+    "IdentifierParseError",
     "InboundNodesCarrierProtocol",
     "InitializerProtocol",
     "InitializerSpec",
+    "JsonValue",
     "KerasHistoryProtocol",
     "KerasSerializable",
     "KerasTensorProtocol",
@@ -1087,6 +1123,7 @@ __all__ = [
     "MetricT",
     "NameCarrierProtocol",
     "NestedTensor",
+    "NonNegativeFloat",
     "NumericTensor",
     "OptimizerBuildProtocol",
     "OptimizerProtocol",
@@ -1102,10 +1139,13 @@ __all__ = [
     "ScheduleFnProtocol",
     "SeedGeneratorProtocol",
     "SeedLike",
+    "SeedU32",
     "ShapeCarrierProtocol",
     "ShapeLike",
     "ShapeSpec",
     "ShapeTuple",
+    "SpatialLayout",
+    "StateParadigm",
     "StatefulMetricProtocol",
     "SupportsAssign",
     "SupportsCall",
@@ -1121,12 +1161,20 @@ __all__ = [
     "TensorLike",
     "TensorOrArray",
     "TensorOrVariable",
+    "UnitIntervalFloat",
+    "ValidatedShape",
     "ValueCarrierProtocol",
     "VariableCarrierProtocol",
     "VariableProtocol",
     "VariablesCarrierProtocol",
     "parse_axes",
+    "parse_canonical_axis",
+    "parse_dtype_result",
     "parse_dtype_str",
     "parse_int_shape",
+    "parse_non_negative_float",
+    "parse_seed_u32",
     "parse_shape",
+    "parse_unit_interval_float",
+    "validate_concrete_shape",
 ]

@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 import math
 
 from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_types import Err, parse_non_negative_float
 
 from zero_keras import ops
 from zero_keras.activations import ActivationCallable, _to_tensor, _wrap, linear
@@ -21,12 +22,15 @@ from zero_keras.types import (
     ActivationSpec,
     ConfigDict,
     ConfigValue,
+    ConstraintSpec,
     DataFormatSpec,
     EvaluatedTensor,
     InitializerSpec,
+    RegularizerSpec,
     ShapeCarrierProtocol,
     ShapeTuple,
     SupportsCall,
+    SupportsGetConfig,
     TensorLike,
     parse_int_shape,
     parse_shape,
@@ -1548,3 +1552,217 @@ class Wrapper(Layer):
             TensorLike: Output of ``self.layer``.
         """
         return self.layer(inputs, *args, **kwargs)
+
+
+def _serialize_component(
+    val: ConfigValue
+    | TensorLike
+    | InitializerSpec
+    | RegularizerSpec
+    | ConstraintSpec
+    | SupportsGetConfig
+    | None,
+) -> ConfigValue:
+    """Serialize a regularizer, constraint, or initializer value into a ``ConfigValue``.
+
+    Args:
+        val: String identifier, ``SupportsGetConfig`` instance, or ``None``.
+
+    Returns:
+        ConfigValue: JSON-compatible configuration value.
+    """
+    if val is None or isinstance(val, (str, int, float, bool)):
+        return val
+    if isinstance(val, SupportsGetConfig):
+        return {"class_name": type(val).__name__, "config": val.get_config()}
+    return str(val)
+
+
+class TernaryDense(Layer):
+    """Densely-connected layer with Straight-Through Estimator (STE) ternary training.
+
+    Trains a dense layer whose forward kernel weights are ternarized to ``{-1, 0, +1}``
+    using either an adaptive BitNet b1.58 boundary ``0.5 * mean(|kernel|)`` (when
+    ``threshold=None``) or an explicit non-negative ``threshold``, while passing
+    gradients straight through to the full-precision trainable ``kernel``.
+    """
+
+    kernel: TensorLike | None = None
+    bias: TensorLike | None = None
+
+    def __init__(
+        self,
+        units: int,
+        threshold: float | None = None,
+        activation: ActivationSpec = None,
+        use_bias: bool = True,
+        kernel_initializer: InitializerSpec | TensorLike = "glorot_uniform",
+        bias_initializer: InitializerSpec | TensorLike = "zeros",
+        kernel_regularizer: RegularizerSpec = None,
+        bias_regularizer: RegularizerSpec = None,
+        activity_regularizer: RegularizerSpec = None,
+        kernel_constraint: ConstraintSpec = None,
+        bias_constraint: ConstraintSpec = None,
+        **kwargs: ConfigValue | TensorLike | DTypePolicy,
+    ) -> None:
+        """Initialize the TernaryDense layer.
+
+        Args:
+            units: Positive integer dimensionality of the output space.
+            threshold: Non-negative quantization boundary for ``|kernel|``, or ``None`` for ``0.5 * mean(|kernel|)``.
+            activation: Optional activation function or string identifier.
+            use_bias: Whether the layer includes an additive bias vector.
+            kernel_initializer: Initializer for the full-precision ``kernel`` matrix.
+            bias_initializer: Initializer for the ``bias`` vector.
+            kernel_regularizer: Optional regularizer applied to ``kernel``.
+            bias_regularizer: Optional regularizer applied to ``bias``.
+            activity_regularizer: Optional regularizer applied to the layer output.
+            kernel_constraint: Optional constraint applied to ``kernel``.
+            bias_constraint: Optional constraint applied to ``bias``.
+            **kwargs: Additional base ``Layer`` keyword arguments.
+
+        Raises:
+            ValueError: If ``units <= 0`` or ``threshold`` is negative or invalid.
+        """
+        if isinstance(units, bool) or int(units) <= 0:
+            raise ValueError(f"`units` must be a positive integer, got {units!r}.")
+        if threshold is not None:
+            parsed_thr = parse_non_negative_float(threshold)
+            if isinstance(parsed_thr, Err):
+                raise ValueError(
+                    f"`threshold` must be a non-negative float or None, got {threshold!r}."
+                )
+            resolved_thr: float | None = float(parsed_thr.value)
+        else:
+            resolved_thr = None
+
+        super().__init__(**kwargs)
+        self.units: int = int(units)
+        self.threshold: float | None = resolved_thr
+        self.activation: ActivationCallable | None = _resolve_activation(activation)
+        self.use_bias: bool = bool(use_bias)
+        self.kernel_initializer: InitializerSpec | TensorLike = kernel_initializer
+        self.bias_initializer: InitializerSpec | TensorLike = bias_initializer
+        self.kernel_regularizer: RegularizerSpec = kernel_regularizer
+        self.bias_regularizer: RegularizerSpec = bias_regularizer
+        self.activity_regularizer_spec: RegularizerSpec = activity_regularizer
+        self.kernel_constraint: ConstraintSpec = kernel_constraint
+        self.bias_constraint: ConstraintSpec = bias_constraint
+        self.kernel = None
+        self.bias = None
+
+    def quantize_kernel(self, kernel: EvaluatedTensor) -> EvaluatedTensor:
+        """Ternarize ``kernel`` to ``{-1, 0, +1}`` with a Straight-Through Estimator.
+
+        Args:
+            kernel: Full-precision ``(input_dim, units)`` weight tensor.
+
+        Returns:
+            EvaluatedTensor: STE-wrapped ternary kernel tensor.
+        """
+        if self.threshold == 0.0:
+            ones_k = ops.ones_like(kernel)
+            w_ternary = ops.where(ops.greater_equal(kernel, 0.0), ones_k, ops.negative(ones_k))
+        else:
+            abs_k = ops.abs(kernel)
+            tau: TensorLike = (
+                ops.multiply(0.5, ops.mean(abs_k)) if self.threshold is None else self.threshold
+            )
+            w_ternary = ops.where(ops.greater(abs_k, tau), ops.sign(kernel), ops.zeros_like(kernel))
+        return ops.add(kernel, ops.stop_gradient(ops.subtract(w_ternary, kernel)))
+
+    def compute_output_shape(self, input_shape: NestedShapeLike) -> ShapeTuple:
+        """Compute the output shape given ``input_shape``.
+
+        Args:
+            input_shape: Input tensor shape specification.
+
+        Returns:
+            ShapeTuple: Output shape tuple with trailing dimension ``units``.
+        """
+        parsed = _parse_nested_shape(input_shape)
+        return parsed[:-1] + (self.units,)
+
+    def build(self, input_shape: NestedShapeLike) -> None:
+        """Allocate full-precision trainable ``kernel`` and optional ``bias`` weights.
+
+        Args:
+            input_shape: Shape tuple of the input tensor.
+        """
+        if self.built:
+            return
+        parsed = _parse_nested_shape(input_shape)
+        in_dim = parsed[-1] if parsed else None
+        self.kernel = self.add_weight(
+            name="kernel",
+            shape=(in_dim, self.units),
+            initializer=self.kernel_initializer,
+            regularizer=self.kernel_regularizer,
+            constraint=self.kernel_constraint,
+            trainable=True,
+        )
+        if self.use_bias:
+            self.bias = self.add_weight(
+                name="bias",
+                shape=(self.units,),
+                initializer=self.bias_initializer,
+                regularizer=self.bias_regularizer,
+                constraint=self.bias_constraint,
+                trainable=True,
+            )
+        self.built = True
+
+    def call(
+        self,
+        inputs: NestedTensorLike,
+        *args: TensorLike,
+        **kwargs: ConfigValue | TensorLike,
+    ) -> TensorLike:
+        """Apply STE-ternarized dense projection and activation to ``inputs``.
+
+        Args:
+            inputs: Input tensor of shape ``(..., input_dim)``.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
+
+        Returns:
+            TensorLike: Projected output tensor of shape ``(..., units)``.
+        """
+        _ = args, kwargs
+        inputs_t = _as_eval_tensor(inputs)
+        if not self.built:
+            self.build(parse_shape(inputs_t.shape))
+
+        eff_kernel = self.quantize_kernel(_to_tensor(self.kernel))
+        out = ops.matmul(inputs_t, eff_kernel)
+        if self.use_bias:
+            out = ops.add(out, _to_tensor(self.bias))
+        if self.activation is not None:
+            out = _to_tensor(self.activation(out))
+        return _wrap(out)
+
+    def get_config(self) -> ConfigDict:
+        """Return the serializable configuration dictionary for ``TernaryDense``.
+
+        Returns:
+            ConfigDict: Layer configuration dictionary.
+        """
+        from zero_keras.activations import serialize as serialize_activation
+
+        config = super().get_config()
+        config.update(
+            {
+                "units": self.units,
+                "threshold": self.threshold,
+                "activation": serialize_activation(self.activation),
+                "use_bias": self.use_bias,
+                "kernel_initializer": _serialize_component(self.kernel_initializer),
+                "bias_initializer": _serialize_component(self.bias_initializer),
+                "kernel_regularizer": _serialize_component(self.kernel_regularizer),
+                "bias_regularizer": _serialize_component(self.bias_regularizer),
+                "activity_regularizer": _serialize_component(self.activity_regularizer_spec),
+                "kernel_constraint": _serialize_component(self.kernel_constraint),
+                "bias_constraint": _serialize_component(self.bias_constraint),
+            }
+        )
+        return config

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import importlib.util
 import math
 import os
 from typing import Protocol, runtime_checkable
@@ -22,6 +23,9 @@ from zero_keras.types import (
 )
 
 os.environ["KERAS_BACKEND"] = "numpy"
+
+if importlib.util.find_spec("keras") is None:
+    collect_ignore_glob: list[str] = ["*_parity.py"]
 
 
 @runtime_checkable

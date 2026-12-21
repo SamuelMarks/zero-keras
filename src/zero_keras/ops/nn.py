@@ -1112,16 +1112,19 @@ def layer_normalization(
     beta: TensorLike | None = None,
     axis: int | Sequence[int] = -1,
     epsilon: float | None = None,
+    *,
+    rms_scaling: bool = False,
     **kwargs: ConfigValue,
 ) -> EvaluatedTensor:
-    """Apply layer normalization over ``axis``.
+    """Apply layer normalization (or optional RMS scaling) over ``axis``.
 
     Args:
         x: Input tensor.
         gamma: Optional scale tensor.
-        beta: Optional offset tensor.
+        beta: Optional offset tensor (applied when ``rms_scaling=False``).
         axis: Normalization axis or axes.
         epsilon: Small constant for numerical stability.
+        rms_scaling: When ``True``, normalize by root-mean-square without mean centering.
         **kwargs: Additional keyword arguments.
 
     Returns:
@@ -1129,6 +1132,12 @@ def layer_normalization(
     """
     _ = kwargs
     eps = 1e-3 if epsilon is None else epsilon
+    if rms_scaling:
+        ms = mean(square(x), axis=axis, keepdims=True)
+        rms_normed = multiply(x, rsqrt(add(ms, eps)))
+        if gamma is not None:
+            rms_normed = multiply(rms_normed, gamma)
+        return rms_normed
     m = mean(x, axis=axis, keepdims=True)
     v = var(x, axis=axis, keepdims=True)
     inv_std = rsqrt(add(v, eps))
@@ -1992,29 +2001,61 @@ def threshold(
 
 def top_k(
     x: TensorLike,
-    k: TensorLike | None = None,
+    k: int | TensorLike,
     sorted: bool | TensorLike = True,
+    is_stable: bool | None = True,
     *args: TensorLike,
     **kwargs: ConfigValue,
 ) -> TensorLike:
-    """Finds the top-k values and their indices in a tensor.
+    """Find the top-``k`` values and their indices along the last axis of ``x``.
 
     Args:
-        x: Input tensor.
-        k: Diagonal offset or number of top elements to select.
-        sorted: Whether to return the output elements in sorted order.
+        x: Input tensor or array-like sequence.
+        k: Integer number of top elements to retrieve along the last axis.
+        sorted: Whether to return the top elements sorted in descending order.
+        is_stable: Optional boolean indicating whether equal elements preserve relative index order.
         *args: Optional extra positional arguments.
         **kwargs: Optional keyword configuration arguments.
 
     Returns:
-        TensorLike: Operation result.
+        TensorLike: Tuple ``(values, indices)`` of top-``k`` values and ``int32`` indices.
     """
+    from ml_switcheroo_compiler.core.tensor import Tensor
+    from ml_switcheroo_compiler.tracing.state import global_tracing_state
+    from zero_keras.ops.core import _contains_keras_tensor, as_eager_tensor, convert_to_tensor
+    from zero_keras.ops.numpy import argsort, flip, sort, take_along_axis
+    from zero_keras.tensors import KerasTensor
+    from zero_keras.types import parse_shape
+
+    if _contains_keras_tensor((x, k)) or global_tracing_state.is_tracing:
+        sym_x: TensorLike = x if isinstance(x, (Tensor, KerasTensor)) else convert_to_tensor(x)
+        return _dispatch_op(
+            "top_k",
+            _msc_pad_and_tile_top_k,
+            (sym_x, *args),
+            kwargs,
+            (("k", k, None, True), ("sorted", sorted, True, False)),
+        )
+
+    t = convert_to_tensor(x)
+    t_shape = parse_shape(t.shape)
+    k_int = int(k) if isinstance(k, int) else int(as_eager_tensor(k).item())
+    if bool(is_stable):
+        last_dim = int(t_shape[-1]) if len(t_shape) > 0 and t_shape[-1] is not None else 0
+        rev_sorted = flip(argsort(flip(t, axis=-1), axis=-1), axis=-1)
+        raw_sub = subtract(last_dim - 1, rev_sorted)[..., :k_int]
+        if not bool(sorted):
+            raw_sub = sort(raw_sub, axis=-1)
+        top_vals = take_along_axis(t, raw_sub, axis=-1)
+        top_idx = cast(raw_sub, "int32")
+        return (top_vals, top_idx)
+
     return _dispatch_op(
         "top_k",
         _msc_pad_and_tile_top_k,
-        (x, *args),
+        (t, *args),
         kwargs,
-        (("k", k, None, True), ("sorted", sorted, True, False)),
+        (("k", k_int, None, True), ("sorted", sorted, True, False)),
     )
 
 

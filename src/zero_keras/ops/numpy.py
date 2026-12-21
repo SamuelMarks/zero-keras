@@ -210,6 +210,7 @@ def amax(
     x: TensorLike,
     axis: TensorLike | None = None,
     keepdims: bool | TensorLike = False,
+    initial: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
 ) -> EvaluatedTensor:
@@ -219,6 +220,7 @@ def amax(
         x: Input tensor.
         axis: Axis or axes along which the operation is performed.
         keepdims: Whether reduced dimensions are retained with size 1.
+        initial: Optional minimum value of an output element.
         *args: Optional extra positional arguments.
         **kwargs: Optional keyword configuration arguments.
 
@@ -230,7 +232,11 @@ def amax(
         msc_ops.max,
         (x, *args),
         kwargs,
-        (("axis", axis, None, False), ("keepdims", keepdims, False, False)),
+        (
+            ("axis", axis, None, False),
+            ("keepdims", keepdims, False, False),
+            ("initial", initial, None, False),
+        ),
     )
 
 
@@ -238,6 +244,7 @@ def amin(
     x: TensorLike,
     axis: TensorLike | None = None,
     keepdims: bool | TensorLike = False,
+    initial: TensorLike | None = None,
     *args: TensorLike,
     **kwargs: ConfigValue,
 ) -> EvaluatedTensor:
@@ -247,6 +254,7 @@ def amin(
         x: Input tensor.
         axis: Axis or axes along which the operation is performed.
         keepdims: Whether reduced dimensions are retained with size 1.
+        initial: Optional maximum value of an output element.
         *args: Optional extra positional arguments.
         **kwargs: Optional keyword configuration arguments.
 
@@ -258,7 +266,11 @@ def amin(
         msc_ops.min,
         (x, *args),
         kwargs,
-        (("axis", axis, None, False), ("keepdims", keepdims, False, False)),
+        (
+            ("axis", axis, None, False),
+            ("keepdims", keepdims, False, False),
+            ("initial", initial, None, False),
+        ),
     )
 
 
@@ -885,6 +897,136 @@ def copy(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTe
 
     _ = args, kwargs
     return cast(x, _ops_dtype(x))
+
+
+def column_stack(xs: Sequence[TensorLike]) -> EvaluatedTensor:
+    """Stack 1-D tensors as columns into a 2-D tensor.
+
+    1-D tensors are reshaped to ``(N, 1)`` columns; tensors with 2 or more
+    dimensions are concatenated directly along the second axis (``axis=1``).
+
+    Args:
+        xs: Non-empty sequence of tensors to stack column-wise.
+
+    Returns:
+        EvaluatedTensor: Stacked tensor of rank at least 2.
+
+    Raises:
+        ValueError: If ``xs`` is empty.
+    """
+    from zero_keras.ops.core import convert_to_tensor
+    from zero_keras.tensors import KerasTensor
+    from zero_keras.types import parse_shape
+
+    if len(xs) == 0:
+        raise ValueError("`column_stack` requires a non-empty sequence of tensors.")
+    cols: list[EvaluatedTensor] = []
+    for item in xs:
+        t: EvaluatedTensor = item if isinstance(item, KerasTensor) else convert_to_tensor(item)
+        s = parse_shape(t.shape)
+        if len(s) == 0:
+            cols.append(reshape(t, (1, 1)))
+        elif len(s) == 1:
+            cols.append(expand_dims(t, axis=1))
+        else:
+            cols.append(t)
+    return concatenate(cols, axis=1)
+
+
+def copysign(x1: TensorLike, x2: TensorLike) -> EvaluatedTensor:
+    """Compose a value from the magnitude of ``x1`` and the sign of ``x2``.
+
+    Args:
+        x1: Input tensor providing the magnitude.
+        x2: Input tensor providing the sign (taking signed zero ``-0.0`` into account).
+
+    Returns:
+        EvaluatedTensor: Element-wise tensor with magnitude of ``x1`` and sign of ``x2``.
+    """
+    from zero_keras.ops.core import cast, dtype as _ops_dtype
+
+    dt1, dt2 = _ops_dtype(x1), _ops_dtype(x2)
+    f_dt = "float64" if "float64" in (dt1, dt2) else "float32"
+    return _dispatch_tensor_op(
+        "copysign",
+        msc_ops.copysign,
+        (cast(x1, f_dt),),
+        {},
+        (("x2", cast(x2, f_dt), None, True),),
+    )
+
+
+def cov(x: TensorLike) -> EvaluatedTensor:
+    """Estimate the sample covariance matrix of the variables in ``x``.
+
+    Normalized by ``D - 1``, where ``D`` is the number of observations along the
+    columns of a 2-D ``(N, D)`` input tensor (or length of a 1-D ``(D,)`` input).
+
+    Args:
+        x: A 1-D ``(D,)`` or 2-D ``(N, D)`` tensor where ``N`` is variables and ``D`` is observations.
+
+    Returns:
+        EvaluatedTensor: Covariance matrix tensor of shape ``(N, N)``.
+
+    Raises:
+        ValueError: If ``x`` has rank greater than 2.
+    """
+    from zero_keras.ops.core import (
+        cast,
+        convert_to_tensor,
+        dtype as _ops_dtype,
+        shape as _ops_shape,
+    )
+    from zero_keras.tensors import KerasTensor
+    from zero_keras.types import parse_shape
+
+    t: EvaluatedTensor = x if isinstance(x, KerasTensor) else convert_to_tensor(x)
+    dt = _ops_dtype(t)
+    float_dt = "float64" if dt == "float64" else "float32"
+    tf = cast(t, float_dt)
+    s = parse_shape(tf.shape)
+    if len(s) == 0:
+        tf = reshape(tf, (1, 1))
+    elif len(s) == 1:
+        tf = reshape(tf, (1, -1))
+    elif len(s) != 2:
+        raise ValueError(f"`cov` expects a 1D or 2D tensor, got shape {s}.")
+    s2 = parse_shape(tf.shape)
+    centered = subtract(tf, mean(tf, axis=1, keepdims=True))
+    gram = matmul(centered, transpose(centered))
+    obs_dim = s2[1]
+    denom: TensorLike = (
+        float(obs_dim - 1) if obs_dim is not None else float((_ops_shape(tf)[1] or 2) - 1)
+    )
+    return divide(gram, denom)
+
+
+def float_power(x1: TensorLike, x2: TensorLike) -> EvaluatedTensor:
+    """Raise ``x1`` elements to powers from ``x2`` in floating-point precision.
+
+    Promotes operands to a floating-point dtype (``float64`` if either input is
+    ``float64``, otherwise ``float32``) prior to exponentiation so negative
+    exponents on integer bases produce well-defined floating-point results.
+
+    Args:
+        x1: Base values tensor or scalar.
+        x2: Exponent values tensor or scalar.
+
+    Returns:
+        EvaluatedTensor: Floating-point exponentiation result.
+    """
+    from zero_keras.ops.core import cast, dtype as _ops_dtype
+
+    dt1, dt2 = _ops_dtype(x1), _ops_dtype(x2)
+    f_dt = "float64" if "float64" in (dt1, dt2) else "float32"
+    res = _dispatch_tensor_op(
+        "float_power",
+        msc_ops.float_power,
+        (cast(x1, f_dt),),
+        {},
+        (("x2", cast(x2, f_dt), None, True),),
+    )
+    return cast(res, f_dt)
 
 
 def corrcoef(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
@@ -4074,15 +4216,18 @@ __all__ = [
     "cbrt",
     "ceil",
     "clip",
+    "column_stack",
     "concatenate",
     "conj",
     "conjugate",
     "copy",
+    "copysign",
     "corrcoef",
     "correlate",
     "cos",
     "cosh",
     "count_nonzero",
+    "cov",
     "cross",
     "cumprod",
     "cumsum",
@@ -4110,6 +4255,7 @@ __all__ = [
     "flip",
     "fliplr",
     "flipud",
+    "float_power",
     "floor",
     "floor_divide",
     "fmax",

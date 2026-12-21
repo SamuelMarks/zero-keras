@@ -449,7 +449,7 @@ def test_scripts_remaining_lines_and_branches(tmp_path: Path) -> None:
     ):
         assert check_compliance._resolve_default_snapshot_path(missing_snap) == missing_snap
         default_home_snap = check_compliance._resolve_default_snapshot_path(None)
-        assert default_home_snap.name == "keras_v3.15.1.json"
+        assert default_home_snap.name == "keras_v3.16.0.json"
 
     ref_fn = GhostRef(name="const_val", api_path="keras.const_val", kind="function", params=[])
     non_callable_violations = check_compliance.verify_endpoint_contract(ref_fn, 123)
@@ -458,7 +458,7 @@ def test_scripts_remaining_lines_and_branches(tmp_path: Path) -> None:
     raw_envelope: JsonValue = {
         "schema_version": "2.0.0",
         "target": "keras",
-        "version": "3.15.1",
+        "version": "3.16.0",
         "categories": {},
     }
     with mock.patch(
@@ -466,7 +466,7 @@ def test_scripts_remaining_lines_and_branches(tmp_path: Path) -> None:
         new=_FailingEnvelopeCodec(),
     ):
         env = check_compliance._decode_snapshot_envelope(raw_envelope)
-        assert env.version == "3.15.1"
+        assert env.version == "3.16.0"
 
     assert (
         check_imports.is_allowed_package("ml_ecosystem_snapshots", Path("scripts/tool.py")) is True

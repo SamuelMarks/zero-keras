@@ -1,20 +1,27 @@
 """GHC Core-style typeclass witness dictionaries, algebraic codecs, and monoids for ``zero_keras``.
 
-Provides explicit frozen witness dictionaries built on ``ml_switcheroo_ir.typeclasses``
+Provides explicit frozen witness dictionaries built on Tier-0 ``ml_switcheroo_types``
 for tensor shapes, symbolic/eager tensors, variables, dtypes, devices, configuration
 dictionaries, and metric/loss accumulation without runtime reflection or ``typing.cast``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
-from ml_switcheroo_compiler.core.device import Device, DeviceType
-from ml_switcheroo_compiler.core.dtype import DType, parse_dtype_result
+from ml_switcheroo_compiler.core.device import Device
 from ml_switcheroo_compiler.core.tensor import Tensor
-from ml_switcheroo_ir.typeclasses import (
+from ml_switcheroo_types import (
     BOOL_ALL_MONOID,
     BOOL_ANY_MONOID,
+    DEVICE_EQ,
+    DEVICE_HASH,
+    DEVICE_ORD,
+    DEVICE_PRETTY,
+    DEVICE_STR_CODEC,
+    DTYPE_EQ,
+    DTYPE_HASH,
+    DTYPE_ORD,
+    DTYPE_PRETTY,
+    DTYPE_STR_CODEC,
     INT_EQ,
     INT_ORD,
     INT_SUM_MONOID,
@@ -22,6 +29,9 @@ from ml_switcheroo_ir.typeclasses import (
     STR_ORD,
     Codec,
     CodecError,
+    DType,
+    Device as Tier0Device,
+    DeviceType,
     Endo,
     Eq,
     Err,
@@ -40,26 +50,44 @@ from ml_switcheroo_ir.typeclasses import (
     Validation,
     and_then,
     ap_validation,
+    contramap_eq,
+    contramap_hash,
+    contramap_ord,
     fold_result,
     fold_validation,
+    lexical_pair_ord,
     map_err,
     map_result,
     map_validation,
+    parse_device_spec,
+    parse_dtype_result,
     traverse_result,
     traverse_validation_ne,
+    tuple_eq,
+    tuple_hash_witness,
     tuple_monoid,
+    tuple_ord,
     value_or,
     zip_validation2,
     zip_validation3,
 )
-
-from zero_keras.utils.generic_utils import standardize_dtype
-from zero_keras.tensors import KerasTensor, TensorShape, Variable
-from zero_keras.types import ConfigDict, ConfigValue, ShapeTuple
-
+from ml_switcheroo_types.typeclasses.codec import (
+    decode_numeric_list,
+    decode_opt_bool,
+    decode_opt_float,
+    decode_opt_int,
+    decode_opt_shape,
+    decode_opt_str,
+    decode_req_float,
+    decode_req_int,
+    decode_req_str,
+)
 
 from zero_keras import ops
 from zero_keras.ops.core import as_eager_tensor
+from zero_keras.tensors import KerasTensor, TensorShape, Variable
+from zero_keras.types import ConfigDict, ShapeTuple
+from zero_keras.utils.generic_utils import standardize_dtype
 
 
 def _tensor_flat_values(t: Tensor) -> tuple[float, ...]:
@@ -118,45 +146,22 @@ def _compare_dim(lhs: int | None, rhs: int | None) -> Ordering:
     return INT_ORD.compare(lhs, rhs)
 
 
-def _compare_shape_tuples(lhs: ShapeTuple, rhs: ShapeTuple) -> Ordering:
-    """Lexicographically compare two ``ShapeTuple`` instances by rank then dimensions.
+_DIM_EQ: Eq[int | None] = Eq(eq=lambda a, b: a == b)
+_DIM_ORD: Ord[int | None] = Ord(eq_witness=_DIM_EQ, compare=_compare_dim)
 
-    Args:
-        lhs: Left shape tuple.
-        rhs: Right shape tuple.
-
-    Returns:
-        Ordering: Deterministic total ordering result.
-    """
-    rank_cmp = INT_ORD.compare(len(lhs), len(rhs))
-    if rank_cmp is not Ordering.EQ:
-        return rank_cmp
-    for dl, dr in zip(lhs, rhs):
-        dim_cmp = _compare_dim(dl, dr)
-        if dim_cmp is not Ordering.EQ:
-            return dim_cmp
-    return Ordering.EQ
-
-
-SHAPE_TUPLE_EQ: Eq[ShapeTuple] = Eq(eq=lambda a, b: a == b)
-SHAPE_TUPLE_ORD: Ord[ShapeTuple] = Ord(
-    eq_witness=SHAPE_TUPLE_EQ,
-    compare=_compare_shape_tuples,
+SHAPE_TUPLE_EQ: Eq[ShapeTuple] = tuple_eq(_DIM_EQ)
+SHAPE_TUPLE_ORD: Ord[ShapeTuple] = contramap_ord(
+    lexical_pair_ord(INT_ORD, tuple_ord(_DIM_ORD)),
+    lambda s: (len(s), s),
 )
 SHAPE_TUPLE_HASH: HashableWitness[ShapeTuple] = HashableWitness(
     eq_witness=SHAPE_TUPLE_EQ,
     hash_value=hash,
 )
-SHAPE_TUPLE_MONOID: Monoid[ShapeTuple] = Monoid(
-    empty=lambda: (),
-    semigroup=Semigroup(combine=lambda a, b: (*a, *b)),
-)
+SHAPE_TUPLE_MONOID: Monoid[ShapeTuple] = tuple_monoid()
 
-TENSOR_SHAPE_EQ: Eq[TensorShape] = Eq(eq=lambda a, b: tuple(a) == tuple(b))
-TENSOR_SHAPE_ORD: Ord[TensorShape] = Ord(
-    eq_witness=TENSOR_SHAPE_EQ,
-    compare=lambda a, b: _compare_shape_tuples(tuple(a), tuple(b)),
-)
+TENSOR_SHAPE_EQ: Eq[TensorShape] = contramap_eq(SHAPE_TUPLE_EQ, tuple)
+TENSOR_SHAPE_ORD: Ord[TensorShape] = contramap_ord(SHAPE_TUPLE_ORD, tuple)
 TENSOR_SHAPE_MONOID: Monoid[TensorShape] = Monoid(
     empty=lambda: TensorShape(()),
     semigroup=Semigroup(combine=lambda a, b: TensorShape((*tuple(a), *tuple(b)))),
@@ -212,30 +217,30 @@ VARIABLE_EQ: Eq[Variable] = Eq(eq=_variables_equal)
 
 
 def _encode_keras_dtype_to_compiler(dtype_str: str) -> DType:
-    """Encode a Keras dtype string into a canonical compiler ``DType``.
+    """Encode a Keras dtype string into a canonical Tier-0 ``DType`` via ``DTYPE_STR_CODEC``.
 
     Args:
         dtype_str: Keras dtype string (e.g. ``"float32"``).
 
     Returns:
-        DType: Canonical compiler ``DType`` enum value (falling back to ``DType.float32`` only if empty).
+        DType: Canonical ``DType`` enum value (falling back to ``DType.float32`` on invalid wire input).
     """
-    parsed = parse_dtype_result(dtype_str if dtype_str else "float32")
+    parsed = DTYPE_STR_CODEC.decode(dtype_str)
     if isinstance(parsed, Err):
         return DType.float32
     return parsed.value
 
 
 def _decode_compiler_dtype_to_keras(dt: DType) -> Result[CodecError, str]:
-    """Decode a canonical compiler ``DType`` into its lowercase Keras dtype string.
+    """Decode a canonical Tier-0 ``DType`` into its lowercase Keras dtype string.
 
     Args:
-        dt: Canonical compiler ``DType``.
+        dt: Canonical ``DType`` enum value.
 
     Returns:
-        Result[CodecError, str]: Always ``Ok(dt.value)``.
+        Result[CodecError, str]: Always ``Ok(DTYPE_STR_CODEC.encode(dt))``.
     """
-    return Ok(str(dt.value))
+    return Ok(DTYPE_STR_CODEC.encode(dt))
 
 
 KERAS_DTYPE_CODEC: Codec[DType, str] = Codec(
@@ -243,33 +248,8 @@ KERAS_DTYPE_CODEC: Codec[DType, str] = Codec(
     decode=_decode_compiler_dtype_to_keras,
 )
 
-
-def parse_keras_dtype_wire(wire: str) -> Result[CodecError, DType]:
-    """Validate and decode an arbitrary dtype wire string into ``Result[CodecError, DType]``.
-
-    Args:
-        wire: Candidate dtype name string.
-
-    Returns:
-        Result[CodecError, DType]: ``Ok(DType)`` if valid, else ``Err(CodecError)``.
-    """
-    parsed = parse_dtype_result(wire)
-    if isinstance(parsed, Err):
-        return Err(
-            CodecError(
-                path=("dtype",),
-                expected="valid Keras dtype string",
-                actual_description=repr(wire),
-                message=str(parsed.error),
-            )
-        )
-    return Ok(parsed.value)
-
-
-KERAS_DTYPE_WIRE_CODEC: Codec[str, DType] = Codec(
-    encode=lambda dt: str(dt.value),
-    decode=parse_keras_dtype_wire,
-)
+KERAS_DTYPE_WIRE_CODEC: Codec[str, DType] = DTYPE_STR_CODEC
+parse_keras_dtype_wire = DTYPE_STR_CODEC.decode
 
 
 def _encode_keras_device_to_compiler(dev_str: str) -> Device:
@@ -279,20 +259,20 @@ def _encode_keras_device_to_compiler(dev_str: str) -> Device:
         dev_str: Canonical Keras device string.
 
     Returns:
-        Device: Compiler ``Device`` value.
+        Device: Compiler ``Device`` value resolved via Tier-0 ``DEVICE_STR_CODEC``.
     """
-    clean = dev_str.strip().lower()
-    if ":" in clean:
-        kind_part, _, idx_part = clean.partition(":")
-        ordinal = int(idx_part) if idx_part.isdigit() else 0
-    else:
-        kind_part = clean or "cpu"
-        ordinal = 0
+    parsed = DEVICE_STR_CODEC.decode(dev_str)
+    if isinstance(parsed, Ok):
+        dt = (
+            DeviceType.GPU
+            if parsed.value.device_type is DeviceType.CUDA
+            else parsed.value.device_type
+        )
+        return Device(dt, parsed.value.index)
+    kind_part = dev_str.strip().lower().partition(":")[0]
     if kind_part in ("gpu", "cuda"):
-        return Device(DeviceType.GPU, ordinal)
-    if kind_part == "webgpu":
-        return Device(DeviceType.WEBGPU, ordinal)
-    return Device(DeviceType.CPU, ordinal)
+        return Device(DeviceType.GPU, 0)
+    return Device(DeviceType.CPU, 0)
 
 
 def _decode_compiler_device_to_keras(dev: Device) -> Result[CodecError, str]:
@@ -302,9 +282,9 @@ def _decode_compiler_device_to_keras(dev: Device) -> Result[CodecError, str]:
         dev: Compiler ``Device`` value.
 
     Returns:
-        Result[CodecError, str]: ``Ok("<type>:<index>")``.
+        Result[CodecError, str]: ``Ok(DEVICE_STR_CODEC.encode(dev))``.
     """
-    return Ok(f"{dev.type}:{dev.index}")
+    return Ok(DEVICE_STR_CODEC.encode(dev))
 
 
 KERAS_DEVICE_CODEC: Codec[Device, str] = Codec(
@@ -312,62 +292,8 @@ KERAS_DEVICE_CODEC: Codec[Device, str] = Codec(
     decode=_decode_compiler_device_to_keras,
 )
 
-
-def parse_keras_device_wire(wire: str) -> Result[CodecError, Device]:
-    """Validate and decode a device wire string into ``Result[CodecError, Device]``.
-
-    Args:
-        wire: Candidate device string (e.g. ``"cpu:0"``, ``"gpu:0"``, ``"webgpu:0"``).
-
-    Returns:
-        Result[CodecError, Device]: ``Ok(Device)`` if valid, else ``Err(CodecError)``.
-    """
-    clean = wire.strip().lower()
-    if not clean:
-        return Err(
-            CodecError(
-                path=("device",),
-                expected="non-empty device string",
-                actual_description="''",
-                message="Device identifier cannot be empty.",
-            )
-        )
-    if ":" in clean:
-        kind_part, _, idx_part = clean.partition(":")
-        if not idx_part.isdigit():
-            return Err(
-                CodecError(
-                    path=("device", "index"),
-                    expected="non-negative integer ordinal",
-                    actual_description=repr(idx_part),
-                    message=f"Invalid device index in {wire!r}.",
-                )
-            )
-        ordinal = int(idx_part)
-    else:
-        kind_part = clean
-        ordinal = 0
-
-    if kind_part == "cpu":
-        return Ok(Device(DeviceType.CPU, ordinal))
-    if kind_part in ("gpu", "cuda"):
-        return Ok(Device(DeviceType.GPU, ordinal))
-    if kind_part == "webgpu":
-        return Ok(Device(DeviceType.WEBGPU, ordinal))
-    return Err(
-        CodecError(
-            path=("device", "type"),
-            expected="'cpu', 'gpu', 'cuda', or 'webgpu'",
-            actual_description=repr(kind_part),
-            message=f"Unsupported device type {kind_part!r}.",
-        )
-    )
-
-
-KERAS_DEVICE_WIRE_CODEC: Codec[str, Device] = Codec(
-    encode=lambda dev: f"{dev.type}:{dev.index}",
-    decode=parse_keras_device_wire,
-)
+KERAS_DEVICE_WIRE_CODEC: Codec[str, Tier0Device] = DEVICE_STR_CODEC
+parse_keras_device_wire = DEVICE_STR_CODEC.decode
 
 
 def _combine_metric_logs(lhs: dict[str, float], rhs: dict[str, float]) -> dict[str, float]:
@@ -392,234 +318,6 @@ METRIC_LOGS_MONOID: Monoid[dict[str, float]] = Monoid(
 
 LOSS_TUPLE_MONOID: Monoid[tuple[Tensor, ...]] = tuple_monoid()
 
-
-def decode_req_int(cfg: Mapping[str, ConfigValue], key: str) -> Result[CodecError, int]:
-    """Decode a required integer field ``key`` from a ``ConfigDict`` without ``typing.cast``.
-
-    Args:
-        cfg: Source configuration dictionary.
-        key: Required field key.
-
-    Returns:
-        Result[CodecError, int]: ``Ok(int)`` or ``Err(CodecError)``.
-    """
-    if key not in cfg:
-        return Err(
-            CodecError(
-                path=(key,),
-                expected="int",
-                actual_description="missing",
-                message=f"Required integer field '{key}' is missing.",
-            )
-        )
-    raw = cfg[key]
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return Ok(raw)
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="int",
-            actual_description=type(raw).__name__,
-            message=f"Field '{key}' must be an int.",
-        )
-    )
-
-
-def decode_opt_int(
-    cfg: Mapping[str, ConfigValue],
-    key: str,
-    default: int | None = None,
-) -> Result[CodecError, int | None]:
-    """Decode an optional integer field ``key`` from a ``ConfigDict``.
-
-    Args:
-        cfg: Source configuration dictionary.
-        key: Field key.
-        default: Default integer or ``None`` when absent.
-
-    Returns:
-        Result[CodecError, int | None]: ``Ok(int | None)`` or ``Err(CodecError)``.
-    """
-    if key not in cfg or cfg[key] is None:
-        return Ok(default)
-    raw = cfg[key]
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        return Ok(raw)
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="int | None",
-            actual_description=type(raw).__name__,
-            message=f"Field '{key}' must be an int or None.",
-        )
-    )
-
-
-def decode_req_float(cfg: Mapping[str, ConfigValue], key: str) -> Result[CodecError, float]:
-    """Decode a required numeric float field ``key`` from a ``ConfigDict``.
-
-    Args:
-        cfg: Source configuration dictionary.
-        key: Required field key.
-
-    Returns:
-        Result[CodecError, float]: ``Ok(float)`` or ``Err(CodecError)``.
-    """
-    if key not in cfg:
-        return Err(
-            CodecError(
-                path=(key,),
-                expected="float",
-                actual_description="missing",
-                message=f"Required float field '{key}' is missing.",
-            )
-        )
-    raw = cfg[key]
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return Ok(float(raw))
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="float",
-            actual_description=type(raw).__name__,
-            message=f"Field '{key}' must be numeric.",
-        )
-    )
-
-
-def decode_opt_float(
-    cfg: Mapping[str, ConfigValue],
-    key: str,
-    default: float | None = None,
-) -> Result[CodecError, float | None]:
-    """Decode an optional float field ``key`` from a ``ConfigDict``.
-
-    Args:
-        cfg: Source configuration dictionary.
-        key: Field key.
-        default: Default float or ``None`` when absent.
-
-    Returns:
-        Result[CodecError, float | None]: ``Ok(float | None)`` or ``Err(CodecError)``.
-    """
-    if key not in cfg or cfg[key] is None:
-        return Ok(default)
-    raw = cfg[key]
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return Ok(float(raw))
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="float | None",
-            actual_description=type(raw).__name__,
-            message=f"Field '{key}' must be numeric or None.",
-        )
-    )
-
-
-def decode_opt_bool(
-    cfg: Mapping[str, ConfigValue],
-    key: str,
-    default: bool = False,
-) -> Result[CodecError, bool]:
-    """Decode an optional boolean field ``key`` from a ``ConfigDict``.
-
-    Args:
-        cfg: Source configuration dictionary.
-        key: Field key.
-        default: Default boolean when absent or ``None``.
-
-    Returns:
-        Result[CodecError, bool]: ``Ok(bool)`` or ``Err(CodecError)``.
-    """
-    if key not in cfg or cfg[key] is None:
-        return Ok(default)
-    raw = cfg[key]
-    if isinstance(raw, bool):
-        return Ok(raw)
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="bool",
-            actual_description=type(raw).__name__,
-            message=f"Field '{key}' must be a bool.",
-        )
-    )
-
-
-def decode_opt_str(
-    cfg: Mapping[str, ConfigValue],
-    key: str,
-    default: str | None = None,
-) -> Result[CodecError, str | None]:
-    """Decode an optional string field ``key`` from a ``ConfigDict``.
-
-    Args:
-        cfg: Source configuration dictionary.
-        key: Field key.
-        default: Default string or ``None`` when absent.
-
-    Returns:
-        Result[CodecError, str | None]: ``Ok(str | None)`` or ``Err(CodecError)``.
-    """
-    if key not in cfg or cfg[key] is None:
-        return Ok(default)
-    raw = cfg[key]
-    if isinstance(raw, str):
-        return Ok(raw)
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="str | None",
-            actual_description=type(raw).__name__,
-            message=f"Field '{key}' must be a str or None.",
-        )
-    )
-
-
-def decode_opt_shape(
-    cfg: Mapping[str, ConfigValue],
-    key: str,
-) -> Result[CodecError, ShapeTuple | None]:
-    """Decode an optional ``ShapeTuple`` field ``key`` from a ``ConfigDict``.
-
-    Args:
-        cfg: Source configuration dictionary.
-        key: Field key.
-
-    Returns:
-        Result[CodecError, ShapeTuple | None]: ``Ok(ShapeTuple | None)`` or ``Err(CodecError)``.
-    """
-    if key not in cfg or cfg[key] is None:
-        return Ok(None)
-    raw = cfg[key]
-    if isinstance(raw, (list, tuple)):
-        dims: list[int | None] = []
-        for idx, item in enumerate(raw):
-            if item is None:
-                dims.append(None)
-            elif isinstance(item, int) and not isinstance(item, bool):
-                dims.append(item)
-            else:
-                return Err(
-                    CodecError(
-                        path=(key, str(idx)),
-                        expected="int | None",
-                        actual_description=type(item).__name__,
-                        message=f"Invalid dimension at {key}[{idx}].",
-                    )
-                )
-        return Ok(tuple(dims))
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="sequence of (int | None)",
-            actual_description=type(raw).__name__,
-            message=f"Field '{key}' must be a shape list or tuple.",
-        )
-    )
-
-
 __all__ = [
     "BOOL_ALL_MONOID",
     "BOOL_ANY_MONOID",
@@ -627,6 +325,16 @@ __all__ = [
     "Codec",
     "CodecError",
     "ConfigDict",
+    "DEVICE_EQ",
+    "DEVICE_HASH",
+    "DEVICE_ORD",
+    "DEVICE_PRETTY",
+    "DEVICE_STR_CODEC",
+    "DTYPE_EQ",
+    "DTYPE_HASH",
+    "DTYPE_ORD",
+    "DTYPE_PRETTY",
+    "DTYPE_STR_CODEC",
     "Endo",
     "Eq",
     "Err",
@@ -660,11 +368,16 @@ __all__ = [
     "TENSOR_SHAPE_EQ",
     "TENSOR_SHAPE_MONOID",
     "TENSOR_SHAPE_ORD",
+    "Tier0Device",
     "VARIABLE_EQ",
     "Valid",
     "Validation",
     "and_then",
     "ap_validation",
+    "contramap_eq",
+    "contramap_hash",
+    "contramap_ord",
+    "decode_numeric_list",
     "decode_opt_bool",
     "decode_opt_float",
     "decode_opt_int",
@@ -672,15 +385,23 @@ __all__ = [
     "decode_opt_str",
     "decode_req_float",
     "decode_req_int",
+    "decode_req_str",
     "fold_result",
     "fold_validation",
+    "lexical_pair_ord",
     "map_err",
     "map_result",
     "map_validation",
+    "parse_device_spec",
+    "parse_dtype_result",
     "parse_keras_device_wire",
     "parse_keras_dtype_wire",
     "traverse_result",
     "traverse_validation_ne",
+    "tuple_eq",
+    "tuple_hash_witness",
+    "tuple_monoid",
+    "tuple_ord",
     "value_or",
     "zip_validation2",
     "zip_validation3",

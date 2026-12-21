@@ -16,22 +16,18 @@ from typing import TypeVar
 from ml_switcheroo_compiler import FrozenTensorArchive
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
-    ConvKernelLayout,
     DialectEqualityWitnesses,
     DialectLawSamples,
     FrontendDialectContract,
     FunctionalizedModule,
     RNGDisciplineWitness,
-    SpatialLayout,
-    StateParadigm,
     TensorTree,
     permute_4d_conv_kernel,
     verify_frontend_dialect_laws,
 )
 from ml_switcheroo_compiler.contracts.verification import materialize_archive_tensors
 from ml_switcheroo_compiler.core.config import EagerMode
-from ml_switcheroo_compiler.core.device import Device, DeviceType
-from ml_switcheroo_compiler.core.dtype import DType
+from ml_switcheroo_compiler.core.device import Device
 from ml_switcheroo_compiler.core.errors import (
     CompilerDomainError,
     FrontendLiftFault,
@@ -40,13 +36,18 @@ from ml_switcheroo_compiler.core.errors import (
 from ml_switcheroo_compiler.core.tensor import Tensor, TensorConfig
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 from ml_switcheroo_ir import AttributeValue, LogicalGraph, LogicalNode, resolve_canonical_op_domain
-from ml_switcheroo_ir.typeclasses import (
+from ml_switcheroo_types import (
+    ConvKernelLayout,
+    DType,
+    DeviceType,
     Eq,
     Err,
     NonEmpty,
     Ok,
     Result,
     STR_EQ,
+    SpatialLayout,
+    StateParadigm,
     Validation,
 )
 

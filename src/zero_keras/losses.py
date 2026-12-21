@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TypeVar, Union, overload
 
 from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.core.tensor import Tensor
+from ml_switcheroo_types import Err, parse_non_negative_float, parse_unit_interval_float
 
 from zero_keras import ops
 from zero_keras.ops.core import as_eager_tensor
@@ -539,40 +540,39 @@ def sparse_categorical_crossentropy(
     y_pred: TensorLike,
     from_logits: bool = False,
     ignore_class: int | None = None,
+    axis: int = -1,
+    label_smoothing: float = 0.0,
 ) -> EvaluatedTensor:
     """Computes the sparse categorical crossentropy loss.
 
     Args:
-        y_true: Ground truth values.
-        y_pred: The predicted values.
-        from_logits: Whether `y_pred` is expected to be a logits tensor. By
-            default, we assume that `y_pred` encodes a probability distribution.
-        ignore_class: Optional integer. The ID of a class to be ignored during
-            loss computation. This is useful, for example, in segmentation
-            problems featuring a "void" class (commonly -1 or 255) in
-            segmentation maps. By default (`ignore_class=None`), all classes are
-            considered.
-        axis: Defaults to `-1`. The dimension along which the entropy is
-            computed.
+        y_true: Ground truth integer class values.
+        y_pred: Predicted class probabilities or logits.
+        from_logits: Whether ``y_pred`` is expected to be a logits tensor.
+        ignore_class: Optional integer class ID to be ignored during loss computation.
+        axis: Feature dimension along which crossentropy is computed. Defaults to ``-1``.
+        label_smoothing: Float in ``[0, 1]`` relaxing target label confidence toward uniform.
 
     Returns:
-        Sparse categorical crossentropy loss value.
+        EvaluatedTensor: Sparse categorical crossentropy loss tensor.
 
-    Examples:
-    >>> y_true = [1, 2]
-    >>> y_pred = [[0.05, 0.95, 0], [0.1, 0.8, 0.1]]
-    >>> loss = keras.losses.sparse_categorical_crossentropy(y_true, y_pred)
-    >>> assert loss.shape == (2,)
-    >>> loss
-    array([0.0513, 2.303], dtype=float32)
-
+    Raises:
+        ValueError: If ``label_smoothing`` is outside ``[0.0, 1.0]``.
     """
-    y_true, y_pred = _to_tensor(y_true), _to_tensor(y_pred)
-    yt_shape = parse_shape(y_true.shape)
-    yp_shape = parse_shape(y_pred.shape)
+    smooth_res = parse_unit_interval_float(label_smoothing)
+    if isinstance(smooth_res, Err):
+        raise ValueError(f"label_smoothing must be between 0 and 1. Got: {label_smoothing}")
+    smooth = float(smooth_res.value)
+
+    y_true_t, y_pred_t = _to_tensor(y_true), _to_tensor(y_pred)
+    yp_shape = parse_shape(y_pred_t.shape)
+    if axis != -1 and len(yp_shape) > 1 and (axis % len(yp_shape)) != (len(yp_shape) - 1):
+        y_pred_t = ops.moveaxis(y_pred_t, axis, -1)
+        yp_shape = parse_shape(y_pred_t.shape)
+    yt_shape = parse_shape(y_true_t.shape)
     if len(yt_shape) == len(yp_shape) and yt_shape[-1] == 1:
-        y_true = ops.squeeze(y_true, axis=-1)
-    y_true_raw = ops.cast(y_true, dtype="int32")
+        y_true_t = ops.squeeze(y_true_t, axis=-1)
+    y_true_raw = ops.cast(y_true_t, dtype="int32")
     if ignore_class is not None:
         valid_mask = ops.not_equal(y_true_raw, _to_tensor(int(ignore_class)))
         safe_y_true = ops.where(valid_mask, y_true_raw, ops.zeros_like(y_true_raw))
@@ -581,18 +581,101 @@ def sparse_categorical_crossentropy(
         safe_y_true = y_true_raw
     y_true_int = ops.cast(ops.expand_dims(safe_y_true, -1), dtype="int32")
     if from_logits:
-        m = ops.max(y_pred, axis=-1, keepdims=True)
-        e = ops.exp(y_pred - m)
+        m = ops.max(y_pred_t, axis=-1, keepdims=True)
+        e = ops.exp(y_pred_t - m)
         s = ops.sum(e, axis=-1, keepdims=True)
-        log_softmax = y_pred - m - ops.log(s)
-        res = -ops.mean(ops.take_along_axis(log_softmax, y_true_int, -1), axis=-1)
+        log_probs = y_pred_t - m - ops.log(s)
     else:
-        y_pred = ops.clip(y_pred, 1e-7, 1.0 - 1e-7)
-        prob = ops.take_along_axis(y_pred, y_true_int, -1)
-        res = -ops.mean(ops.log(prob), axis=-1)
+        clipped = ops.clip(y_pred_t, 1e-7, 1.0 - 1e-7)
+        log_probs = ops.log(clipped)
+
+    target_nll = -ops.mean(ops.take_along_axis(log_probs, y_true_int, -1), axis=-1)
+    if smooth > 0.0:
+        uniform_nll = -ops.mean(log_probs, axis=-1)
+        res = (1.0 - smooth) * target_nll + smooth * uniform_nll
+    else:
+        res = target_nll
     if valid_mask is not None:
         res = ops.multiply(res, ops.cast(valid_mask, dtype=res.dtype))
     return res
+
+
+def sparse_categorical_focal_crossentropy(
+    y_true: TensorLike,
+    y_pred: TensorLike,
+    alpha: float | Sequence[float] | TensorLike = 0.25,
+    gamma: float = 2.0,
+    from_logits: bool = False,
+    ignore_class: int | None = None,
+    axis: int = -1,
+) -> EvaluatedTensor:
+    """Compute the alpha-balanced sparse categorical focal crossentropy loss.
+
+    Applies focal modulation ``alpha_t * (1 - p_t) ** gamma * (-log(p_t))`` directly
+    to integer class targets ``y_true`` without requiring manual one-hot expansion.
+
+    Args:
+        y_true: Ground-truth integer class indices of shape ``(...,)`` or ``(..., 1)``.
+        y_pred: Predicted class probabilities or logits.
+        alpha: Scalar float or per-class float sequence/tensor balancing class weights.
+        gamma: Non-negative focusing parameter down-weighting easy examples.
+        from_logits: Whether ``y_pred`` contains unnormalized logits.
+        ignore_class: Optional integer class ID to exclude from loss calculation.
+        axis: Feature axis along which class probabilities/logits lie.
+
+    Returns:
+        EvaluatedTensor: Unreduced per-sample sparse categorical focal loss tensor.
+
+    Raises:
+        ValueError: If ``gamma`` is negative.
+    """
+    gamma_res = parse_non_negative_float(gamma)
+    if isinstance(gamma_res, Err):
+        raise ValueError(f"`gamma` must be a non-negative float, got {gamma!r}.")
+    gamma_val = float(gamma_res.value)
+
+    y_true_t, y_pred_t = _to_tensor(y_true), _to_tensor(y_pred)
+    yp_shape = parse_shape(y_pred_t.shape)
+    if axis != -1 and len(yp_shape) > 1 and (axis % len(yp_shape)) != (len(yp_shape) - 1):
+        y_pred_t = ops.moveaxis(y_pred_t, axis, -1)
+        yp_shape = parse_shape(y_pred_t.shape)
+    yt_shape = parse_shape(y_true_t.shape)
+    if len(yt_shape) == len(yp_shape) and yt_shape[-1] == 1:
+        y_true_t = ops.squeeze(y_true_t, axis=-1)
+
+    y_true_raw = ops.cast(y_true_t, dtype="int32")
+    if ignore_class is not None:
+        valid_mask = ops.not_equal(y_true_raw, _to_tensor(int(ignore_class)))
+        safe_y_true = ops.where(valid_mask, y_true_raw, ops.zeros_like(y_true_raw))
+    else:
+        valid_mask = None
+        safe_y_true = y_true_raw
+    y_true_int = ops.cast(ops.expand_dims(safe_y_true, -1), dtype="int32")
+
+    if from_logits:
+        m = ops.max(y_pred_t, axis=-1, keepdims=True)
+        e = ops.exp(y_pred_t - m)
+        s = ops.sum(e, axis=-1, keepdims=True)
+        log_probs = y_pred_t - m - ops.log(s)
+        probs = ops.exp(log_probs)
+    else:
+        probs = ops.clip(y_pred_t, 1e-7, 1.0 - 1e-7)
+        log_probs = ops.log(probs)
+
+    p_t = ops.mean(ops.take_along_axis(probs, y_true_int, -1), axis=-1)
+    ce = -ops.mean(ops.take_along_axis(log_probs, y_true_int, -1), axis=-1)
+    modulating = ops.power(ops.maximum(1.0 - p_t, 0.0), gamma_val)
+
+    if isinstance(alpha, (int, float)) and not isinstance(alpha, bool):
+        focal = float(alpha) * modulating * ce
+    else:
+        alpha_tensor = ops.cast(_to_tensor(alpha), dtype=ce.dtype)
+        alpha_t = ops.take(alpha_tensor, safe_y_true, axis=0)
+        focal = alpha_t * modulating * ce
+
+    if valid_mask is not None:
+        focal = ops.multiply(focal, ops.cast(valid_mask, dtype=focal.dtype))
+    return focal
 
 
 def binary_focal_crossentropy(
@@ -2698,6 +2781,7 @@ class SparseCategoricalCrossentropy(Loss):
         ignore_class: int | None = None,
         reduction: str | None = "sum_over_batch_size",
         axis: int = -1,
+        label_smoothing: float = 0.0,
         name: str = "sparse_categorical_crossentropy",
         dtype: str | None = None,
         **kwargs: _LossKwarg,
@@ -2709,15 +2793,23 @@ class SparseCategoricalCrossentropy(Loss):
             ignore_class: Optional class index to ignore during loss calculation.
             reduction: Reduction mode applied across batch samples.
             axis: Feature axis along which crossentropy is computed.
+            label_smoothing: Float in ``[0, 1]`` relaxing target label confidence.
             name: String name for the loss instance.
             dtype: Optional computation dtype string.
             **kwargs: Additional keyword arguments.
+
+        Raises:
+            ValueError: If ``label_smoothing`` is outside ``[0.0, 1.0]``.
         """
         _ = kwargs
+        smooth_res = parse_unit_interval_float(label_smoothing)
+        if isinstance(smooth_res, Err):
+            raise ValueError(f"label_smoothing must be between 0 and 1. Got: {label_smoothing}")
         super().__init__(reduction=reduction, name=name, dtype=dtype)
         self.from_logits = from_logits
         self.ignore_class = ignore_class
         self.axis = axis
+        self.label_smoothing: float = float(smooth_res.value)
 
     def call(self, y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
         """Compute unreduced sparse categorical crossentropy loss between ``y_true`` and ``y_pred``.
@@ -2730,18 +2822,120 @@ class SparseCategoricalCrossentropy(Loss):
             TensorLike: Unreduced sparse categorical crossentropy loss tensor.
         """
         return sparse_categorical_crossentropy(
-            y_true, y_pred, from_logits=self.from_logits, ignore_class=self.ignore_class
+            y_true,
+            y_pred,
+            from_logits=self.from_logits,
+            ignore_class=self.ignore_class,
+            axis=self.axis,
+            label_smoothing=self.label_smoothing,
         )
 
     def get_config(self) -> ConfigDict:
         """Return serializable configuration for ``SparseCategoricalCrossentropy``.
 
         Returns:
-            TensorLike: Configuration dictionary.
+            ConfigDict: Configuration dictionary.
         """
         cfg = dict(super().get_config())
         cfg.update(
             {
+                "from_logits": self.from_logits,
+                "ignore_class": self.ignore_class,
+                "axis": self.axis,
+                "label_smoothing": self.label_smoothing,
+            }
+        )
+        return cfg
+
+
+class SparseCategoricalFocalCrossentropy(Loss):
+    """Compute the sparse categorical focal crossentropy loss for integer labels.
+
+    Applies alpha-balanced focal modulation ``alpha_t * (1 - p_t) ** gamma * CE``
+    to down-weight well-classified examples when labels are provided as sparse
+    integer class indices.
+    """
+
+    def __init__(
+        self,
+        alpha: float | Sequence[float] | TensorLike = 0.25,
+        gamma: float = 2.0,
+        from_logits: bool = False,
+        ignore_class: int | None = None,
+        axis: int = -1,
+        reduction: str | None = "sum_over_batch_size",
+        name: str = "sparse_categorical_focal_crossentropy",
+        dtype: str | None = None,
+        **kwargs: _LossKwarg,
+    ) -> None:
+        """Initialize the SparseCategoricalFocalCrossentropy loss.
+
+        Args:
+            alpha: Scalar float or per-class float sequence weighting classes.
+            gamma: Non-negative focusing parameter reducing easy-example weight.
+            from_logits: Whether ``y_pred`` contains unnormalized logits.
+            ignore_class: Optional integer class ID excluded from loss computation.
+            axis: Feature axis along which class probabilities/logits are located.
+            reduction: Reduction mode applied across batch samples.
+            name: Optional string name for the loss instance.
+            dtype: Optional computation dtype string or policy.
+            **kwargs: Additional keyword arguments.
+
+        Raises:
+            ValueError: If ``gamma`` is negative.
+        """
+        _ = kwargs
+        gamma_res = parse_non_negative_float(gamma)
+        if isinstance(gamma_res, Err):
+            raise ValueError(f"`gamma` must be a non-negative float, got {gamma!r}.")
+        super().__init__(reduction=reduction, name=name, dtype=dtype)
+        self.alpha: float | Sequence[float] | TensorLike = alpha
+        self.gamma: float = float(gamma_res.value)
+        self.from_logits: bool = bool(from_logits)
+        self.ignore_class: int | None = ignore_class
+        self.axis: int = int(axis)
+
+    def call(self, y_true: TensorLike, y_pred: TensorLike) -> TensorLike:
+        """Compute unreduced sparse categorical focal crossentropy loss.
+
+        Args:
+            y_true: Ground-truth integer class indices.
+            y_pred: Predicted class probabilities or logits.
+
+        Returns:
+            TensorLike: Unreduced sparse categorical focal loss tensor.
+        """
+        return sparse_categorical_focal_crossentropy(
+            y_true,
+            y_pred,
+            alpha=self.alpha,
+            gamma=self.gamma,
+            from_logits=self.from_logits,
+            ignore_class=self.ignore_class,
+            axis=self.axis,
+        )
+
+    def get_config(self) -> ConfigDict:
+        """Return serializable configuration for ``SparseCategoricalFocalCrossentropy``.
+
+        Returns:
+            ConfigDict: Configuration dictionary.
+        """
+        cfg = dict(super().get_config())
+        if isinstance(self.alpha, (int, float)) and not isinstance(self.alpha, bool):
+            alpha_cfg: ConfigValue = float(self.alpha)
+        elif isinstance(self.alpha, (list, tuple)):
+            alpha_cfg = [
+                float(v)
+                for v in self.alpha
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            ]
+        else:
+            alpha_cfg = str(self.alpha)
+        cfg.update(
+            {
+                "alpha": alpha_cfg,
+                "gamma": self.gamma,
                 "from_logits": self.from_logits,
                 "ignore_class": self.ignore_class,
                 "axis": self.axis,
@@ -2939,6 +3133,7 @@ _LOSS_REGISTRY: dict[str, type[Loss]] = {
     "MeanSquaredLogarithmicError": MeanSquaredLogarithmicError,
     "Poisson": Poisson,
     "SparseCategoricalCrossentropy": SparseCategoricalCrossentropy,
+    "SparseCategoricalFocalCrossentropy": SparseCategoricalFocalCrossentropy,
     "SquaredHinge": SquaredHinge,
     "Tversky": Tversky,
 }
@@ -3103,6 +3298,7 @@ def get(identifier: LossIdentifier | _LossIdT) -> LossIdentifier | _LossIdT:
             "mean_squared_logarithmic_error": MeanSquaredLogarithmicError,
             "categorical_crossentropy": CategoricalCrossentropy,
             "sparse_categorical_crossentropy": SparseCategoricalCrossentropy,
+            "sparse_categorical_focal_crossentropy": SparseCategoricalFocalCrossentropy,
             "binary_crossentropy": BinaryCrossentropy,
             "binary_focal_crossentropy": BinaryFocalCrossentropy,
             "categorical_focal_crossentropy": CategoricalFocalCrossentropy,
@@ -3247,6 +3443,7 @@ __all__ = [
     "Poisson",
     "Reduction",
     "SparseCategoricalCrossentropy",
+    "SparseCategoricalFocalCrossentropy",
     "SquaredHinge",
     "Tversky",
     "binary_crossentropy",
@@ -3272,6 +3469,7 @@ __all__ = [
     "poisson",
     "serialize",
     "sparse_categorical_crossentropy",
+    "sparse_categorical_focal_crossentropy",
     "squared_hinge",
     "tversky",
 ]

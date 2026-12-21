@@ -903,7 +903,7 @@ def test_root_symbols() -> None:
     assert zero_keras.remat is not None
     assert zero_keras.version is not None
 
-    assert zero_keras.__version__ == "3.15.1"
+    assert zero_keras.__version__ == "3.16.0"
     assert zero_keras.version() == zero_keras.__version__
     assert zero_keras.remat(lambda x: x)(1) == 1
 

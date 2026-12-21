@@ -210,6 +210,71 @@ def lu_factor(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Tensor
     return _dispatch_op("lu_factor", _msc_decompositions_lu_factor, (x, *args), kwargs)
 
 
+def matrix_power(x: TensorLike, n: int) -> EvaluatedTensor:
+    """Raise a square matrix (or batch of square matrices) to the integer power ``n``.
+
+    Computes ``x ** n`` via repeated matrix squaring for ``n > 0``, returns the
+    matching identity matrix (or batch of identity matrices) for ``n == 0``, and
+    raises ``inv(x)`` to ``abs(n)`` for ``n < 0``.
+
+    Args:
+        x: Input tensor of shape ``(..., M, M)``.
+        n: Integer exponent.
+
+    Returns:
+        EvaluatedTensor: Matrix power tensor of shape ``(..., M, M)``.
+
+    Raises:
+        TypeError: If ``n`` is not an integer (or is a boolean).
+        ValueError: If ``x`` has rank less than 2 or non-square trailing dimensions.
+    """
+    from zero_keras.ops.core import cast, convert_to_tensor, dtype as _ops_dtype
+    from zero_keras.ops.numpy import broadcast_to, eye, matmul
+    from zero_keras.tensors import KerasTensor
+    from zero_keras.types import parse_shape
+
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise TypeError(f"Exponent `n` must be an integer, got {type(n).__name__}.")
+    t: EvaluatedTensor = x if isinstance(x, KerasTensor) else convert_to_tensor(x)
+    s = parse_shape(t.shape)
+    if len(s) < 2:
+        raise ValueError(f"`matrix_power` requires at least a 2D tensor, got shape {s}.")
+    rows, cols = s[-2], s[-1]
+    if rows is not None and cols is not None and rows != cols:
+        raise ValueError(f"Last 2 dimensions of `x` must be square, got {s}.")
+
+    dt = _ops_dtype(t)
+    work_dt = "float64" if dt == "float64" else ("float32" if n < 0 and "int" in dt else dt)
+    base: EvaluatedTensor = cast(t, work_dt) if work_dt != dt else t
+
+    if isinstance(base, KerasTensor) and base.is_keras_symbolic:
+        return KerasTensor(shape=s, dtype=work_dt)
+
+    m_dim = int(rows if rows is not None else (cols if cols is not None else 1))
+    ident = eye(m_dim, dtype=work_dt)
+    if len(s) > 2:
+        batch_concrete = tuple(int(d) for d in s[:-2] if d is not None)
+        ident = broadcast_to(ident, (*batch_concrete, m_dim, m_dim))
+
+    if n == 0:
+        return ident
+    exp_abs = n
+    if n < 0:
+        base = cast(inv(cast(base, "float64" if dt == "float64" else "float32")), work_dt)
+        exp_abs = -n
+
+    result: EvaluatedTensor | None = None
+    power_acc: EvaluatedTensor = base
+    rem = exp_abs
+    while rem > 0:
+        if rem & 1:
+            result = power_acc if result is None else matmul(result, power_acc)
+        rem >>= 1
+        if rem > 0:
+            power_acc = matmul(power_acc, power_acc)
+    return result if result is not None else ident
+
+
 def matrix_rank(
     x: TensorLike,
     tol: TensorLike | None = None,
@@ -413,6 +478,7 @@ __all__ = [
     "logdet",
     "lstsq",
     "lu_factor",
+    "matrix_power",
     "matrix_rank",
     "norm",
     "pinv",

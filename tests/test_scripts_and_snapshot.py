@@ -120,22 +120,24 @@ def test_generate_semantic_plan_script(tmp_path: Path) -> None:
 
     snap_path = generate_semantic_plan.resolve_snapshot_path(None)
     assert snap_path.exists()
+    assert snap_path.name == "keras_v3.16.0.json"
+    assert "ml_ecosystem_snapshots" in snap_path.as_posix()
     assert generate_semantic_plan.resolve_snapshot_path(snap_path) == snap_path
     assert generate_semantic_plan.resolve_snapshot_path(tmp_path / "missing.json") == snap_path
 
     out_md = tmp_path / "SEMANTIC_PLAN.md"
     total = generate_semantic_plan.generate_plan(snap_path, out_md)
-    assert total == 676
+    assert total == 689
     assert out_md.exists()
 
-    with mock.patch("scripts.generate_semantic_plan.generate_plan", return_value=676):
+    with mock.patch("scripts.generate_semantic_plan.generate_plan", return_value=689):
         assert generate_semantic_plan.main() == 0
 
-    not_found_err = Err(SnapshotNotFoundFault(target="keras_v3.15.1.json"))
+    not_found_err = Err(SnapshotNotFoundFault(target="keras_v3.16.0.json"))
 
     seeded_home = tmp_path / "seeded_home"
     seeded_cache = (
-        seeded_home / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.15.1.json"
+        seeded_home / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.16.0.json"
     )
     seeded_cache.parent.mkdir(parents=True, exist_ok=True)
     seeded_cache.write_text("{}", encoding="utf-8")
@@ -193,6 +195,8 @@ def test_check_compliance_script(tmp_path: Path) -> None:
         cache_path=tmp_path / "nonexistent_cache.json"
     )
     assert fallback_snap.exists()
+    assert fallback_snap.name == "keras_v3.16.0.json"
+    assert "ml_ecosystem_snapshots" in fallback_snap.as_posix()
 
     assert check_compliance.parse_todo_plan_unchecked(tmp_path / "no_todo.md") == set()
     todo_sample = tmp_path / "TODO_PLAN.md"
@@ -319,7 +323,7 @@ def test_check_compliance_script(tmp_path: Path) -> None:
             {
                 "schema_version": "1.0.0",
                 "target": "keras",
-                "version": "3.15.1",
+                "version": "3.16.0",
                 "categories": {
                     "layer": [
                         {

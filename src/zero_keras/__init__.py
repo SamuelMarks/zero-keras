@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__: str = "3.15.1"
+__version__: str = "3.16.0"
 
 import os
 

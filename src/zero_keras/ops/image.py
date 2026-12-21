@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Sequence
+import itertools
+import math
 
 import ml_switcheroo_compiler.ops as msc_ops
 from ml_switcheroo_compiler.ops.vision.affine import (
@@ -982,6 +985,234 @@ class _ImageOps:
         return _dispatch_tensor_op("sharpen", _msc_sharpen, (images, *args), kwargs)
 
     @staticmethod
+    def reconstruct_patches(
+        patches: TensorLike,
+        size: int | Sequence[int],
+        output_size: Sequence[int] | None = None,
+        strides: int | Sequence[int] | None = None,
+        padding: str = "valid",
+        data_format: str | None = None,
+        reduction: str = "mean",
+    ) -> EvaluatedTensor:
+        """Reconstruct 2D image(s) or 3D volume(s) from extracted patches.
+
+        Acts as the inverse of ``keras.ops.image.extract_patches`` across 2D and 3D
+        spatial grids, supporting batched and unbatched tensors, ``"channels_last"``
+        and ``"channels_first"`` layouts, ``"valid"`` and ``"same"`` padding, and
+        ``"mean"`` or ``"sum"`` overlap reduction.
+
+        Args:
+            patches: Extracted patches tensor (3D/4D for 2D patches or 4D/5D for 3D patches).
+            size: Patch size integer or tuple of 2 (for 2D) or 3 (for 3D) positive integers.
+            output_size: Target spatial shape ``(H, W)`` or ``(D, H, W)`` (required when ``padding="same"``).
+            strides: Extraction stride integer or spatial tuple; defaults to ``size``.
+            padding: Padding mode used during extraction (``"valid"`` or ``"same"``).
+            data_format: Channel layout ``"channels_last"`` or ``"channels_first"``; defaults to ``config.image_data_format()``.
+            reduction: Overlap combination mode (``"mean"`` or ``"sum"``).
+
+        Returns:
+            EvaluatedTensor: Reconstructed image or volume tensor.
+
+        Raises:
+            ValueError: If ``data_format``, ``padding``, ``reduction``, ``size``, ``strides``,
+                ``patches`` rank/channels, or ``output_size`` are invalid or inconsistent.
+        """
+        from zero_keras import config as zk_config
+        from zero_keras.ops.core import (
+            cast,
+            convert_to_tensor,
+            dtype as _ops_dtype,
+        )
+        from zero_keras.ops.numpy import (
+            expand_dims,
+            greater,
+            ones,
+            ones_like,
+            pad,
+            reshape,
+            squeeze,
+            transpose,
+            where,
+        )
+        from zero_keras.tensors import KerasTensor
+        from zero_keras.types import parse_int_shape
+
+        fmt = (
+            (zk_config.image_data_format() if data_format is None else data_format).lower().strip()
+        )
+        if fmt not in ("channels_last", "channels_first"):
+            raise ValueError(f"Invalid `data_format`: {data_format!r}.")
+        is_cf = fmt == "channels_first"
+
+        pad_mode = padding.lower().strip()
+        if pad_mode not in ("valid", "same"):
+            raise ValueError(f"Invalid `padding`: {padding!r}. Expected 'valid' or 'same'.")
+
+        red_mode = reduction.lower().strip()
+        if red_mode not in ("mean", "sum"):
+            raise ValueError(f"Invalid `reduction`: {reduction!r}. Expected 'mean' or 'sum'.")
+
+        p_in: EvaluatedTensor = (
+            patches if isinstance(patches, KerasTensor) else convert_to_tensor(patches)
+        )
+        p_shape = parse_shape(p_in.shape)
+
+        if isinstance(size, Sequence) and not isinstance(size, (str, bytes)):
+            if len(size) not in (2, 3):
+                raise ValueError(f"`size` tuple must have length 2 or 3, got {size!r}.")
+            spatial_ndim = len(size)
+            patch_size = builtins.tuple(int(v) for v in size)
+        else:
+            spatial_ndim = (
+                3
+                if (len(p_shape) == 5 or (output_size is not None and len(output_size) == 3))
+                else 2
+            )
+            patch_size = (int(size),) * spatial_ndim
+
+        if len(p_shape) not in (spatial_ndim + 1, spatial_ndim + 2):
+            raise ValueError(
+                f"Invalid `patches` rank {len(p_shape)} for {spatial_ndim}D patch reconstruction."
+            )
+        unbatched = len(p_shape) == spatial_ndim + 1
+
+        if strides is None:
+            strides_t = patch_size
+        elif isinstance(strides, int):
+            strides_t = (int(strides),) * spatial_ndim
+        else:
+            if len(strides) != spatial_ndim:
+                raise ValueError(f"`strides` must have length {spatial_ndim}, got {strides!r}.")
+            strides_t = builtins.tuple(int(v) for v in strides)
+
+        if unbatched:
+            batch_prefix: ShapeTuple = ()
+            grid_dims = p_shape[1:] if is_cf else p_shape[:-1]
+            flat_dim = p_shape[0] if is_cf else p_shape[-1]
+        else:
+            batch_prefix = (p_shape[0],)
+            grid_dims = p_shape[2:] if is_cf else p_shape[1:-1]
+            flat_dim = p_shape[1] if is_cf else p_shape[-1]
+
+        patch_vol = math.prod(patch_size)
+        if flat_dim is not None:
+            if flat_dim % patch_vol != 0:
+                raise ValueError(
+                    f"Flat patch dimension {flat_dim} is not divisible by patch volume {patch_vol}."
+                )
+            c_dim: int | None = flat_dim // patch_vol
+        else:
+            c_dim = None
+
+        if pad_mode == "same":
+            if output_size is None or len(output_size) != spatial_ndim:
+                raise ValueError(
+                    f"`output_size` of length {spatial_ndim} is required when `padding='same'`."
+                )
+            target_spatial: tuple[int | None, ...] = builtins.tuple(int(v) for v in output_size)
+        else:
+            inferred_valid: tuple[int | None, ...] = builtins.tuple(
+                ((g - 1) * st + ps) if g is not None else None
+                for g, st, ps in zip(grid_dims, strides_t, patch_size)
+            )
+            if output_size is not None:
+                if len(output_size) != spatial_ndim:
+                    raise ValueError(
+                        f"`output_size` must have length {spatial_ndim}, got {output_size!r}."
+                    )
+                out_ints = builtins.tuple(int(v) for v in output_size)
+                for dim_idx, (exp_d, got_d) in enumerate(zip(inferred_valid, out_ints)):
+                    if exp_d is not None and exp_d != got_d:
+                        raise ValueError(
+                            f"`output_size[{dim_idx}]={got_d}` does not match valid coverage `{exp_d}`."
+                        )
+                target_spatial = out_ints
+            else:
+                target_spatial = inferred_valid
+
+        dt = _ops_dtype(p_in)
+        if isinstance(p_in, KerasTensor) and p_in.is_keras_symbolic:
+            sym_shape = (
+                (*batch_prefix, c_dim, *target_spatial)
+                if is_cf
+                else (*batch_prefix, *target_spatial, c_dim)
+            )
+            return KerasTensor(shape=sym_shape, dtype=dt)
+
+        p_batched: EvaluatedTensor = expand_dims(p_in, axis=0) if unbatched else p_in
+        if is_cf:
+            perm_to_cl = (0, *builtins.range(2, spatial_ndim + 2), 1)
+            p_batched = transpose(p_batched, perm_to_cl)
+
+        b_shape = parse_int_shape(p_batched.shape)
+        batch_n = b_shape[0]
+        grid_ints = b_shape[1 : 1 + spatial_ndim]
+        c_int = b_shape[-1] // patch_vol
+        concrete_target = builtins.tuple(
+            int(t_d) if t_d is not None else ((g - 1) * st + ps)
+            for t_d, g, st, ps in zip(target_spatial, grid_ints, strides_t, patch_size)
+        )
+
+        pad_befores_list: list[int] = []
+        canvas_dims_list: list[int] = []
+        for t_d, g, st, ps in zip(concrete_target, grid_ints, strides_t, patch_size):
+            covered = (g - 1) * st + ps
+            if pad_mode == "same":
+                total_pad = builtins.max(covered - t_d, 0)
+                pad_befores_list.append(total_pad // 2)
+                canvas_dims_list.append(builtins.max(t_d + total_pad, covered))
+            else:
+                pad_befores_list.append(0)
+                canvas_dims_list.append(builtins.max(t_d, covered))
+        pad_befores = builtins.tuple(pad_befores_list)
+        canvas_spatial = builtins.tuple(canvas_dims_list)
+
+        unflat = reshape(p_batched, (batch_n, *grid_ints, *patch_size, c_int))
+        work_dt = "float64" if dt == "float64" else "float32"
+        canvas: EvaluatedTensor = zeros((batch_n, *canvas_spatial, c_int), dtype=work_dt)
+        unflat_w = cast(unflat, work_dt)
+        counts: EvaluatedTensor = zeros((1, *canvas_spatial, 1), dtype=work_dt)
+        ones_patch = ones((1, *patch_size, 1), dtype=work_dt)
+
+        win_shape = (batch_n, *patch_size, c_int)
+        for grid_coord in itertools.product(*(builtins.range(g) for g in grid_ints)):
+            patch_key = (
+                builtins.slice(None),
+                *grid_coord,
+                *(builtins.slice(None) for _ in patch_size),
+                builtins.slice(None),
+            )
+            patch_val = reshape(unflat_w[patch_key], win_shape)
+            spatial_starts = builtins.tuple(gc * st for gc, st in zip(grid_coord, strides_t))
+            pad_widths: list[tuple[int, int]] = [
+                (0, 0),
+                *(
+                    (st_i, canv_i - st_i - ps_i)
+                    for st_i, canv_i, ps_i in zip(spatial_starts, canvas_spatial, patch_size)
+                ),
+                (0, 0),
+            ]
+            canvas = add(canvas, pad(patch_val, pad_widths))
+            if red_mode == "mean":
+                counts = add(counts, pad(ones_patch, pad_widths))
+
+        if red_mode == "mean":
+            safe_counts = where(greater(counts, 0.0), counts, ones_like(counts))
+            canvas = divide(canvas, safe_counts)
+
+        crop_key = (
+            builtins.slice(None),
+            *(builtins.slice(pb, pb + td) for pb, td in zip(pad_befores, concrete_target)),
+            builtins.slice(None),
+        )
+        out_cl: EvaluatedTensor = cast(canvas[crop_key], dt)
+
+        if is_cf:
+            perm_to_cf = (0, spatial_ndim + 1, *builtins.range(1, spatial_ndim + 1))
+            out_cl = transpose(out_cl, perm_to_cf)
+        return squeeze(out_cl, axis=0) if unbatched else out_cl
+
+    @staticmethod
     def solarize(images: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> EvaluatedTensor:
         """Invert pixel intensities above ``threshold`` within ``value_range``.
 
@@ -1020,6 +1251,7 @@ random_color_jitter = _ImageOps.random_color_jitter
 random_erasing = _ImageOps.random_erasing
 random_flip = _ImageOps.random_flip
 random_rotation = _ImageOps.random_rotation
+reconstruct_patches = _ImageOps.reconstruct_patches
 resize = _ImageOps.resize
 resize_bicubic = _ImageOps.resize_bicubic
 resize_bilinear = _ImageOps.resize_bilinear
@@ -1058,6 +1290,7 @@ __all__ = [
     "random_erasing",
     "random_flip",
     "random_rotation",
+    "reconstruct_patches",
     "resize",
     "resize_bicubic",
     "resize_bilinear",

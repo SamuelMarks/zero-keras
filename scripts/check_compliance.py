@@ -1,13 +1,13 @@
-"""Verify 100% API and behavioral compliance with ``ml-ecosystem-snapshots`` (`v0.0.9`).
+"""Verify 100% API and behavioral compliance with ``ml-ecosystem-snapshots`` (`v0.0.11`).
 
 Validates that:
-1. Every ``GhostRef`` (and alias) in ``keras_v3.15.1.json`` (`v0.0.9`, ``SnapshotEnvelope`` v2.0.0)
+1. Every ``GhostRef`` (and alias) in ``keras_v3.16.0.json`` (`v0.0.11`, ``SnapshotEnvelope`` v2.0.0)
    resolves in ``zero_keras`` across the official module hierarchy.
 2. Every symbol matches its official ``kind`` (``class`` vs ``function``), implements
    required class fields/methods (``__init__``, ``get_config``, ``from_config``),
    carries a non-empty docstring, and has explicit type annotations on all parameters.
 3. Every symbol implements all minimum official parameters, parameter kinds, and
-   default values from ``keras_v3.15.1.json``.
+   default values from ``keras_v3.16.0.json``.
 4. Zero ``NotImplementedError`` raises exist anywhere in ``src/zero_keras/``.
 """
 
@@ -29,8 +29,7 @@ from ml_ecosystem_snapshots.cli.resolver import (
 )
 from ml_ecosystem_snapshots.typeclasses import SNAPSHOT_ENVELOPE_JSON_CODEC
 from ml_switcheroo_ir.schema.ghost import GhostParam, GhostRef, SnapshotEnvelope
-from ml_switcheroo_ir.typeclasses import Ok
-from ml_switcheroo_ir.types import JsonValue
+from ml_switcheroo_types import JsonValue, Ok
 from zero_keras.types import ConfigValue, ScalarValue, SupportsGetConfig, TensorLike
 
 ResolvedSymbol = Union[
@@ -48,24 +47,24 @@ ResolvedSymbol = Union[
 def _resolve_default_snapshot_path(
     cache_path: Path | None = None,
 ) -> Path:
-    """Resolve ``keras_v3.15.1.json`` prioritizing the installed ``ml-ecosystem-snapshots`` (`v0.0.9`) wheel.
+    """Resolve ``keras_v3.16.0.json`` prioritizing the installed ``ml-ecosystem-snapshots`` (`v0.0.11`) wheel.
 
     Args:
         cache_path: Optional explicit override path for a cached snapshot file.
 
     Returns:
-        Path: Resolved ``Path`` to ``keras_v3.15.1.json``.
+        Path: Resolved ``Path`` to ``keras_v3.16.0.json``.
     """
     if cache_path is not None and cache_path.exists():
         return cache_path
-    pkg_res = _resolve_pkg_snapshot_path("keras_v3.15.1.json")
+    pkg_res = _resolve_pkg_snapshot_path("keras_v3.16.0.json")
     if isinstance(pkg_res, Ok):
         return Path(pkg_res.value)
     return (
         cache_path
         if cache_path is not None
         else (
-            Path.home() / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.15.1.json"
+            Path.home() / ".cache" / "ml_ecosystem_snapshots" / "snapshots" / "keras_v3.16.0.json"
         )
     )
 
@@ -169,7 +168,7 @@ def verify_endpoint_contract(
     - Minimum official parameter names, kinds, and default presence (when ``check_signature`` is True)
 
     Args:
-        ref: The ``GhostRef`` specification from ``keras_v3.15.1.json``.
+        ref: The ``GhostRef`` specification from ``keras_v3.16.0.json``.
         target: The resolved ``zero_keras`` class or function.
         check_signature: Whether to enforce full parameter signature matching.
 
@@ -241,7 +240,7 @@ def _decode_snapshot_envelope(raw_data: JsonValue) -> SnapshotEnvelope:
     """Decode ``raw_data`` into a ``SnapshotEnvelope`` via ``SNAPSHOT_ENVELOPE_JSON_CODEC``.
 
     Args:
-        raw_data: Parsed JSON payload from ``keras_v3.15.1.json``.
+        raw_data: Parsed JSON payload from ``keras_v3.16.0.json``.
 
     Returns:
         SnapshotEnvelope: Validated snapshot envelope.
@@ -256,10 +255,10 @@ def check_snapshot_compliance(
     snapshot_path: str | Path | None = None,
     todo_plan_path: str | Path | None = None,
 ) -> tuple[int, int, list[str]]:
-    """Verify every GhostRef in ``keras_v3.15.1.json`` (`v0.0.9`) against ``zero_keras``.
+    """Verify every GhostRef in ``keras_v3.16.0.json`` (`v0.0.11`) against ``zero_keras``.
 
     Args:
-        snapshot_path: Optional explicit path to ``keras_v3.15.1.json``.
+        snapshot_path: Optional explicit path to ``keras_v3.16.0.json``.
         todo_plan_path: Optional explicit path to a ``TODO_PLAN.md`` file for signature tracking.
 
     Returns:
@@ -318,10 +317,10 @@ def main(
     src_root: str | Path = "src/zero_keras",
     todo_plan_path: str | Path | None = None,
 ) -> int:
-    """Run snapshot (`v0.0.9`) and ``NotImplementedError`` compliance checks.
+    """Run snapshot (`v0.0.11`) and ``NotImplementedError`` compliance checks.
 
     Args:
-        snapshot_path: Optional explicit path to ``keras_v3.15.1.json``.
+        snapshot_path: Optional explicit path to ``keras_v3.16.0.json``.
         src_root: Root directory of ``zero_keras`` source files.
         todo_plan_path: Optional explicit path to ``TODO_PLAN.md``.
 

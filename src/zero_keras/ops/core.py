@@ -5,11 +5,13 @@ from __future__ import annotations
 import builtins
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
+import inspect
 import math
 from types import ModuleType, TracebackType
 from typing import Protocol, Union, overload, runtime_checkable
 
-from ml_switcheroo_ir.typeclasses import Err
+from ml_switcheroo_compiler.grad import GradOptions, grad as _msc_grad
+from ml_switcheroo_types import Err
 
 from ml_switcheroo_compiler.backends.eager_registry.types_base import (
     BackendArg,
@@ -42,6 +44,7 @@ from zero_keras.types import (
     DTypeLike,
     DTypePolicyProtocol,
     EvaluatedTensor,
+    NestedTensor,
     ShapeCarrierProtocol,
     ShapeTuple,
     SupportsCall,
@@ -73,6 +76,7 @@ class _RuntimeProtocolModuleProtocol(Protocol):
 
 _CACHED_BACKEND_MODULES: tuple[str, ...] = (
     "numpy",
+    "numpy.ma",
     "numpy.linalg",
     "numpy.fft",
     "numpy.random",
@@ -87,6 +91,24 @@ _CACHED_BACKEND_MODULES: tuple[str, ...] = (
 )
 
 
+def _extract_static_module_members(
+    mod: ModuleType,
+) -> Mapping[str, BackendOperand | ModuleType]:
+    """Extract non-dunder static attributes from ``mod`` via ``inspect.getattr_static``.
+
+    Args:
+        mod: Imported runtime backend module.
+
+    Returns:
+        Mapping[str, BackendOperand | ModuleType]: Statically extracted symbol mapping.
+    """
+    out: dict[str, BackendOperand | ModuleType] = {}
+    for sym in dir(mod):
+        if not sym.startswith("__"):
+            out[sym] = inspect.getattr_static(mod, sym)
+    return out
+
+
 def _install_cached_backend_bindings(
     proto_mod: ModuleType | BackendArg | _RuntimeProtocolModuleProtocol | None = None,
 ) -> bool:
@@ -98,17 +120,23 @@ def _install_cached_backend_bindings(
     Returns:
         bool: ``True`` when memoized extractors were installed, ``False`` if unavailable.
     """
-    resolved: ModuleType | BackendArg | _RuntimeProtocolModuleProtocol | None = (
-        proto_mod
-        if proto_mod is not None
-        else BackendRegistry.try_load_optional_module(
+    BackendRegistry.try_load_optional_module("numpy.ma")
+    if proto_mod is not None:
+        if not isinstance(proto_mod, _RuntimeProtocolModuleProtocol):
+            return False
+        raw_extractor: Callable[[ModuleType], Mapping[str, BackendOperand | ModuleType]] = (
+            proto_mod.extract_numpy_module_bindings
+        )
+    else:
+        loaded = BackendRegistry.try_load_optional_module(
             "ml_switcheroo_compiler.backends.numpy._runtime_protocol"
         )
-    )
-    if not isinstance(resolved, _RuntimeProtocolModuleProtocol):
-        return False
+        raw_extractor = (
+            loaded.extract_numpy_module_bindings
+            if isinstance(loaded, _RuntimeProtocolModuleProtocol)
+            else _extract_static_module_members
+        )
 
-    raw_extractor = resolved.extract_numpy_module_bindings
     table_cache: dict[int, Mapping[str, BackendOperand | ModuleType]] = {}
 
     def _cached_extract(mod: ModuleType) -> Mapping[str, BackendOperand | ModuleType]:
@@ -123,7 +151,9 @@ def _install_cached_backend_bindings(
         key = id(mod)
         cached = table_cache.get(key)
         if cached is None:
-            cached = raw_extractor(mod)
+            extracted = dict(_extract_static_module_members(mod))
+            extracted.update(raw_extractor(mod))
+            cached = extracted
             table_cache[key] = cached
         return cached
 
@@ -2199,6 +2229,160 @@ def view_as_real(x: TensorLike, *args: TensorLike, **kwargs: ConfigValue) -> Eva
     return _dispatch_tensor_op("view_as_real", msc_ops.view_as_real, (x, *args), kwargs)
 
 
+def _prepare_grad_primal(val: NestedTensor) -> OpValue:
+    """Convert a differentiated primal argument or nested container into concrete compiler ``Tensor`` leaves.
+
+    Args:
+        val: Primal tensor, variable, sequence, or dictionary of tensors.
+
+    Returns:
+        OpValue: Concrete compiler ``Tensor`` or nested structure of ``Tensor`` values.
+
+    Raises:
+        ValueError: If ``val`` contains an unbacked symbolic ``KerasTensor``.
+    """
+    from zero_keras.tensors import KerasTensor
+
+    if isinstance(val, KerasTensor) and val.is_keras_symbolic:
+        raise ValueError(
+            "`keras.ops.grad` only supports concrete tensors, not symbolic KerasTensors."
+        )
+    if isinstance(val, Mapping):
+        return {str(k): _prepare_grad_primal(v) for k, v in val.items()}
+    if isinstance(val, builtins.tuple):
+        return builtins.tuple(_prepare_grad_primal(v) for v in val)
+    if isinstance(val, list) and builtins.any(
+        isinstance(v, (Tensor, KerasTensor, SupportsUnderlyingTensor, Mapping)) for v in val
+    ):
+        return [_prepare_grad_primal(v) for v in val]
+    return as_eager_tensor(val)
+
+
+def _align_grad_output(grad_val: OpValue, primal_val: OpValue) -> NestedTensor:
+    """Align differentiated gradient tree leaves to match the exact shape of ``primal_val`` leaves.
+
+    Args:
+        grad_val: Raw gradient value or nested structure produced by ``ml_switcheroo_compiler.grad``.
+        primal_val: Prepared primal ``Tensor`` or nested structure of ``Tensor`` leaves.
+
+    Returns:
+        NestedTensor: Shape-aligned gradient ``Tensor`` or nested gradient container.
+    """
+    from zero_keras.ops.numpy import broadcast_to as _np_broadcast_to
+
+    if isinstance(primal_val, Mapping) and isinstance(grad_val, Mapping):
+        grad_by_str: dict[str, OpValue] = {str(gk): g_entry for gk, g_entry in grad_val.items()}
+        return {
+            str(k): _align_grad_output(grad_by_str.get(str(k)), pv) for k, pv in primal_val.items()
+        }
+    if isinstance(primal_val, builtins.tuple) and isinstance(grad_val, Sequence):
+        return builtins.tuple(_align_grad_output(g, p) for g, p in zip(grad_val, primal_val))
+    if isinstance(primal_val, list) and isinstance(grad_val, Sequence):
+        out_list: list[NestedTensor] = [
+            _align_grad_output(g, p) for g, p in zip(grad_val, primal_val)
+        ]
+        return out_list
+    g_t = as_eager_tensor(grad_val)
+    if isinstance(primal_val, Tensor) and builtins.tuple(g_t.shape) != builtins.tuple(
+        primal_val.shape
+    ):
+        target_shape = builtins.tuple(int(d) for d in primal_val.shape if isinstance(d, int))
+        return as_eager_tensor(_np_broadcast_to(g_t, target_shape))
+    return g_t
+
+
+def _to_op_value_primal(val: NestedTensor) -> OpValue:
+    """Convert an arbitrary non-differentiated ``NestedTensor`` argument to an ``OpValue``.
+
+    Args:
+        val: Non-differentiated call argument.
+
+    Returns:
+        OpValue: Unwrapped concrete ``OpValue``.
+    """
+    if isinstance(val, (Tensor, int, float, bool, str)):
+        return val
+    return as_eager_tensor(val)
+
+
+def grad(
+    f: Callable[..., TensorLike],
+    argnums: int | Sequence[int] = 0,
+) -> Callable[..., NestedTensor]:
+    """Return a function that computes the gradient of ``f`` with respect to ``argnums``.
+
+    Non-scalar outputs returned by ``f`` are summed prior to differentiation, matching
+    Keras 3 gradient-tape semantics on concrete tensors, variables, and nested structures.
+
+    Args:
+        f: Callable function returning a concrete tensor.
+        argnums: Integer index or sequence of integer argument positions to differentiate.
+
+    Returns:
+        Callable[..., NestedTensor]: Gradient evaluation function matching ``f``'s signature.
+
+    Raises:
+        ValueError: If ``argnums`` is a boolean or an empty sequence.
+    """
+    if isinstance(argnums, bool):
+        raise ValueError("`argnums` must be an int or sequence of ints, not bool.")
+    if isinstance(argnums, int):
+        is_single = True
+        raw_targets: tuple[int, ...] = (argnums,)
+    else:
+        is_single = False
+        raw_targets = builtins.tuple(int(i) for i in argnums)
+        if len(raw_targets) == 0:
+            raise ValueError("`argnums` sequence must not be empty.")
+
+    def _scalar_objective(*primals: OpValue) -> OpValue:
+        """Evaluate ``f`` and sum non-scalar outputs to form a scalar differentiation objective.
+
+        Args:
+            *primals: Traced or concrete primal arguments forwarded to ``f``.
+
+        Returns:
+            OpValue: Scalar objective tensor or traced scalar proxy.
+        """
+        out = f(*primals)
+        out_t: OpValue = (
+            out if isinstance(out, (Tensor, int, float, bool)) else as_eager_tensor(out)
+        )
+        if isinstance(out_t, Tensor) and len(out_t.shape) > 0:
+            from zero_keras.ops.numpy import ones_like as _np_ones_like
+
+            return msc_ops.sum(msc_ops.multiply(out_t, _np_ones_like(out_t)))
+        return out_t
+
+    def _evaluate_grad(*call_args: NestedTensor) -> NestedTensor:
+        """Compute gradients of ``f`` at concrete ``call_args``.
+
+        Args:
+            *call_args: Concrete tensor, variable, or nested container arguments to ``f``.
+
+        Returns:
+            NestedTensor: Gradient for ``argnums`` (or tuple of gradients when ``argnums`` is a sequence).
+        """
+        n_args = len(call_args)
+        norm_targets = builtins.tuple(idx if idx >= 0 else n_args + idx for idx in raw_targets)
+        resolved_set = set(norm_targets)
+        prepared: list[OpValue] = [
+            _prepare_grad_primal(arg) if pos in resolved_set else _to_op_value_primal(arg)
+            for pos, arg in enumerate(call_args)
+        ]
+        opt_argnums: int | tuple[int, ...] = norm_targets[0] if is_single else norm_targets
+        compiled_grad = _msc_grad(_scalar_objective, options=GradOptions(argnums=opt_argnums))
+        raw_grads = compiled_grad(*prepared)
+        if is_single:
+            return _align_grad_output(raw_grads, prepared[norm_targets[0]])
+        grad_seq = raw_grads if isinstance(raw_grads, (list, builtins.tuple)) else (raw_grads,)
+        return builtins.tuple(
+            _align_grad_output(g, prepared[idx]) for g, idx in zip(grad_seq, norm_targets)
+        )
+
+    return _evaluate_grad
+
+
 def while_loop(
     cond: TensorLike,
     body: TensorLike | None = None,
@@ -2243,6 +2427,7 @@ __all__ = [
     "dtype",
     "dynamic_update_slice",
     "fori_loop",
+    "grad",
     "is_tensor",
     "load",
     "map",
